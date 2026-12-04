@@ -2392,7 +2392,7 @@ async def quality_callback(callback: CallbackQuery):
             # مستقیم به این کاربر نشون داده نمی‌شه (باگی که قبلاً وجود داشت).
             if settings.DIRECT_LINK_ENABLED:
                 await callback.answer()
-                quality_label = QUALITY_LABELS.get(code, code)
+                quality_label = QUALITY_LABELS.get(code) or html.escape(str(code))
                 cached_link_keyboard = InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(text="✅ بله، لینک مستقیم هم بده", callback_data=f"dlinkc:{job_id}:{code}:1", style="success")],
                     [InlineKeyboardButton(text="فقط تو تلگرام بفرست", callback_data=f"dlinkc:{job_id}:{code}:0", style="primary")],
@@ -2424,7 +2424,7 @@ async def quality_callback(callback: CallbackQuery):
     # می‌پرسیم که آیا علاوه بر آپلود در تلگرام لینک دانلود مستقیم هم می‌خواد یا نه.
     # اگه غیرفعال باشه، مثل قبل مستقیم می‌ره سراغ دانلود.
     if settings.DIRECT_LINK_ENABLED:
-        quality_label = QUALITY_LABELS.get(code, code)
+        quality_label = QUALITY_LABELS.get(code) or html.escape(str(code))
         direct_link_keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="✅ بله، لینک مستقیم هم بده", callback_data=f"dlink:{job_id}:{code}:1", style="success")],
             [InlineKeyboardButton(text="فقط تو تلگرام بفرست", callback_data=f"dlink:{job_id}:{code}:0", style="primary")],
@@ -2577,6 +2577,8 @@ async def direct_link_choice_callback(callback: CallbackQuery):
         if not job:
             await callback.answer("این درخواست پیدا نشد.", show_alert=True)
             return
+        if not await _assert_job_owner(session, job, callback):
+            return
         if job.status not in (DownloadStatus.PENDING, DownloadStatus.DETECTING):
             await callback.answer("این درخواست قبلاً پردازش شده.", show_alert=True)
             return
@@ -2632,6 +2634,8 @@ async def direct_link_cached_choice_callback(callback: CallbackQuery):
         if not job:
             await callback.answer("این درخواست پیدا نشد.", show_alert=True)
             return
+        if not await _assert_job_owner(session, job, callback):
+            return
         if job.status not in (DownloadStatus.PENDING, DownloadStatus.DETECTING):
             await callback.answer("این درخواست قبلاً پردازش شده.", show_alert=True)
             return
@@ -2683,8 +2687,20 @@ async def direct_link_cached_choice_callback(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("dlink_skip:"))
 async def direct_link_skip_name_callback(callback: CallbackQuery):
+    from db.session import async_session_maker
+    from db.crud import DownloadJobCRUD
+
     _, job_id_str, code = callback.data.split(":", 2)
     job_id = int(job_id_str)
+    # چک مالکیت - بدون این، هر کسی با حدس job_id می‌تونست دانلودِ (و لینک
+    # مستقیمِ) درخواست کاربر دیگه‌ای رو شروع کنه
+    async with async_session_maker() as session:
+        job = await DownloadJobCRUD.get_by_id(session, job_id)
+        if not job:
+            await callback.answer("این درخواست پیدا نشد.", show_alert=True)
+            return
+        if not await _assert_job_owner(session, job, callback):
+            return
     _pending_direct_link_name.pop(callback.from_user.id, None)
     await callback.answer()
     await _start_download_job(callback.message.chat.id, callback.message.message_id, job_id, code, want_direct_link=True, direct_link_filename=None)
@@ -2998,7 +3014,8 @@ async def _start_download_job(
     if not claimed:
         return False
 
-    quality_label = QUALITY_LABELS.get(code, code)
+    # code از callback_data میاد (قابل جعل) - قبل از گذاشتن تو پیام HTML escape
+    quality_label = QUALITY_LABELS.get(code) or html.escape(str(code))
     cancel_keyboard = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="❌ لغو", callback_data=f"cancel_dl:{job_id}", style="danger")
     ]])
@@ -3129,6 +3146,25 @@ async def main():
     logger.info("🚀 بات شروع می‌شود...")
 
     global _bot_username
+    if settings.USE_LOCAL_BOT_API_SERVER:
+        # قبل از اولین استفاده از Local Bot API Server، بات باید یک بار از
+        # سرور ابری logOut بشه (idempotent - با نشانگر فقط یک بار انجام می‌شه)
+        from pathlib import Path as _Path
+        from utils.local_bot_api import ensure_cloud_logout
+
+        try:
+            result = await ensure_cloud_logout(
+                settings.BOT_TOKEN, settings.LOCAL_BOT_API_URL, _Path(settings.DATA_DIR)
+            )
+            if result == "failed":
+                logger.error(
+                    "Local Bot API Server بات رو نمی‌شناسه و logOut از سرور ابری هم ناموفق بود - "
+                    f"آیا سرور محلی روی {settings.LOCAL_BOT_API_URL} بالاست؟"
+                )
+            elif result != "already":
+                logger.info(f"logOut از سرور ابری تلگرام انجام شد ({result})")
+        except Exception as e:
+            logger.warning(f"چک logOut از سرور ابری ناموفق بود: {type(e).__name__}")
     me = await bot.get_me()
     _bot_username = me.username
     logger.info(f"یوزرنیم بات: @{_bot_username}")

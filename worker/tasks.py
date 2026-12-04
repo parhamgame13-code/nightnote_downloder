@@ -440,7 +440,8 @@ async def _download_with_progress(
     # حالت Cloud API / local server‌ای که URL نسبی می‌ده: استریم با httpx
     base = settings.LOCAL_BOT_API_URL if settings.USE_LOCAL_BOT_API_SERVER else "https://api.telegram.org"
     file_url = f"{base}/file/bot{settings.BOT_TOKEN}/{remote_path}"
-    logger.info(f"remote_path محلی نبود، استریم با httpx از {file_url}")
+    # URL خودش توکن داره - فقط مسیر نسبی لاگ می‌شه
+    logger.info(f"remote_path محلی نبود، استریم با httpx ({remote_path})")
 
     progress = {"copied": 0}
     done_flag = {"done": False}
@@ -448,7 +449,9 @@ async def _download_with_progress(
     async def _stream_download():
         async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, read=None)) as client:
             async with client.stream("GET", file_url) as response:
-                response.raise_for_status()
+                if response.status_code >= 400:
+                    # raise_for_status متن خطا رو با URL کامل (شامل توکن) می‌سازه
+                    raise RuntimeError(f"دریافت فایل از Bot API ناموفق بود (HTTP {response.status_code})")
                 with open(destination, "wb") as f:
                     async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
                         f.write(chunk)
@@ -3348,8 +3351,14 @@ def cleanup_temp_files():
     if settings.USE_LOCAL_BOT_API_SERVER and settings.BOT_API_LOCAL_FILES_DIR:
         bot_api_dir = Path(settings.BOT_API_LOCAL_FILES_DIR)
         if bot_api_dir.exists():
+            from utils.local_bot_api import iter_deletable_media_files
+
             bot_api_cutoff = datetime.now() - timedelta(hours=settings.BOT_API_LOCAL_FILES_MAX_AGE_HOURS)
-            for file_path in bot_api_dir.rglob("*"):
+            # قبلاً rglob("*") روی کل پوشه بود و دیتابیس‌های داخلی خودِ سرور
+            # (td.binlog/tqueue.binlog که بیش از ۲ ساعت دست نخورده بودن) رو هم
+            # پاک می‌کرد و Local Bot API Server رو خراب می‌کرد؛ حالا فقط
+            # فایل‌های رسانه‌ای داخل زیرپوشه‌های هر بات.
+            for file_path in list(iter_deletable_media_files(bot_api_dir)):
                 if file_path.is_file():
                     try:
                         mtime = datetime.fromtimestamp(file_path.stat().st_mtime)

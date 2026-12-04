@@ -32,3 +32,16 @@ jobs:
 
       - name: لینت (ruff)
         run: ruff check .
+
+      - name: اسکریپت‌های نصب (bash -n + shellcheck)
+        run: |
+          bash -n deploy/deploy.sh
+          bash -n deploy/setup_downloader_bot.sh
+          shellcheck -S warning deploy/deploy.sh deploy/setup_downloader_bot.sh
+
+      - name: dry-run نصب‌کننده
+        run: |
+          cat deploy/deploy.sh | env INSTALL_DIR="$PWD" DATA_DIR=/tmp/nn-data \
+            BOT_TOKEN="1234567890:AAFakeFakeFakeFakeFakeFakeFakeFake123" ADMIN_IDS=1 \
+            TELEGRAM_API_ID=123456 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef \
+            SKIP_TOKEN_CHECK=1 NONINTERACTIVE=1 bash -s -- --dry-run

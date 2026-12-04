@@ -60,3 +60,24 @@ def safe_upload_filename(raw: str) -> str:
     کاراکتر. تهی برمی‌گرده اگه چیزی نموند (caller اسم پیش‌فرض می‌ذاره).
     """
     return _UPLOAD_UNSAFE_RE.sub("_", (raw or "").strip())[:150]
+
+
+def content_disposition(disposition: str, filename: str) -> str:
+    """
+    هدر Content-Disposition امن برای هر اسم فایلی (RFC 6266 / RFC 5987).
+
+    قبلاً اسم مستقیم داخل filename="..." گذاشته می‌شد: «"» یا CR/LF تو اسم
+    هدر رو می‌شکست، و اسم فارسی (غیر latin-1) موقع encode هدر تو Starlette
+    خطای 500 می‌داد. حالا یه نسخه‌ی ASCII امن تو filename و اسم کامل UTF-8
+    تو filename* گذاشته می‌شه.
+    """
+    from urllib.parse import quote
+
+    name = (filename or "").replace("\r", "").replace("\n", "")
+    ascii_fallback = "".join(
+        c if (c.isascii() and c.isprintable() and c not in '"\\;') else "_" for c in name
+    ).strip() or "download"
+    header = f'{disposition}; filename="{ascii_fallback}"'
+    if ascii_fallback != name:
+        header += f"; filename*=UTF-8''{quote(name, safe='')}"
+    return header

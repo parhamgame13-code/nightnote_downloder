@@ -1,164 +1,100 @@
-# 🚀 اسکریپت‌های استقرار (Deployment)
+# 🚀 نصب و استقرار (Deployment)
 
-این پوشه همه‌ی چیزهای مربوط به نصب و اجرای پروژه روی سرور رو نگه می‌داره،
-تا ریشه‌ی ریپو فقط شامل کد اصلی و فایل‌های پیکربندی ابزارها باشه.
+## ⚡ نصب با یک دستور (Ubuntu 22.04+ / Debian 12+)
 
-```
-deploy/
-├── deploy.sh                    # دیپلوی کامل تعاملی (دانلود + نصب + .env)
-├── setup_downloader_bot.sh      # نصب/تعمیر idempotent (بدون دانلود)
-└── systemd/
-    ├── downloader-bot.service            # بات + worker + beat (run.py)
-    └── downloader-bot-directlink.service # وب‌سرور لینک مستقیم (اختیاری)
-```
-
----
-
-## ۱️⃣ `deploy.sh` — دیپلوی کامل با یک دستور (پیشنهادی)
-
-برای سرور **تازه** که هنوز هیچی روش نیست. خودش:
-
-1. پیش‌نیازهای سیستم رو نصب می‌کنه: `git`, `python3-venv`, `curl`, `unzip`,
-   `ffmpeg`, `redis-server` (+ فعال‌سازی Redis)
-2. پروژه رو `git clone` می‌کنه (اگه از قبل با گیت هست `git pull` — زیپ هم قبوله)
-3. **تعاملی** اطلاعات لازم رو می‌پرسه و **مستقیم داخل `.env` می‌نویسه**:
-   - `BOT_TOKEN` (اجباری) — **با اعتبارسنجی واقعی**: همون لحظه با `getMe`
-     چک می‌شه و یوزرنیم بات نشون داده می‌شه؛ توکن غلط همون‌جا رد می‌شه،
-     نه آخرِ کار که بات کرش کرد
-   - `ADMIN_IDS` (اجباری) — فقط عدد و کاما قبوله
-   - `BOT_USERNAME` / `CHANNEL_USERNAME` / `ALLOWED_GROUP_IDS`
-   - دیتابیس: SQLite (پیش‌فرض) یا PostgreSQL — اگه Postgres رو انتخاب کنی،
-     خودش نصب می‌کنه، کاربر و دیتابیس می‌سازه و `DATABASE_URL` رو با رمز
-     تصادفی تولید می‌کنه (هیچ کار دستی لازم نیست)
-   - لینک مستقیم: روشن/خاموش + پورت + دامنه (با پرسش http/https — دیگه
-     بدون SSL اجباراً https نمی‌شه)
-4. **IP عمومی سرور رو خودکار تشخیص می‌ده** و اگه دامنه ندی،
-   `DIRECT_LINK_PUBLIC_URL` رو `http://<IP>:<PORT>` می‌کنه
-5. قبل از نصب، **خلاصه‌ی تنظیمات رو نشون می‌ده و تأیید می‌گیره**
-6. `.env` رو می‌سازه (با `chmod 600`) — **بدون خراب کردن تنظیمات قبلی**:
-   فقط کلیدهای خودش به‌روز می‌شن؛ کوکی‌ها، `FILELU_API_KEY` و هر ویرایش
-   دستی دیگه حفظ می‌شن
-7. اگه `ufw` فعال باشه پورت لینک مستقیم رو باز می‌کنه
-8. `setup_downloader_bot.sh` رو صدا می‌زنه که Docker، Local Bot API،
-   venv، migration و systemd رو نصب و سرویس رو استارت کنه
-
-### اجرا
+روی یه سرور تازه، با کاربر روت (یا sudo):
 
 ```bash
-# از داخل ریپوی کلون‌شده:
-sudo bash deploy/deploy.sh
-
-# یا بدون کلون قبلی (مستقیم از گیت‌هاب):
-curl -fsSL https://raw.githubusercontent.com/USER/REPO/main/deploy/deploy.sh \
-  -o deploy.sh && sudo bash deploy.sh https://github.com/USER/REPO.git
-
-# با زیپ:
-sudo bash deploy/deploy.sh https://github.com/USER/REPO/archive/refs/heads/main.zip
-
-# شاخه یا مسیر نصب دلخواه:
-BRANCH=dev INSTALL_DIR=/opt/downloader_bot sudo bash deploy/deploy.sh
+curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downloder/main/deploy/deploy.sh | sudo bash
 ```
 
-### غیرتعاملی (اتوماسیون / CI)
+همین. اسکریپت چند سؤال می‌پرسه و بقیه‌ش خودکاره.
 
-⚠️ `sudo` به‌صورت پیش‌فرض متغیرهای محیطی رو رد نمی‌کنه — از `sudo -E env` استفاده کن:
+### چی می‌پرسه؟
+
+| سؤال | اجباری؟ | از کجا بیارم |
+|------|---------|--------------|
+| `BOT_TOKEN` | ✅ | از [@BotFather](https://t.me/BotFather) ← `/newbot` (یا `/token` برای بات موجود). همون لحظه با تلگرام چک می‌شه. |
+| `ADMIN_IDS` | ✅ | آی‌دی عددی تلگرامت از [@userinfobot](https://t.me/userinfobot)؛ چندتا با کاما |
+| Local Bot API Server؟ | پیش‌فرض: بله | آپلود تا ۲ گیگ (بدونش سقف ۵۰ مگه) |
+| `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` | برای Local Bot API | [my.telegram.org](https://my.telegram.org) ← با شماره‌ی تلگرامت وارد شو ← **API development tools** ← یه اپ بساز (اسم/توضیح دلخواه) ← `App api_id` (عدد) و `App api_hash` (۳۲ کاراکتر). Enter خالی = جفت عمومی Telegram Desktop (کار می‌کنه، ولی جفت اختصاصی امن‌تره). |
+| کانال معرفی / گروه‌های مجاز | اختیاری | — |
+| کوکی اینستاگرام / یوتیوب | اختیاری | مسیر یه فایل کوکی Netscape روی همون سرور (مثلاً با افزونه‌ی «Get cookies.txt LOCALLY» export کن و با `scp` بفرست). خودش کپی می‌کنه به `cookies/` با دسترسی 600. |
+| PostgreSQL یا SQLite | پیش‌فرض: SQLite | Postgres رو انتخاب کنی، خودش نصب و کاربر/دیتابیس/رمز تصادفی می‌سازه |
+| لینک دانلود مستقیم | پیش‌فرض: خاموش | پورت + آدرس عمومی (IP خودکار تشخیص داده می‌شه) |
+
+### چه کارهایی می‌کنه؟
+
+1. نصب پیش‌نیازها: `git`, `python3-venv`, `ffmpeg`, `redis-server`, `curl` (+ Python 3.11 اگه سیستم قدیمی باشه)
+2. clone/آپدیت پروژه در `/opt/downloader_bot`
+3. ساخت `.env` (دسترسی 600) — مقادیر قبلی حفظ و به‌عنوان پیش‌فرض پیشنهاد می‌شن
+4. کاربر سیستمیِ بدون لاگین `downloader` (سرویس با root اجرا نمی‌شه)
+5. **Local Bot API Server**: نصب Docker، اجرای `aiogram/telegram-bot-api` در حالت `--local`
+   روی `127.0.0.1:8081` (از اینترنت بسته)، با uid همون کاربر سرویس روی پوشه‌ی مشترک
+   `/var/lib/telegram-bot-api` (تا بات بتونه فایل‌های دریافتی رو مستقیم بخونه/پاک کنه)؛
+   api_hash تو یه فایل فقط-روت (`/etc/downloader_bot/bot-api.env`) نگه داشته می‌شه
+6. **logOut یک‌باره از سرور ابری تلگرام** (طبق [مستندات رسمی](https://core.telegram.org/bots/api#logout)
+   قبل از اولین استفاده از سرور محلی لازمه) — idempotent، با نشانگر؛ خودِ بات هم موقع استارت چکش می‌کنه
+7. venv + `requirements.txt` + migration دیتابیس (`python -m db.migrate`)
+8. سرویس systemd `downloader-bot` (بات + ورکر Celery + beat + وب‌سرور لینک مستقیم) — استارت خودکار بعد از ریبوت
+9. چک سلامت (سرویس، polling بات، getMe روی سرور محلی، وب‌سرور لینک مستقیم) و خلاصه‌ی فارسی
+
+### آپدیت / تغییر تنظیمات
+
+همون دستور نصب رو دوباره اجرا کن: کد `git pull` می‌شه، وابستگی‌ها و migrationها
+اعمال می‌شن و سرویس ری‌استارت می‌شه. سؤال‌ها با مقادیر فعلی پیش‌پرن؛ Enter = بدون تغییر.
+
+### غیرتعاملی (اتوماسیون)
+
+همه‌ی مقادیر از env خونده می‌شن (`sudo env ...` تا متغیرها به اسکریپت برسن):
 
 ```bash
-sudo -E env REPO_URL="https://github.com/USER/REPO.git" \
-  BOT_TOKEN="123:ABC" ADMIN_IDS="123,456" \
-  NONINTERACTIVE=1 bash deploy/deploy.sh
+curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downloder/main/deploy/deploy.sh | \
+  sudo env NONINTERACTIVE=1 \
+    BOT_TOKEN="123456789:AA..." ADMIN_IDS="111111111" \
+    TELEGRAM_API_ID="1234567" TELEGRAM_API_HASH="0123456789abcdef0123456789abcdef" \
+    bash
 ```
 
-در حالت غیرتعاملی: `BOT_TOKEN` و `ADMIN_IDS` اجبارین؛ توکن نامعتبر (پاسخ
-401 از تلگرام) کل دیپلوی رو همون اول متوقف می‌کنه.
+متغیرهای دیگه: `USE_LOCAL_BOT_API=0|1`، `DB=postgres`، `DIRECT_LINK_ENABLED=true`،
+`DIRECT_LINK_PORT`، `DIRECT_LINK_PUBLIC_URL`، `INSTAGRAM_COOKIE_FILE=/path`،
+`YOUTUBE_COOKIE_FILE=/path`، `CHANNEL_USERNAME`، `ALLOWED_GROUP_IDS`،
+`TELEGRAM_PROXY=http://...` (پروکسی سرور محلی به تلگرام)، `BRANCH`، `INSTALL_DIR`، `REPO_URL`.
 
-> **idempotent** هست — اجرای دوباره = آپدیت کد با `git pull` + حفظ `.env`
-> (فقط اگه مقدار جدیدی از env داده شده باشی همون کلید عوض می‌شه).
-> دامنه‌ی پیش‌فرض مخزن خود پروژه‌ست؛ Enter بزنی همون کلون می‌شه.
-
----
-
-## ۲️⃣ `setup_downloader_bot.sh` — فقط نصب (پروژه از قبل هست)
-
-وقتی کد رو خودت گذاشتی سر جاش (git clone / scp / zip) و فقط می‌خوای
-نصب/تعمیر بشه. کارهایی که می‌کنه:
-
-- کاربر سیستمیِ بدون لاگین `downloader` (نه root!)
-- پوشه‌های داده: `/var/lib/downloader_bot`, `/var/lib/telegram-bot-api`
-- Docker + کانتینر Local Bot API Server (پورت 8081، فقط localhost)
-- venv + نصب `requirements.txt` (با `sudo -u -H` که کش pip سالم بمونه)
-- `alembic upgrade head` (migration ها)
-- کپی و تنظیم unit های systemd از `deploy/systemd/`
-- `systemctl enable` + `restart`
-
-**فرقش با قبل:** اگه `.env` نباشه یا `BOT_TOKEN` خالی باشه، دیگه وسط کار
-نمی‌ایسته که «برو با nano پرش کن» — خودش می‌پرسه (با همون اعتبارسنجی
-توکن از تلگرام) و مستقیم داخل `.env` می‌نویسه. فقط وقتی ترمینال تعاملی
-نداشته باشی (CI/pipe) با راهنمای واضح می‌ایسته.
-
-```bash
-sudo bash deploy/setup_downloader_bot.sh
-
-# مسیر نصب دلخواه (پیش‌فرض /opt/downloader_bot):
-sudo INSTALL_DIR=/srv/downloader_bot bash deploy/setup_downloader_bot.sh
-```
-
----
-
-## ۳️⃣ systemd units (`deploy/systemd/`)
-
-| فایل | کاربرد |
-|------|--------|
-| `downloader-bot.service` | سرویس اصلی — بات + Celery worker + beat (همه با `run.py`) |
-| `downloader-bot-directlink.service` | وب‌سرور لینک مستقیم (فقط اگه `DIRECT_LINK_ENABLED=true` و نمی‌خوای `run.py` بالا بیارش) |
-
-هر دو با کاربر غیر-root `downloader` و hardening (`ProtectSystem=strict`,
-`NoNewPrivileges`, `PrivateTmp`) اجرا می‌شن. `setup_downloader_bot.sh`
-مسیرها رو خودکار با `INSTALL_DIR` هماهنگ می‌کنه.
-
-نصب دستی (اگه setup رو اجرا نکردی):
-
-```bash
-sudo sed 's|/opt/downloader_bot|/srv/downloader_bot|g' \
-  deploy/systemd/downloader-bot.service | sudo tee /etc/systemd/system/downloader-bot.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now downloader-bot
-```
-
----
-
-## 🔑 نکته‌ی Local Bot API Server
-
-برای فایل‌های تا **۲ گیگ** (به‌جای سقف ۵۰ مگابایتی Bot API معمولی)،
-کانتینر `telegram-bot-api` لازمه. جفت `api_id`/`api_hash` پیش‌فرض،
-جفتِ منتشرشده‌ی عمومی **Telegram Desktop** هست که همه‌جای اینترنت پخشه و
-کار می‌کنه — نیازی به ساخت اپ شخصی تو my.telegram.org نیست.
-از `.env` (`TELEGRAM_API_ID` / `TELEGRAM_API_HASH`) قابل بازنویسیه.
+گزینه‌ها: `--dry-run` (فقط نشون می‌ده چه کاری می‌کنه)، `--non-interactive`، `--help`.
 
 ---
 
 ## 🩺 بعد از نصب
 
 ```bash
-sudo systemctl status downloader-bot      # وضعیت
-sudo journalctl -u downloader-bot -f      # لاگ زنده
-docker logs telegram-bot-api --tail 20    # لاگ Local Bot API
-tail -f /opt/downloader_bot/logs/run_bot.log
+sudo systemctl status downloader-bot          # وضعیت
+sudo journalctl -u downloader-bot -f          # لاگ سرویس
+tail -f /opt/downloader_bot/logs/run_bot.log  # لاگ بات (run_worker.log ، run_beat.log هم هست)
+sudo docker logs telegram-bot-api --tail 30   # لاگ Local Bot API
+sudo systemctl restart downloader-bot         # بعد از ویرایش دستی .env
 ```
 
-## 🔄 آپدیت کد
-
-```bash
-cd /opt/downloader_bot
-git pull
-venv/bin/alembic upgrade head             # فقط اگه فیلد جدید تو دیتابیس اضافه شده
-sudo systemctl restart downloader-bot
-```
-
-یا صرفاً `sudo bash deploy/deploy.sh` رو دوباره بزن (pull می‌کنه و `.env`
-قبلی رو حفظ می‌کنه — سوال‌ها با مقادیر فعلی `.env` پیش‌پر شدن؛ Enter بزنی
-همون می‌مونه).
+توکن بات در همه‌ی لاگ‌ها خودکار با `<BOT_TOKEN>` ماسک می‌شه.
 
 ---
 
-📖 مستندات کامل‌تر: [`../docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md)
+## 📁 فایل‌های این پوشه
+
+```
+deploy/
+├── deploy.sh                    # نصب/آپدیت یک‌خطی (منبع حقیقت)
+├── setup_downloader_bot.sh      # میان‌بر: deploy.sh روی همین کلون (نصب/تعمیر)
+└── systemd/
+    ├── downloader-bot.service            # نمونه برای نصب دستی (deploy.sh خودش می‌سازه)
+    └── downloader-bot-directlink.service # فقط اگه run.py رو اجرا نمی‌کنی
+```
+
+## ⚠️ محدودیت‌ها
+
+- فقط Ubuntu/Debian (apt). روی کانتینرهای بدون systemd/Docker، نصب انجام می‌شه ولی
+  سرویس ساخته نمی‌شه و Local Bot API خاموش می‌مونه (دستور اجرای دستی چاپ می‌شه).
+- بعد از logOut از سرور ابری، تا ۱۰ دقیقه نمی‌شه بات رو دوباره روی api.telegram.org برد.
+- برای https روی لینک مستقیم، پشت nginx/caddy با گواهی بذار و `DIRECT_LINK_PUBLIC_URL` رو https کن.
+
+📖 روش‌های دیگه (Docker Compose، Render/Fly): [`../docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md)

@@ -22,6 +22,7 @@ from aiohttp import web
 from loguru import logger
 
 from bot.config import settings
+from utils.filename import content_disposition
 
 routes = web.RouteTableDef()
 
@@ -39,7 +40,11 @@ async def handle_download(request: web.Request) -> web.StreamResponse:
     filename = request.match_info["filename"]
 
     # جلوگیری از path traversal (../../etc/passwd و مشابه) - چه تو token چه تو filename
-    if "/" in token or ".." in token or "/" in filename or ".." in filename:
+    # توکن با «.» شروع نمی‌شه (پوشه‌های داخلی مثل کش وب‌اپ «.webcache» نباید سرو بشن)
+    if (
+        not token or token.startswith(".") or "/" in token or "\\" in token or ".." in token
+        or not filename or "/" in filename or "\\" in filename or ".." in filename
+    ):
         raise web.HTTPBadRequest(text="درخواست نامعتبر")
 
     base_dir = Path(settings.DIRECT_LINK_DIR).resolve()
@@ -72,7 +77,7 @@ async def handle_download(request: web.Request) -> web.StreamResponse:
 
     # FileResponse خودش Range request (دانلود قطعه‌قطعه/رزومه) رو هندل می‌کنه
     resp = web.FileResponse(file_path)
-    resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    resp.headers["Content-Disposition"] = content_disposition("attachment", filename)
     return resp
 
 

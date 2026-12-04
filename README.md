@@ -11,7 +11,7 @@ nightnote_downloder/
 ├── bot/  db/  utils/  worker/  webserver/  migrations/   ← کد اصلی
 ├── tests/                                               ← تست‌ها
 ├── deploy/                                              ← 🚀 استقرار
-│   ├── deploy.sh                                        ←   دیپلوی کامل تعاملی
+│   ├── deploy.sh                                        ←   نصب/آپدیت یک‌خطی
 │   ├── setup_downloader_bot.sh                          ←   نصب/تعمیر
 │   └── systemd/                                         ←   unit های سرویس
 ├── docs/                                                ← 📚 مستندات
@@ -27,14 +27,15 @@ nightnote_downloder/
 ### ⚡ نصب سریع روی سرور (یک دستور)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/USER/REPO/main/deploy/deploy.sh \
-  | sudo bash -s -- https://github.com/USER/REPO.git
+curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downloder/main/deploy/deploy.sh | sudo bash
 ```
 
-خودش پروژه رو دانلود می‌کنه، پیش‌نیازها (git/python3-venv/ffmpeg/redis/docker) رو
-نصب می‌کنه، اطلاعات لازم (`BOT_TOKEN`، `ADMIN_IDS` و...) رو می‌پرسه،
-IP عمومی رو تشخیص می‌ده و `.env` کامل می‌سازه، بعد سرویس systemd رو بالا میاره.
-جزئیات بیشتر: [`deploy/README.md`](deploy/README.md)
+روی Ubuntu/Debian تازه: پیش‌نیازها (git/python3-venv/ffmpeg/redis/docker) رو نصب می‌کنه،
+پروژه رو در `/opt/downloader_bot` می‌ذاره، `BOT_TOKEN`، `ADMIN_IDS` و
+`TELEGRAM_API_ID`/`TELEGRAM_API_HASH` (از [my.telegram.org](https://my.telegram.org)) رو می‌پرسه،
+Local Bot API Server (آپلود تا ۲ گیگ) رو با logOut یک‌باره از سرور ابری راه می‌ندازه،
+migration می‌زنه و سرویس systemd رو با استارت خودکار بالا میاره. اجرای دوباره = آپدیت.
+جزئیات: [`deploy/README.md`](deploy/README.md)
 
 ### 📚 مستندات
 

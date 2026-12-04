@@ -1,31 +1,15 @@
 # 🚀 راهنمای استقرار (Deployment)
 
-> ⚡️ **سرور جدید از صفر؟ مسیر کوتاه (تک‌دستور):**
+> ⚡️ **سرور جدید از صفر؟ فقط همین یک خط (Ubuntu/Debian):**
 >
 > ```bash
-> # فقط همین یک خط — خودش پروژه رو دانلود، پیش‌نیازها رو نصب،
-> # .env رو تعاملی پر و همه‌چیز رو راه‌اندازی می‌کنه:
-> curl -fsSL https://raw.githubusercontent.com/USER/REPO/main/deploy/deploy.sh | sudo bash -s -- https://github.com/USER/REPO.git
+> curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downloder/main/deploy/deploy.sh | sudo bash
 > ```
 >
-> یا اگه پروژه از قبل رو سروره:
-> ```bash
-> cd /opt/downloader_bot
-> sudo bash deploy/deploy.sh https://github.com/USER/REPO.git
-> ```
+> پیش‌نیازها، کد، `.env` (تعاملی)، Local Bot API Server (تا ۲ گیگ، با logOut
+> یک‌باره از سرور ابری)، venv، migration و سرویس systemd رو خودکار انجام می‌ده.
+> اجرای دوباره = آپدیت. راهنمای کامل و حالت غیرتعاملی: [`deploy/README.md`](../deploy/README.md)
 >
-> **یا فقط نصب (پروژه از قبل هست):**
-> ```bash
-> sudo bash deploy/setup_downloader_bot.sh
-> ```
-> ← کاربر سرویس (غیر-root)، Docker + کانتینر Local Bot API، venv،
-> requirements، migration ها و سرویس systemd رو خودکار انجام می‌ده.
->
-> منبعِ اصلی‌یِ استقرار:
-> `deploy/setup_downloader_bot.sh` (نصب/تعمیر idempotent)،
-> `deploy/deploy.sh` (دانلود + تعاملی)، و
-> `deploy/systemd/downloader-bot.service` + `downloader-bot-directlink.service`
-> (کاربر غیر-root + hardening با ProtectSystem).
 > بقیه‌ی این سند، روش‌های دستی و جایگزین‌ان (برای فهم عمیق‌تر یا استقرارهای خاص).
 
 ## 1️⃣ استقرار محلی (Local - Linux)

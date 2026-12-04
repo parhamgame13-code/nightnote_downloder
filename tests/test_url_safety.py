@@ -81,3 +81,16 @@ def test_private_ip_url_rejected():
 def test_public_url_ok_without_dns():
     assert _safe("https://example.com/file.mp4") is True
     assert _safe("https://cdn.example.com/dl/file_a1b2.mp4?t=abc&s=1") is True
+
+
+def test_cgnat_and_other_non_global_ranges_rejected():
+    # is_private این‌ها رو نمی‌گیره ولی هیچ‌کدوم اینترنت عمومی نیستن
+    assert host_is_dangerous("100.64.0.1")       # CGNAT
+    assert host_is_dangerous("100.100.100.200")  # متادیتای Alibaba Cloud
+    assert host_is_dangerous("192.0.0.170")
+    assert host_is_dangerous("fd00::1")          # IPv6 ULA
+
+
+def test_public_ip_literals_allowed():
+    assert not host_is_dangerous("1.1.1.1")
+    assert not host_is_dangerous("2606:4700:4700::1111")

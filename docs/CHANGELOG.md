@@ -2,7 +2,30 @@
 
 قالب بر اساس [Keep a Changelog](https://keepachangelog.com/)؛ نسخه‌گذاری SemVer.
 
-## [Unreleased] — 2026-10-25 (بسته‌ی آماده‌سازی برای استقرار)
+## [Unreleased] — 2026-12-04 (ممیزی کامل + نصب یک‌خطی)
+
+### 🚀 نصب
+- **نصب واقعاً یک‌خطی**: `curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downloder/main/deploy/deploy.sh | sudo bash` — بدون آرگومان؛ پرسش‌ها از `/dev/tty` (زیر pipe هم کار می‌کنه) یا env (غیرتعاملی)؛ `--dry-run`.
+- **Local Bot API Server سرتاسری**: پرسیدن `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` (با راهنمای my.telegram.org)، کانتینر `--local` با uid کاربر سرویس روی پوشه‌ی مشترک، api_hash در فایل فقط-روت، ساخت مجدد خودکار با تغییر تنظیمات، چک سلامت، و fallback امن به ۵۰ مگ اگه Docker نباشه.
+- **logOut یک‌باره از سرور ابری** (`utils/local_bot_api.py`) — هم در نصب هم موقع استارت بات، idempotent با نشانگر.
+- `setup_downloader_bot.sh` حالا میان‌بر `deploy.sh` هست (دو منطق نصب جدا از هم جدا افتاده بودن).
+- systemd: `HOME` برای کاربر سرویس، `After=docker.service`، ساخت همیشگی همه‌ی `ReadWritePaths` (مسیر ناموجود کل سرویس رو از کار می‌انداخت)، غیرفعال‌شدن خودکار واحد directlink تکراری.
+
+### 🐛 باگ‌های جدی
+- **نصب تازه کرش می‌کرد**: migrationهای alembic با مدل‌ها هم‌گام نبودن (`no such column: bot_config.description` و ۱۷ ستون دیگه؛ enum وضعیت روی Postgres با مقادیر اشتباه). migration 009 (idempotent) + `python -m db.migrate` که دیتابیس‌های قدیمیِ create_all رو هم stamp و هم‌گام می‌کنه.
+- **وب‌اپ روی نصب تازه همه‌ی درخواست‌ها رو 500 می‌داد** (fastapi پین نبود؛ نسخه‌ی جدیدش با opentelemetry ناسازگاره). نسخه‌ها پین شدن.
+- پاک‌سازی ساعتی پوشه‌ی Local Bot API دیتابیس‌های داخلی خودِ سرور (`*.binlog`) رو هم پاک می‌کرد.
+- با `HTTPS_PROXY` در محیط، بات موقع import کرش می‌کرد (aiohttp-socks نبود) و ترافیک localhost:8081 هم به پروکسی می‌رفت.
+- `run.py` با SIGTERM بچه‌ها رو یتیم می‌ذاشت.
+
+### 🔐 امنیت
+- چک مالکیت روی `dlink` / `dlinkc` / `dlink_skip` (شروع دانلود کاربر دیگه با حدس job_id).
+- ماسک توکن بات در همه‌ی لاگ‌ها (loguru + stdlib، httpx روی WARNING، `diagnose` خاموش).
+- SSRF: هر IP غیرعمومی (از جمله CGNAT `100.64.0.0/10`) رد می‌شه.
+- وب‌سرور لینک مستقیم پوشه‌های مخفی (`.webcache`) رو سرو نمی‌کنه؛ `Content-Disposition` امن (اسم فارسی دیگه 500 نمی‌ده).
+- docker-compose: Redis و Postgres دیگه روی اینترنت باز نیستن؛ رمز Postgres از env.
+
+## [2026-10-25] (بسته‌ی آماده‌سازی برای استقرار)
 
 بسته‌ی کاملِ «رفع باگ + بهینه‌سازی + آماده‌سازی سرور». همه‌ی ۱۰۱ تست پاس، `ruff check` صفر خطا.
 
