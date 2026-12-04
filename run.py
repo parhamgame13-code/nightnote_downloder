@@ -17,6 +17,7 @@
 استفاده:
     python run.py
 """
+import signal
 import subprocess
 import sys
 import time
@@ -64,7 +65,15 @@ def _build_process_list():
     return processes
 
 
+def _raise_keyboard_interrupt(signum, _frame):
+    raise KeyboardInterrupt
+
+
 def main() -> int:
+    # SIGTERM (systemctl stop / docker stop / kill) پیش‌فرض پروسه رو بدون اجرای
+    # finally می‌کشه و بات/ورکر/beat یتیم (orphan) می‌موندن و با استارت بعدی دوتا
+    # ورکر همزمان کار می‌کردن؛ حالا مثل Ctrl+C همه تمیز بسته می‌شن.
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
     procs = []
     log_files = []
     run_logs_dir = ROOT / "logs"

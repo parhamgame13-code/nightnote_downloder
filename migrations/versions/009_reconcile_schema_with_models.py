@@ -49,10 +49,13 @@ def _ensure_pg_enum(bind, enum_type: sa.Enum) -> None:
             {"name": enum_type.name},
         )
     }
-    for label in enum_type.enums:
-        if label not in existing:
-            # IF NOT EXISTS: PostgreSQL 9.6+؛ تو تراکنش از PG12 به بعد مجازه
-            op.execute(sa.text(f"ALTER TYPE {enum_type.name} ADD VALUE IF NOT EXISTS '{label}'"))
+    missing = [label for label in enum_type.enums if label not in existing]
+    if missing:
+        # ADD VALUE قبل از PG12 داخل تراکنش مجاز نیست و تو همون تراکنش هم قابل
+        # استفاده نیست - تو یه بلاک autocommit جدا اجرا می‌شه
+        with op.get_context().autocommit_block():
+            for label in missing:
+                op.execute(sa.text(f"ALTER TYPE {enum_type.name} ADD VALUE IF NOT EXISTS '{label}'"))
 
 
 def _column_for_add(col: sa.Column, is_pg: bool) -> sa.Column:

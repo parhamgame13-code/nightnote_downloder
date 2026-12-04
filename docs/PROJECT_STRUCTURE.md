@@ -59,8 +59,8 @@ downloader_bot/
 │
 ├── 📁 deploy/                       # 🚀 همه‌چیز مربوط به استقرار
 │   ├── README.md                    #   راهنمای اسکریپت‌های deploy
-│   ├── deploy.sh                    #   دیپلوی کامل تعاملی (دانلود + نصب + .env)
-│   ├── setup_downloader_bot.sh      #   نصب/تعمیر idempotent (بدون دانلود)
+│   ├── deploy.sh                    #   نصب/آپدیت یک‌خطی (curl ... | sudo bash)
+│   ├── setup_downloader_bot.sh      #   میان‌بر: deploy.sh روی همین کلون
 │   └── systemd/
 │       ├── downloader-bot.service            #   بات + worker + beat
 │       └── downloader-bot-directlink.service #   وب‌سرور لینک مستقیم

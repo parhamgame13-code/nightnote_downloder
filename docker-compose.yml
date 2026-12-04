@@ -1,5 +1,4 @@
-version: '3.8'
-
+# (کلید version در Compose v2 منسوخه و فقط هشدار می‌داد - حذف شد)
 services:
   # Local Bot API Server - سرورِ رسمیِ متن‌بازِ Bot API تلگرام، سلف‌هاست.
   # بدون این، سقف آپلود/دانلود بات ۵۰ مگابایته؛ با این، تا ۲ گیگ و فایل‌ها
@@ -21,6 +20,8 @@ services:
       TELEGRAM_API_ID: ${TELEGRAM_API_ID:-17349}
       TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-344583e45741c457fe1862106095a5eb}
       TELEGRAM_LOCAL: 1
+      # کانتینرهای bot/worker با root اجرا می‌شن و فایل‌های این ولوم رو
+      # (که مال کاربر 101 داخل این ایمیجه) می‌خونن/پاک می‌کنن - مشکلی نیست
     ports:
       # فقط روی localhost هاست - بات‌های دیگه‌ی همون سرور هم می‌تونن از
       # localhost:8081 استفاده کنن، ولی از اینترنت بیرون بسته‌ست
@@ -31,8 +32,11 @@ services:
   redis:
     image: redis:7-alpine
     container_name: downloader_redis
+    # قبلاً "6379:6379" بود: Redis بدون رمز روی همه‌ی اینترفیس‌های سرور (اینترنت!)
+    # باز بود - هر کسی می‌تونست صف Celery رو بخونه یا تسک دلخواه تزریق کنه.
+    # سرویس‌ها از شبکه‌ی داخلی compose (redis:6379) وصل می‌شن؛ پورت فقط localhost.
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     command: redis-server --appendonly yes
@@ -47,10 +51,13 @@ services:
     container_name: downloader_postgres
     environment:
       POSTGRES_USER: downloader
-      POSTGRES_PASSWORD: secure_password_123
+      # رمز رو تو .env کنار همین فایل ست کن (POSTGRES_PASSWORD=...)؛ پیش‌فرض
+      # فقط برای تست محلیه
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secure_password_123}
       POSTGRES_DB: downloader_bot
+    # قبلاً "5432:5432" بود (دیتابیس با رمز پیش‌فرض روی اینترنت باز)
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -63,12 +70,14 @@ services:
     build: .
     container_name: downloader_bot_app
     restart: always
-    command: python -m bot.main
+    # اول migration (idempotent)، بعد بات
+    command: sh -c "python -m db.migrate && python -m bot.main"
     env_file: .env
     environment:
       REDIS_URL: redis://redis:6379/0
-      DATABASE_URL: postgresql+asyncpg://downloader:secure_password_123@postgres/downloader_bot
+      DATABASE_URL: postgresql+asyncpg://downloader:${POSTGRES_PASSWORD:-secure_password_123}@postgres/downloader_bot
       LOCAL_BOT_API_URL: http://telegram-bot-api:8081
+      DATA_DIR: /var/lib/downloader_bot/state
     depends_on:
       redis:
         condition: service_healthy
@@ -81,6 +90,8 @@ services:
     volumes:
       - temp_data:/tmp/downloader_bot
       - direct_links_data:/var/lib/downloader_bot/direct_links
+      # نشانگر logOut یک‌باره از سرور ابری (DATA_DIR) پایدار بمونه
+      - bot_state:/var/lib/downloader_bot/state
       # لاگ‌های bot و worker روی یه ولوم مشترک - تسک daily_error_digest
       # (که تو worker اجرا می‌شه) باید خطاهای بات رو هم ببینه
       - logs_data:/app/logs
@@ -96,7 +107,7 @@ services:
     env_file: .env
     environment:
       REDIS_URL: redis://redis:6379/0
-      DATABASE_URL: postgresql+asyncpg://downloader:secure_password_123@postgres/downloader_bot
+      DATABASE_URL: postgresql+asyncpg://downloader:${POSTGRES_PASSWORD:-secure_password_123}@postgres/downloader_bot
       LOCAL_BOT_API_URL: http://telegram-bot-api:8081
     depends_on:
       redis:
@@ -122,7 +133,7 @@ services:
     env_file: .env
     environment:
       REDIS_URL: redis://redis:6379/0
-      DATABASE_URL: postgresql+asyncpg://downloader:secure_password_123@postgres/downloader_bot
+      DATABASE_URL: postgresql+asyncpg://downloader:${POSTGRES_PASSWORD:-secure_password_123}@postgres/downloader_bot
     depends_on:
       redis:
         condition: service_healthy
@@ -145,7 +156,7 @@ services:
       RUN_REDIS: "0"
       PORT: "8000"
       REDIS_URL: redis://redis:6379/0
-      DATABASE_URL: postgresql+asyncpg://downloader:secure_password_123@postgres/downloader_bot
+      DATABASE_URL: postgresql+asyncpg://downloader:${POSTGRES_PASSWORD:-secure_password_123}@postgres/downloader_bot
       LOCAL_BOT_API_URL: http://telegram-bot-api:8081
     depends_on:
       redis:
@@ -160,6 +171,7 @@ services:
       - logs_data:/app/logs
 
 volumes:
+  bot_state:
   redis_data:
   postgres_data:
   temp_data:

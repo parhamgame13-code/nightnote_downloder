@@ -6,6 +6,10 @@
 #   sudo mkdir -p /opt/downloader_bot /var/lib/downloader_bot
 #   sudo chown -R downloader:downloader /opt/downloader_bot /var/lib/downloader_bot
 #
+# ⚠️ فقط وقتی run.py رو اجرا *نمی‌کنی* لازمه: run.py (سرویس downloader-bot) با
+# DIRECT_LINK_ENABLED=true خودش همین وب‌سرور رو بالا میاره و فعال‌کردن هر
+# دو باعث تداخل پورت می‌شه (deploy.sh این واحد رو خودکار غیرفعال می‌کنه).
+#
 # این سرویس فقط HTTP ساده حرف می‌زنه - پشت nginx/caddy با TLS بذارینش.
 # (fputs روی دیسک: فقط DIRECT_LINK_DIR - برای همین ReadWritePaths همینه)
 
@@ -19,7 +23,7 @@ Type=simple
 User=downloader
 Group=downloader
 WorkingDirectory=/opt/downloader_bot
-ExecStart=/usr/bin/python3 -m webserver.direct_link_server
+ExecStart=/opt/downloader_bot/venv/bin/python -m webserver.direct_link_server
 Restart=always
 RestartSec=5
 
@@ -28,7 +32,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/downloader_bot
+ReadWritePaths=/opt/downloader_bot /var/lib/downloader_bot
 
 [Install]
 WantedBy=multi-user.target
