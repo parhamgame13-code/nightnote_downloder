@@ -73,6 +73,8 @@ class Settings(BaseSettings):
     # مسئولیت خودمونه، تو cleanup_temp_files انجام می‌شه.
     BOT_API_LOCAL_FILES_DIR: str = "/var/lib/telegram-bot-api"
     BOT_API_LOCAL_FILES_MAX_AGE_HOURS: int = 2
+    # پوشه‌ی داده‌ی پایدار بات (نشانگر logOut از سرور ابری و ...)
+    DATA_DIR: str = "/var/lib/downloader_bot"
 
     # بعضی فایل‌های فوروارد شده‌ی حجیم (۱-۲ گیگ) رو Local Bot API Server
     # موقع صدا زدن get_file باید اول از سرورهای تلگرام بگیره و رو دیسک خودش
@@ -177,19 +179,25 @@ def build_bot_session():
 
     from aiogram.client.session.aiohttp import AiohttpSession
 
-    proxy = (
-        settings.TELEGRAM_PROXY
-        or os.getenv("HTTPS_PROXY")
-        or os.getenv("https_proxy")
-        or os.getenv("HTTP_PROXY")
-        or os.getenv("http_proxy")
-    )
     kwargs = {"timeout": settings.BOT_SESSION_TIMEOUT}
-    if proxy:
-        kwargs["proxy"] = proxy
 
     if not settings.USE_LOCAL_BOT_API_SERVER:
+        proxy = (
+            settings.TELEGRAM_PROXY
+            or os.getenv("HTTPS_PROXY")
+            or os.getenv("https_proxy")
+            or os.getenv("HTTP_PROXY")
+            or os.getenv("http_proxy")
+        )
+        if proxy:
+            kwargs["proxy"] = proxy
         return AiohttpSession(**kwargs)
+
+    # با Local Bot API Server، بات فقط با localhost حرف می‌زنه - پروکسی محیط
+    # (HTTPS_PROXY) نباید روی ترافیک localhost:8081 اعمال بشه (قبلاً می‌شد و
+    # یا درخواست‌ها به پروکسی می‌رفتن یا بدون aiohttp-socks کل بات موقع import
+    # کرش می‌کرد). اتصال خودِ سرور محلی به تلگرام، اگه لازم باشه، با
+    # TELEGRAM_PROXY روی کانتینر telegram-bot-api (--proxy) تنظیم می‌شه.
 
     from aiogram.client.telegram import TelegramAPIServer
 

@@ -23,7 +23,7 @@ from bot.config import settings
 from db.crud import BotConfigCRUD, DownloadJobCRUD, UserCRUD
 from db.models import DownloadJob, DownloadStatus, FileType
 from utils.cache_key import get_cache_hash
-from utils.filename import safe_upload_filename
+from utils.filename import content_disposition, safe_upload_filename
 from utils.link_detector import LinkDetector, SiteType
 from utils.metadata import MetadataExtractor
 from utils.texts import get_text
@@ -628,7 +628,7 @@ async def serve_download(
             "Content-Range": f"bytes {start}-{end}/{file_size}",
             "Accept-Ranges": "bytes",
             "Content-Length": str(end - start + 1),
-            "Content-Disposition": f'{disposition}; filename="{filename}"',
+            "Content-Disposition": content_disposition(disposition, filename),
         }
         return StreamingResponse(_iter_range(), status_code=206, headers=headers, media_type=media_type)
 
@@ -638,7 +638,7 @@ async def serve_download(
         return FileResponse(
             path=file_path,
             media_type=media_type,
-            headers={"Content-Disposition": f'inline; filename="{filename}"'},
+            headers={"Content-Disposition": content_disposition("inline", filename)},
         )
     return FileResponse(path=file_path, media_type=media_type, filename=filename)
 

@@ -27,8 +27,12 @@ def _ip_is_dangerous(ip: "ipaddress._BaseAddress") -> bool:
     """آیا این IP خصوصی/لوکال/رزروشه؟ (آدرس IPv4 نگاشت‌شده در IPv6 هم باز می‌شه)"""
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
+    # is_global=False همه‌ی بازه‌های غیرعمومی رو می‌گیره که is_private
+    # پوشش نمی‌ده - مهم‌ترینش 100.64.0.0/10 (CGNAT / شبکه‌ی داخلی بعضی
+    # دیتاسنترها) و 192.0.0.0/24؛ چک‌های قبلی هم برای خوانایی نگه داشته شدن.
     return (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_reserved
