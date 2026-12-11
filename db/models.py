@@ -41,6 +41,11 @@ class User(Base):
     
     is_banned = Column(Boolean, default=False, index=True)
     ban_reason = Column(Text, nullable=True)
+
+    # پرمیوم: سقف دانلود روزانه روش اعمال نمی‌شه (ادمین با /premium ست می‌کنه)
+    is_premium = Column(Boolean, default=False)
+    # تأیید یک‌باره‌ی «۱۸+» قبل از اولین استفاده از بخش بزرگسال
+    adult_confirmed = Column(Boolean, default=False)
     
     daily_download_count = Column(Integer, default=0)
     last_download_date = Column(Date, nullable=True)
@@ -196,6 +201,20 @@ class BotConfig(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     __table_args__ = ()
+
+
+class SupportMessage(Base):
+    """پیام‌های پشتیبانیِ کاربرها - تا ادمین از پنل، دیده‌نشده‌ها رو مرور کنه
+    (قبلاً فقط برای ادمین فوروارد می‌شد و اگه اون لحظه از دست می‌رفت، گم می‌شد)"""
+    __tablename__ = "support_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_telegram_id = Column(BigInteger, nullable=False, index=True)
+    username = Column(String(255), nullable=True)
+    full_name = Column(String(255), nullable=True)
+    text = Column(Text, nullable=False)
+    seen = Column(Boolean, default=False, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
 
 class DownloadStats(Base):

@@ -66,6 +66,12 @@ from utils.cloud_downloader import (
     resolve_mediafire, resolve_google_drive, download_mega_file,
 )
 from utils.texts import get_text
+from utils.ytdlp_extra import (
+    extra_ytdlp_args, impersonate_target, resolve_cookie_file, extract_mp3, pick_downloaded_media,
+)
+from utils.adult_sites import is_adult_url
+from utils.button_style import ButtonStyleFallbackMiddleware
+from utils.janitor import has_free_space, human_size, find_orphan_entries, remove_entries
 from worker import concurrency
 
 
@@ -85,6 +91,7 @@ def _init_worker_bot(**kwargs):
     global bot
     bot = Bot(token=settings.BOT_TOKEN, session=build_bot_session())
     bot.session.middleware(PremiumEmojiRequestMiddleware())
+    bot.session.middleware(ButtonStyleFallbackMiddleware())
 
 # تارگت impersonate برای yt-dlp (نیازمند نصب curl_cffi - به requirements.txt اضافه شد)
 # روی "chrome" ثابت گذاشتیم چون رایج‌ترین و پایدارترین تارگتیه که curl_cffi پشتیبانی می‌کنه
@@ -109,7 +116,30 @@ def _impersonate_args(url: str) -> list[str]:
     برای یوتیوب خالی برمی‌گردونه."""
     if any(host in url for host in _IMPERSONATE_EXCLUDED_HOSTS):
         return []
-    return ['--impersonate', IMPERSONATE_TARGET]
+    # بدون curl_cffi، yt-dlp با «Impersonate target not available» کل دانلود رو
+    # fail می‌کنه - پس فقط وقتی واقعاً در دسترسه (ImpersonateTarget.from_str)
+    target = impersonate_target()
+    if not target:
+        return []
+    return ['--impersonate', target or IMPERSONATE_TARGET]
+
+
+# کیفیت «🎵 فقط آهنگ» کارت اطلاعات: ویدیو (تا 720p) دانلود و بعد با ffmpeg
+# MP3 192k ازش استخراج می‌شه - برای تیک‌تاک/ریلز خیلی مطمئن‌تر از مانیفست‌های
+# صوتی جدا (که مثلاً تیک‌تاک باهاشون خطای 10101 می‌ده).
+MP3_FROM_VIDEO_QUALITY = "mp3v"
+MP3_FROM_VIDEO_FORMAT = "b[height<=720]/bv*[height<=720]+ba/b/bv*+ba"
+
+
+def _extra_args(url: str) -> list[str]:
+    """Referer (origin خودِ لینک) + POT provider یوتیوب + کوکی عمومیِ آپلودی
+    ادمین (فقط برای سایت‌هایی که منطق کوکی اختصاصی خودشون رو ندارن)."""
+    args = extra_ytdlp_args(url, pot_base_url=settings.YTDLP_POT_PROVIDER_URL)
+    is_special = any(h in url for h in _IMPERSONATE_EXCLUDED_HOSTS)
+    generic_cookie = resolve_cookie_file(None, settings.COOKIES_FILE)
+    if generic_cookie and not is_special:
+        args += ['--cookies', generic_cookie]
+    return args
 
 
 def _is_youtube_url(url: str) -> bool:
@@ -1040,6 +1070,31 @@ def _prepare_video_note(video_path: Path, temp_dir: Path) -> Optional[Path]:
     return None
 
 
+LOW_DISK_ALERT_KEY = "low_disk_alert_at"
+LOW_DISK_ALERT_INTERVAL = 3600  # حداکثر ساعتی یک هشدار به ادمین‌ها
+
+
+async def _alert_admins_low_disk(session, free) -> None:
+    now = int(time.time())
+    try:
+        last = await BotConfigCRUD.get_int(session, LOW_DISK_ALERT_KEY, 0)
+    except Exception:
+        last = 0
+    if now - last < LOW_DISK_ALERT_INTERVAL:
+        return
+    await BotConfigCRUD.set(session, LOW_DISK_ALERT_KEY, str(now))
+    text = (
+        f"⚠️ <b>فضای دیسک کمه</b>: فقط {human_size(free)} آزاده "
+        f"(حداقل لازم: {settings.MIN_FREE_DISK_MB} MB).\n"
+        "دانلودهای جدید تا آزاد شدن فضا شروع نمی‌شن."
+    )
+    for admin_id in settings.ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, text, parse_mode="HTML")
+        except Exception as e:
+            logger.warning(f"ارسال هشدار کمبود دیسک به ادمین {admin_id} ناموفق بود: {e}")
+
+
 @celery_app.task(bind=True, queue='download')
 def download_file(self, job_id: int, quality: str = "best"):
     """دانلود فایل"""
@@ -1069,6 +1124,23 @@ def download_file(self, job_id: int, quality: str = "best"):
 
             if job.status == DownloadStatus.CANCELLED:
                 logger.info(f"job {job_id} قبل از شروع لغو شده بود، رد شد")
+                return None
+
+            # چک فضای آزاد دیسک *قبل* از هر دانلود (نه فقط هر ۱۵ دقیقه): دانلود
+            # روی دیسکِ تقریباً پر، هم خودش نصفه می‌مونه هم بقیه‌ی jobها رو خراب می‌کنه
+            enough, free = has_free_space(settings.TEMP_DIR, settings.MIN_FREE_DISK_MB)
+            if not enough:
+                logger.warning(f"job {job_id}: فضای آزاد دیسک کمه ({human_size(free)})، دانلود شروع نشد")
+                await DownloadJobCRUD.update_status(
+                    session, job_id, DownloadStatus.FAILED, error_msg="low disk space"
+                )
+                await _notify_failure(
+                    job.chat_id, job_id,
+                    "💾 فضای سرور موقتاً پره و دانلود شروع نشد. چند دقیقه دیگه دوباره امتحان کن.",
+                    message_id=job.message_id,
+                )
+                await _delete_status_message(job)
+                await _alert_admins_low_disk(session, free)
                 return None
 
             # بروزرسانی وضعیت
@@ -1670,8 +1742,9 @@ def download_file(self, job_id: int, quality: str = "best"):
                                     force=True,
                                 )
                                 retry_args = ['--extractor-args', f'youtube:player_client={client}']
-                                if settings.YOUTUBE_COOKIE_FILE:
-                                    retry_args += ['--cookies', settings.YOUTUBE_COOKIE_FILE]
+                                _yt_cookie = resolve_cookie_file(settings.YOUTUBE_COOKIE_FILE, settings.COOKIES_FILE)
+                                if _yt_cookie:
+                                    retry_args += ['--cookies', _yt_cookie]
                                 retry_cmd = cmd[:1] + retry_args + cmd[1:]
                                 returncode, stderr_text = await _run_ytdlp_with_progress(
                                     retry_cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details
@@ -1881,9 +1954,10 @@ def download_file(self, job_id: int, quality: str = "best"):
                         SiteType.INSTAGRAM.value, SiteType.INSTAGRAM_REEL.value
                     )
                     cookie_args = []
+                    _ig_cookie = resolve_cookie_file(settings.INSTAGRAM_COOKIE_FILE, settings.COOKIES_FILE)
                     instagram_cookie_args = (
-                        ['--cookies', settings.INSTAGRAM_COOKIE_FILE]
-                        if is_instagram_job and settings.INSTAGRAM_COOKIE_FILE
+                        ['--cookies', _ig_cookie]
+                        if is_instagram_job and _ig_cookie
                         else []
                     )
 
@@ -1893,7 +1967,21 @@ def download_file(self, job_id: int, quality: str = "best"):
                     # چک پایین‌تر (video_format != "best") با NameError کرش می‌کرد
                     video_format = None
 
-                    if job.file_type == FileType.AUDIO:
+                    if job.file_type == FileType.AUDIO and quality == MP3_FROM_VIDEO_QUALITY:
+                        # «فقط آهنگ» از کارت اطلاعات: اول خودِ ویدیو، بعد ffmpeg
+                        # (پایین‌تر، بعد از پیدا کردن فایل) MP3 192k ازش درمیاره
+                        cmd = [
+                            'yt-dlp',
+                            '--format', MP3_FROM_VIDEO_FORMAT,
+                            '--merge-output-format', 'mp4',
+                            '-o', outtmpl,
+                            '--no-playlist',
+                            *_impersonate_args(job.url),
+                            *_extra_args(job.url),
+                            *cookie_args,
+                            job.url
+                        ]
+                    elif job.file_type == FileType.AUDIO:
                         # استخراج فقط صدا و تبدیل به mp3
                         # --embed-thumbnail: تامبنیل خودِ ویدیو (که yt-dlp همینجوری
                         # هم برای هر لینک می‌گیره) رو به‌عنوان کاور/عکس پوشه تو خودِ
@@ -1912,6 +2000,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                             '-o', outtmpl,
                             '--no-playlist',
                             *_impersonate_args(job.url),
+                            *_extra_args(job.url),
                             *cookie_args,
                             job.url
                         ]
@@ -1951,6 +2040,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                             '-o', outtmpl,
                             '--no-playlist',
                             *_impersonate_args(job.url),
+                            *_extra_args(job.url),
                             *cookie_args,
                             job.url
                         ]
@@ -1978,6 +2068,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                             '-o', outtmpl,
                             '--no-playlist',
                             *_impersonate_args(job.url),
+                            *_extra_args(job.url),
                             *cookie_args,
                             job.url
                         ]
@@ -2060,8 +2151,9 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 force=True,
                             )
                             youtube_retry_args = ['--extractor-args', f'youtube:player_client={client}']
-                            if settings.YOUTUBE_COOKIE_FILE:
-                                youtube_retry_args += ['--cookies', settings.YOUTUBE_COOKIE_FILE]
+                            _yt_cookie = resolve_cookie_file(settings.YOUTUBE_COOKIE_FILE, settings.COOKIES_FILE)
+                            if _yt_cookie:
+                                youtube_retry_args += ['--cookies', _yt_cookie]
                             retry_cmd = cmd[:-1] + youtube_retry_args + [cmd[-1]]
                             returncode, stderr_text = await _run_ytdlp_with_progress(
                                 retry_cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details
@@ -2098,7 +2190,10 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 )
                                 tt_media = await fetch_tiktok_video(job.url)
                                 media_url = None
-                                if tt_media and job.file_type == FileType.AUDIO:
+                                if tt_media and job.file_type == FileType.AUDIO and quality == MP3_FROM_VIDEO_QUALITY:
+                                    # ویدیو رو می‌گیریم و پایین‌تر با ffmpeg MP3 می‌سازیم
+                                    media_url = tt_media.video_url or tt_media.audio_url
+                                elif tt_media and job.file_type == FileType.AUDIO:
                                     media_url = tt_media.audio_url or tt_media.video_url
                                 elif tt_media:
                                     media_url = tt_media.video_url
@@ -2108,7 +2203,10 @@ def download_file(self, job_id: int, quality: str = "best"):
                                         media_url, temp_dir, status=status, details=_details
                                     )
                                     if fb_path and not fb_path.suffix:
-                                        ext = ".mp3" if job.file_type == FileType.AUDIO else ".mp4"
+                                        ext = (
+                                            ".mp3" if job.file_type == FileType.AUDIO
+                                            and quality != MP3_FROM_VIDEO_QUALITY else ".mp4"
+                                        )
                                         fb_path = fb_path.rename(fb_path.with_suffix(ext))
                                     if fb_path and fb_path.exists():
                                         tiktok_fallback_ok = True
@@ -2149,7 +2247,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                         if (
                             not tiktok_fallback_ok
                             and job.detected_site in (SiteType.INSTAGRAM.value, SiteType.INSTAGRAM_REEL.value)
-                            and job.file_type != FileType.AUDIO
+                            and (job.file_type != FileType.AUDIO or quality == MP3_FROM_VIDEO_QUALITY)
                         ):
                             # اکسترکتور ویدیوی yt-dlp برای اینستاگرام این‌روزها زیاد با
                             # "HTTP Error 400" (کوکی منقضی/rate limit) fail می‌شه. قبل
@@ -2349,6 +2447,31 @@ def download_file(self, job_id: int, quality: str = "best"):
                         return None
 
                     file_path = files[0]
+                    if quality == MP3_FROM_VIDEO_QUALITY:
+                        # .part/تامبنیل نباید جای ویدیوی اصلی برداشته بشه
+                        file_path = pick_downloaded_media(files) or file_path
+
+                if job.file_type == FileType.AUDIO and quality == MP3_FROM_VIDEO_QUALITY:
+                    await status.update(
+                        _status_text("🎵", "در حال جدا کردن آهنگ (MP3 192k)...", percent=100, details=_details),
+                        force=True,
+                    )
+                    mp3_path = await asyncio.to_thread(extract_mp3, file_path)
+                    if not mp3_path:
+                        await DownloadJobCRUD.update_status(
+                            session, job_id, DownloadStatus.FAILED,
+                            error_msg="استخراج MP3 با ffmpeg ناموفق بود"
+                        )
+                        await DownloadStatsCRUD.increment_today(session, successful=False, site=job.detected_site)
+                        await _notify_failure(
+                            job.chat_id, job_id,
+                            "جدا کردن آهنگ از این ویدیو ممکن نشد (شاید ویدیو صدا نداره).",
+                            message_id=job.message_id
+                        )
+                        await _delete_status_message(job)
+                        _remove_job_dir(job_id)
+                        return None
+                    file_path = mp3_path
 
                 if job.file_type == FileType.VIDEO_NOTE:
                     await status.update(
@@ -3111,7 +3234,8 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     
                     # ثبت در cache - به‌جز محتوای خودتخریب، چون کش کردنش دقیقاً هدف
                     # خودتخریب (کم‌کردن ردپا/جلوگیری از توزیع آسون‌تر) رو خنثی می‌کنه
-                    if not self_destruct_seconds:
+                    # بخش ۱۸+ هم هیچ‌وقت کش نمی‌شه (فایل بین کاربرها به اشتراک گذاشته نشه)
+                    if not self_destruct_seconds and not is_adult_url(job.url):
                         cache_hash = get_cache_hash(job.url, job.selected_quality or "best", actual_file_type.value)
                         await FileCacheCRUD.create(
                             session,
@@ -3367,6 +3491,40 @@ def cleanup_temp_files():
                             logger.info(f"فایل کشِ Local Bot API پاک شد: {file_path}")
                     except Exception as e:
                         logger.error(f"خطا در پاک‌سازی فایل کش Local Bot API {file_path}: {e}")
+
+
+async def _active_job_ids() -> list[int]:
+    from sqlalchemy import select
+    from db.models import DownloadJob
+
+    active = (DownloadStatus.PENDING, DownloadStatus.DETECTING, DownloadStatus.DOWNLOADING, DownloadStatus.UPLOADING)
+    async with async_session_maker() as session:
+        rows = await session.execute(select(DownloadJob.id).where(DownloadJob.status.in_(active)))
+        return [r[0] for r in rows.all()]
+
+
+@celery_app.task(queue='default')
+def sweep_orphan_temp_files():
+    """جاروی دوره‌ای (هر ۱۵ دقیقه، beat): فایل/پوشه‌های TEMP_DIR که بیشتر از
+    TEMP_ORPHAN_MAX_AGE_MINUTES دست نخوردن و مال هیچ job فعالی نیستن - مثلاً
+    باقی‌مونده‌ی ورکری که وسط دانلود کرش کرد. (cleanup_temp_files ساعتی فقط
+    پوشه‌های بالای ۲۴ ساعت رو پاک می‌کنه.)"""
+    temp_dir = Path(settings.TEMP_DIR)
+    if not temp_dir.exists():
+        return 0
+    try:
+        active = run_async(_active_job_ids())
+    except Exception as e:
+        # بدون لیست jobهای فعال ریسک پاک کردن دانلود در جریان هست - این دور رد می‌شه
+        logger.warning(f"جاروی فایل‌های یتیم: گرفتن jobهای فعال ناموفق بود، رد شد: {e}")
+        return 0
+    stale = find_orphan_entries(
+        temp_dir, max_age=settings.TEMP_ORPHAN_MAX_AGE_MINUTES * 60, active_job_ids=active,
+    )
+    removed, freed = remove_entries(stale)
+    if removed:
+        logger.info(f"جاروی فایل‌های یتیم: {removed} مورد ({human_size(freed)}) پاک شد")
+    return removed
 
 
 def _disk_usage_percent_for(paths: list[str]) -> Optional[float]:

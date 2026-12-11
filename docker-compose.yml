@@ -28,6 +28,30 @@ services:
       - "127.0.0.1:8081:8081"
     volumes:
       - bot_api_data:/var/lib/telegram-bot-api
+    mem_limit: 1g
+    healthcheck:
+      # ایمیج alpine-ه و nc (busybox) داره؛ فقط باز بودن پورت HTTP سرور
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8081 || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+  # POT provider یوتیوب (bgutil-ytdlp-pot-provider) - توکن «proof of origin»
+  # برای دور زدن «Sign in to confirm you're not a bot». پلاگینِ پایتونیش
+  # (requirements.txt) از طریق YTDLP_POT_PROVIDER_URL به این سرویس وصل می‌شه؛
+  # اگه این سرویس پایین باشه، yt-dlp فقط هشدار می‌ده و بدون توکن ادامه می‌ده.
+  pot:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: downloader_pot
+    restart: always
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:4416/ping',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
   redis:
     image: redis:7-alpine
@@ -78,6 +102,8 @@ services:
       DATABASE_URL: postgresql+asyncpg://downloader:${POSTGRES_PASSWORD:-secure_password_123}@postgres/downloader_bot
       LOCAL_BOT_API_URL: http://telegram-bot-api:8081
       DATA_DIR: /var/lib/downloader_bot/state
+      YTDLP_POT_PROVIDER_URL: http://pot:4416
+      COOKIES_FILE: /var/lib/downloader_bot/cookies/cookies.txt
     depends_on:
       redis:
         condition: service_healthy
@@ -95,6 +121,18 @@ services:
       # لاگ‌های bot و worker روی یه ولوم مشترک - تسک daily_error_digest
       # (که تو worker اجرا می‌شه) باید خطاهای بات رو هم ببینه
       - logs_data:/app/logs
+      # cookies.txt که ادمین از پنل آپلود می‌کنه - مشترک با worker (yt-dlp اون‌جا اجرا می‌شه)
+      - cookies_data:/var/lib/downloader_bot/cookies
+      # با Local Bot API (--local)، فایلی که ادمین می‌فرسته (cookies.txt) رو
+      # get_file به‌صورت مسیر محلی برمی‌گردونه - بات باید همون ولوم رو ببینه
+      - bot_api_data:/var/lib/telegram-bot-api:ro
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD", "python", "scripts/healthcheck.py", "bot"]
+      interval: 90s
+      timeout: 15s
+      retries: 4
+      start_period: 60s
 
   worker:
     build: .
@@ -109,6 +147,8 @@ services:
       REDIS_URL: redis://redis:6379/0
       DATABASE_URL: postgresql+asyncpg://downloader:${POSTGRES_PASSWORD:-secure_password_123}@postgres/downloader_bot
       LOCAL_BOT_API_URL: http://telegram-bot-api:8081
+      YTDLP_POT_PROVIDER_URL: http://pot:4416
+      COOKIES_FILE: /var/lib/downloader_bot/cookies/cookies.txt
     depends_on:
       redis:
         condition: service_healthy
@@ -124,6 +164,16 @@ services:
       # ولوم سرور محلی رو ببینه، وگرنه دیسک دوبله می‌مونه
       - bot_api_data:/var/lib/telegram-bot-api
       - logs_data:/app/logs
+      - cookies_data:/var/lib/downloader_bot/cookies
+    # سقف حافظه تا یه ffmpeg/merge غول‌پیکر کل سرور رو نخوابونه
+    mem_limit: 2g
+    healthcheck:
+      # pool=solo وسط دانلود به inspect ping جواب نمی‌ده - فقط زنده‌بودن پروسه
+      test: ["CMD", "python", "scripts/healthcheck.py", "process", "celery"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
   beat:
     build: .
@@ -139,6 +189,13 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "python", "scripts/healthcheck.py", "process", "celery"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
   # نسخه‌ی وب (FastAPI) — فقط وب؛ بات/ورکر/beat سرویس‌های جدا هستن.
   # run_all.py با فلگ‌های RUN_BOT=0/RUN_WORKER=0/RUN_BEAT=0 فقط وب رو بالا
@@ -169,6 +226,13 @@ services:
       - temp_data:/tmp/downloader_bot
       - direct_links_data:/var/lib/downloader_bot/direct_links
       - logs_data:/app/logs
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD", "python", "scripts/healthcheck.py", "http", "http://127.0.0.1:8000/healthz"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
 
 volumes:
   bot_state:
@@ -178,6 +242,7 @@ volumes:
   direct_links_data:
   bot_api_data:
   logs_data:
+  cookies_data:
 
 networks:
   default:

@@ -65,6 +65,15 @@ class MediaMetadata:
         return f"{minutes:02d}:{secs:02d}"
 
 
+def _pot_base_url() -> str:
+    try:
+        from bot.config import settings
+
+        return settings.YTDLP_POT_PROVIDER_URL
+    except Exception:
+        return ""
+
+
 class MetadataExtractor:
     """استخراج metadata با yt-dlp"""
 
@@ -93,9 +102,15 @@ class MetadataExtractor:
                 '--no-warnings',
                 '--no-playlist',
             ]
-            # یوتیوب/یوتیوب‌میوزیک: impersonate باعث گیر کردن/تایم‌اوت می‌شه، پس اعمال نمی‌کنیم
-            if not any(h in url for h in ("youtube.com", "youtu.be", "music.youtube.com")):
-                cmd += ['--impersonate', 'chrome']
+            # یوتیوب/یوتیوب‌میوزیک: impersonate باعث گیر کردن/تایم‌اوت می‌شه، پس اعمال نمی‌کنیم.
+            # بدون curl_cffi هم اصلاً اضافه نمی‌شه (وگرنه yt-dlp کل درخواست رو fail می‌کنه)
+            from utils.ytdlp_extra import extra_ytdlp_args, impersonate_target
+
+            target = impersonate_target()
+            if target and not any(h in url for h in ("youtube.com", "youtu.be", "music.youtube.com")):
+                cmd += ['--impersonate', target]
+            # Referer همون origin + POT provider یوتیوب (اگه تنظیم شده باشه)
+            cmd += extra_ytdlp_args(url, pot_base_url=_pot_base_url())
 
             if cookie_file:
                 cmd += ['--cookies', cookie_file]

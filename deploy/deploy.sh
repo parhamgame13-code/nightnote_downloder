@@ -49,6 +49,12 @@ SERVICE_NAME="downloader-bot"
 BOT_API_CONTAINER="telegram-bot-api"
 BOT_API_IMAGE="${BOT_API_IMAGE:-aiogram/telegram-bot-api:latest}"
 BOT_API_PORT="${BOT_API_PORT:-8081}"
+# POT provider یوتیوب (bgutil-ytdlp-pot-provider) - ضدبات «Sign in to confirm
+# you're not a bot». پیش‌فرض: اگه Docker هست، کانتینرش بالا میاد. خاموش: POT_PROVIDER=0
+POT_PROVIDER="${POT_PROVIDER:-1}"
+POT_CONTAINER="bgutil-pot-provider"
+POT_IMAGE="${POT_IMAGE:-brainicism/bgutil-ytdlp-pot-provider:latest}"
+POT_PORT="${POT_PORT:-4416}"
 NONINTERACTIVE="${NONINTERACTIVE:-0}"
 DRY_RUN="${DRY_RUN:-0}"
 SKIP_TOKEN_CHECK="${SKIP_TOKEN_CHECK:-0}"
@@ -559,6 +565,7 @@ else
     upsert_env MAX_FILE_SIZE_MB 50
 fi
 [ -n "${TELEGRAM_PROXY:-}" ] && upsert_env TELEGRAM_PROXY "$TELEGRAM_PROXY"
+upsert_env COOKIES_FILE "$COOKIES_DIR/cookies.txt"   # آپلود cookies.txt از پنل ادمین (/admin ← 🍪)
 upsert_env DIRECT_LINK_ENABLED "$([ "$DIRECT_LINK_ON" = "1" ] && echo true || echo false)"
 if [ "$DIRECT_LINK_ON" = "1" ]; then
     upsert_env DIRECT_LINK_PORT "$DIRECT_LINK_PORT"
@@ -652,6 +659,31 @@ else
             docker stop "$BOT_API_CONTAINER" >/dev/null 2>&1 || true
         fi
     fi
+fi
+
+# ---------------------------------------------------------------- ۸ب) POT provider یوتیوب (اختیاری)
+# فقط اگه Docker از قبل در دسترسه (برای این یکی Docker نصب نمی‌کنیم). اگه
+# بالا نیاد، YTDLP_POT_PROVIDER_URL خالی می‌مونه و بات بدون توکن کار می‌کنه.
+if [ "$POT_PROVIDER" = "1" ] && { [ "$DRY_RUN" = "1" ] || docker info >/dev/null 2>&1; }; then
+    step "۸ب) POT provider یوتیوب (Docker)"
+    if [ "$DRY_RUN" != "1" ] && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$POT_CONTAINER"; then
+        ok "کانتینر $POT_CONTAINER از قبل در حال اجراست."
+    else
+        run docker rm -f "$POT_CONTAINER" >/dev/null 2>&1 || true
+        run docker pull -q "$POT_IMAGE" >/dev/null || warn "docker pull ناموفق بود — اگه ایمیج محلی هست ادامه می‌ده."
+        run docker run -d --name "$POT_CONTAINER" --restart unless-stopped \
+            -p "127.0.0.1:${POT_PORT}:4416" "$POT_IMAGE" >/dev/null \
+            || warn "اجرای POT provider ناموفق بود — یوتیوب بدون توکن ادامه می‌ده."
+    fi
+    if [ "$DRY_RUN" = "1" ] || docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$POT_CONTAINER"; then
+        upsert_env YTDLP_POT_PROVIDER_URL "http://127.0.0.1:${POT_PORT}"
+        ok "POT provider روی 127.0.0.1:${POT_PORT}."
+    else
+        upsert_env YTDLP_POT_PROVIDER_URL ""
+    fi
+else
+    [ "$POT_PROVIDER" = "1" ] && info "Docker در دسترس نیست — POT provider یوتیوب رد شد (اختیاریه)."
+    upsert_env YTDLP_POT_PROVIDER_URL ""
 fi
 
 # ---------------------------------------------------------------- ۹) مالکیت + venv

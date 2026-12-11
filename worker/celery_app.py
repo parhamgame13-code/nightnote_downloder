@@ -65,6 +65,10 @@ celery_app.conf.update(
             'task': 'worker.tasks.cleanup_temp_files',
             'schedule': 3600.0,  # هر یک ساعت
         },
+        'sweep-orphan-temp-files-every-15m': {
+            'task': 'worker.tasks.sweep_orphan_temp_files',
+            'schedule': 900.0,  # فایل‌های موقت یتیم (> TEMP_ORPHAN_MAX_AGE_MINUTES)
+        },
         'check-disk-space-every-15m': {
             'task': 'worker.tasks.check_disk_space',
             'schedule': 900.0,  # هر ۱۵ دقیقه - هشدار ادمین + بستن موقت دانلودها
