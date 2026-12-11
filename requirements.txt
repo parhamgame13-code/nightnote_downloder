@@ -3,6 +3,9 @@ aiogram==3.34.0  # پین‌شده - بات از style دکمه‌ها/Rich Mess
 
 # دانلود
 yt-dlp==2026.7.4
+# POT provider یوتیوب (پلاگین yt-dlp) - با سرویس bgutil-ytdlp-pot-provider (پورت 4416)
+# کار می‌کنه؛ آدرسش YTDLP_POT_PROVIDER_URL. بدون سرویس فقط هشدار می‌ده، خطا نه.
+bgutil-ytdlp-pot-provider==2.0.2
 httpx==0.28.1
 aiohttp-socks==0.12.0  # aiogram برای هر پروکسی (TELEGRAM_PROXY / HTTPS_PROXY) لازمش داره
 mega.py==1.0.8  # برای دانلود MEGA (رمزنگاری end-to-end رو خودش هندل می‌کنه)

@@ -7,7 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from db.models import (
     User, DownloadJob, FileCache, BotConfig, DownloadStatus,
-    FileType, DownloadStats
+    FileType, DownloadStats, SupportMessage
 )
 
 
@@ -116,6 +116,25 @@ class UserCRUD:
             user.ban_reason = None
             await session.commit()
     
+    @staticmethod
+    async def set_premium(session: AsyncSession, telegram_id: int, value: bool) -> bool:
+        """پرمیوم کردن/برداشتن - False یعنی کاربر پیدا نشد"""
+        user = await UserCRUD.get_by_id(session, telegram_id)
+        if not user:
+            return False
+        user.is_premium = bool(value)
+        await session.commit()
+        return True
+
+    @staticmethod
+    async def set_adult_confirmed(session: AsyncSession, telegram_id: int, value: bool = True) -> bool:
+        user = await UserCRUD.get_by_id(session, telegram_id)
+        if not user:
+            return False
+        user.adult_confirmed = bool(value)
+        await session.commit()
+        return True
+
     @staticmethod
     async def increment_daily_count(session: AsyncSession, telegram_id: int):
         """افزایش تعداد دانلود روزانه"""
@@ -668,6 +687,47 @@ class BotConfigCRUD:
         stmt = sa_delete(BotConfig).where(BotConfig.key == key)
         await session.execute(stmt)
         await session.commit()
+
+
+class SupportMessageCRUD:
+    """پیام‌های پشتیبانی"""
+
+    @staticmethod
+    async def add(session: AsyncSession, user_telegram_id: int, text: str,
+                  username: str | None = None, full_name: str | None = None) -> SupportMessage:
+        msg = SupportMessage(
+            user_telegram_id=user_telegram_id, username=username,
+            full_name=full_name, text=(text or "")[:4000],
+        )
+        session.add(msg)
+        await session.commit()
+        await session.refresh(msg)
+        return msg
+
+    @staticmethod
+    async def count_unseen(session: AsyncSession) -> int:
+        stmt = select(func.count(SupportMessage.id)).where(SupportMessage.seen.is_(False))
+        return int((await session.execute(stmt)).scalar() or 0)
+
+    @staticmethod
+    async def list_unseen(session: AsyncSession, limit: int = 10) -> list[SupportMessage]:
+        stmt = (
+            select(SupportMessage)
+            .where(SupportMessage.seen.is_(False))
+            .order_by(SupportMessage.created_at.asc(), SupportMessage.id.asc())
+            .limit(limit)
+        )
+        return list((await session.execute(stmt)).scalars().all())
+
+    @staticmethod
+    async def mark_seen(session: AsyncSession, ids: list[int]) -> int:
+        if not ids:
+            return 0
+        result = await session.execute(
+            update(SupportMessage).where(SupportMessage.id.in_(ids)).values(seen=True)
+        )
+        await session.commit()
+        return result.rowcount or 0
 
 
 class DownloadStatsCRUD:

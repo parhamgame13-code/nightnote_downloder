@@ -28,6 +28,8 @@ from utils.link_detector import LinkDetector, SiteType
 from utils.metadata import MetadataExtractor
 from utils.texts import get_text
 from utils.url_safety import url_is_safe_to_fetch
+from utils.adult_sites import is_adult_url
+from utils.limits import MAINTENANCE_KEY, get_daily_limit, is_over_daily_limit
 from webapp import storage
 from webapp.deps import (
     WebIdentity,
@@ -155,6 +157,8 @@ async def _check_gates(session: AsyncSession) -> None:
     enabled = await BotConfigCRUD.get_bool(session, "bot_enabled", True)
     if not enabled:
         raise HTTPException(status_code=503, detail="سرویس دانلود موقتاً خاموش است. لطفاً بعداً امتحان کن.")
+    if await BotConfigCRUD.get_bool(session, MAINTENANCE_KEY, False):
+        raise HTTPException(status_code=503, detail="🔧 سرویس در حال به‌روزرسانیه. کمی بعد امتحان کن.")
     disk_state = await BotConfigCRUD.get(session, "disk_space_state") or "ok"
     if disk_state != "ok":
         raise HTTPException(status_code=503, detail="دیسک سرور پر شده و دانلودهای جدید موقتاً بسته است.")
@@ -311,6 +315,8 @@ async def inspect_url(
     url = _normalize_url(payload.url)
     if not LinkDetector.is_valid_url(url):
         raise HTTPException(status_code=400, detail="لینک معتبر نیست. یه URL کامل بفرست.")
+    if is_adult_url(url):
+        raise HTTPException(status_code=400, detail="این لینک تو نسخه‌ی وب پشتیبانی نمی‌شه.")
     if not await url_is_safe_to_fetch(url):
         raise HTTPException(status_code=400, detail="این لینک امن نیست و رد شد (آدرس داخلی/خصوصی).")
     return await _inspect_url(url)
@@ -331,13 +337,18 @@ async def create_job(
         raise HTTPException(status_code=400, detail="لینک معتبر نیست. یه URL کامل بفرست.")
     if not await url_is_safe_to_fetch(url):
         raise HTTPException(status_code=400, detail="این لینک امن نیست و رد شد (آدرس داخلی/خصوصی).")
+    if is_adult_url(url):
+        # بخش ۱۸+ فقط تو چت خصوصی بات با تأیید سن - وب هیچ‌وقت
+        raise HTTPException(status_code=400, detail="این لینک تو نسخه‌ی وب پشتیبانی نمی‌شه.")
     quality = payload.quality or "best"
     if quality not in VALID_QUALITIES:
         raise HTTPException(status_code=400, detail="کیفیت انتخاب‌شده معتبر نیست.")
 
     today_count = await DownloadJobCRUD.count_today_by_user(session, identity.user_id, only_uploads=False)
-    if today_count >= settings.MAX_DAILY_DOWNLOADS:
-        limit_text = await get_text(session, "text_daily_limit", limit=settings.MAX_DAILY_DOWNLOADS)
+    daily_limit = await get_daily_limit(session)
+    web_user = await UserCRUD.get_by_pk(session, identity.user_id)
+    if is_over_daily_limit(today_count, daily_limit, is_premium=bool(web_user and web_user.is_premium)):
+        limit_text = await get_text(session, "text_daily_limit", limit=daily_limit)
         raise HTTPException(status_code=429, detail=limit_text)
 
     info = await _inspect_url(url)

@@ -36,8 +36,13 @@ curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downlod
 6. **logOut یک‌باره از سرور ابری تلگرام** (طبق [مستندات رسمی](https://core.telegram.org/bots/api#logout)
    قبل از اولین استفاده از سرور محلی لازمه) — idempotent، با نشانگر؛ خودِ بات هم موقع استارت چکش می‌کنه
 7. venv + `requirements.txt` + migration دیتابیس (`python -m db.migrate`)
-8. سرویس systemd `downloader-bot` (بات + ورکر Celery + beat + وب‌سرور لینک مستقیم) — استارت خودکار بعد از ریبوت
-9. چک سلامت (سرویس، polling بات، getMe روی سرور محلی، وب‌سرور لینک مستقیم) و خلاصه‌ی فارسی
+8. **POT provider یوتیوب (اختیاری)**: اگه Docker در دسترس باشه، کانتینر
+   `brainicism/bgutil-ytdlp-pot-provider` روی `127.0.0.1:4416` بالا میاد و
+   `YTDLP_POT_PROVIDER_URL` تو `.env` ست می‌شه (خاموش: `POT_PROVIDER=0`). بدون
+   Docker رد می‌شه و یوتیوب بدون توکن کار می‌کنه. `COOKIES_FILE` هم روی
+   `/opt/downloader_bot/cookies/cookies.txt` ست می‌شه (آپلود از پنل `/admin` ← 🍪)
+9. سرویس systemd `downloader-bot` (بات + ورکر Celery + beat + وب‌سرور لینک مستقیم) — استارت خودکار بعد از ریبوت
+10. چک سلامت (سرویس، polling بات، getMe روی سرور محلی، وب‌سرور لینک مستقیم) و خلاصه‌ی فارسی
 
 ### آپدیت / تغییر تنظیمات
 
@@ -59,7 +64,13 @@ curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downlod
 متغیرهای دیگه: `USE_LOCAL_BOT_API=0|1`، `DB=postgres`، `DIRECT_LINK_ENABLED=true`،
 `DIRECT_LINK_PORT`، `DIRECT_LINK_PUBLIC_URL`، `INSTAGRAM_COOKIE_FILE=/path`،
 `YOUTUBE_COOKIE_FILE=/path`، `CHANNEL_USERNAME`، `ALLOWED_GROUP_IDS`،
-`TELEGRAM_PROXY=http://...` (پروکسی سرور محلی به تلگرام)، `BRANCH`، `INSTALL_DIR`، `REPO_URL`.
+`TELEGRAM_PROXY=http://...` (پروکسی سرور محلی به تلگرام)، `BRANCH`، `INSTALL_DIR`، `REPO_URL`،
+`POT_PROVIDER=0|1` (کانتینر POT یوتیوب؛ پیش‌فرض ۱ اگه Docker هست)، `POT_PORT` (پیش‌فرض 4416).
+
+تنظیمات جدید `.env` (اختیاری، پیش‌فرض منطقی دارن): `COOKIES_FILE`،
+`YTDLP_POT_PROVIDER_URL`، `MAX_DAILY_DOWNLOADS` (پیش‌فرض ۳۰؛ از پنل هم عوض می‌شه)،
+`MIN_FREE_DISK_MB` (پیش‌فرض 1024)، `TEMP_ORPHAN_MAX_AGE_MINUTES` (پیش‌فرض ۴۵).
+حالت تعمیر، سقف روزانه، عضویت اجباری و بخش ۱۸+ (پیش‌فرض خاموش) از `/admin` تو خودِ بات تنظیم می‌شن.
 
 گزینه‌ها: `--dry-run` (فقط نشون می‌ده چه کاری می‌کنه)، `--non-interactive`، `--help`.
 

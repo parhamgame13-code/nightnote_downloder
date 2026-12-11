@@ -5,6 +5,7 @@
 import asyncio
 import html
 import json
+import os
 import re
 from typing import Optional
 from urllib.parse import urlparse
@@ -29,6 +30,13 @@ from db.models import FileType, DownloadStatus
 from utils.link_detector import LinkDetector, SiteType
 from utils.url_safety import url_is_safe_to_fetch
 from utils.metadata import MetadataExtractor, format_metadata_message
+from utils.media_card import build_media_card
+from utils.adult_sites import ADULT_ENABLED_KEY, ADULT_SITE_NAMES, adult_gate, is_adult_url
+from utils.force_join import (
+    FORCE_JOIN_ENABLED_KEY, is_not_joined, is_private_invite, join_button_label, parse_channel_spec,
+)
+from utils.limits import DAILY_LIMIT_KEY, MAINTENANCE_KEY, get_daily_limit, is_over_daily_limit, parse_limit
+from utils.button_style import ButtonStyleFallbackMiddleware
 from utils.texts import EDITABLE_TEXTS, get_text
 from utils.premium_emoji import (
     get_registered_emojis,
@@ -50,6 +58,8 @@ bot = Bot(
     session=build_bot_session(),
 )
 bot.session.middleware(PremiumEmojiRequestMiddleware())
+# دکمه‌های رنگی (style): اگه Bot API ردشون کرد، خودکار بدون رنگ دوباره فرستاده می‌شه
+bot.session.middleware(ButtonStyleFallbackMiddleware())
 dp = Dispatcher()
 
 
@@ -92,8 +102,13 @@ dp.message.outer_middleware(_CommandReactionMiddleware())
 
 async def _find_unjoined_channels(user_id: int) -> list:
     """کانال‌های اجباری که کاربر هنوز عضوشون نیست رو برمی‌گردونه (خالی = همه‌جا عضوه)"""
+    if _is_admin(user_id):
+        return []  # ادمین‌ها هیچ‌وقت قفل نمی‌شن
     from db.session import async_session_maker
+    from db.crud import BotConfigCRUD
     async with async_session_maker() as session:
+        if not await BotConfigCRUD.get_bool(session, FORCE_JOIN_ENABLED_KEY, True):
+            return []  # سوییچ سراسری عضویت اجباری خاموشه
         channels = await _get_force_join_channels(session)
     if not channels:
         return []
@@ -102,29 +117,88 @@ async def _find_unjoined_channels(user_id: int) -> list:
     for ch in channels:
         try:
             member = await bot.get_chat_member(ch["id"], user_id)
-            if member.status in ("left", "kicked"):
+            if is_not_joined(member.status):
                 not_joined.append(ch)
         except Exception as e:
-            logger.warning(f"چک عضویت کانال {ch.get('id')} ناموفق بود (شاید بات ادمین کانال نیست): {e}")
-            # اگه نشد چک کنیم، به نفع سخت‌گیری می‌گیریم که عضو نیست - تا ادمین
-            # متوجه‌ی مشکلِ تنظیمات (مثلاً بات ادمین کانال نیست) بشه
-            not_joined.append(ch)
+            # بات ادمین کانال نیست / کانال حذف شده: کاربرها رو بی‌دلیل قفل نمی‌کنیم
+            # (قبلاً به نفع سخت‌گیری «عضو نیست» می‌گرفت و کل بات برای همه قفل می‌شد)
+            logger.warning(f"چک عضویت کانال {ch.get('id')} ناموفق بود (شاید بات ادمین کانال نیست) - رد شد: {e}")
     return not_joined
 
 
-async def _send_join_prompt(message: types.Message, channels: list):
+def _join_keyboard(channels: list) -> InlineKeyboardMarkup:
+    """دکمه‌ی هر کانال + «✅ عضو شدم». لینک دعوت خصوصی فقط تو دکمه‌ست، نه متن."""
     rows = []
-    for ch in channels:
-        link = ch.get("link") or f"https://t.me/{str(ch['id']).lstrip('@')}"
-        rows.append([InlineKeyboardButton(text=f"📢 {ch.get('title') or ch['id']}", url=link)])
+    for i, ch in enumerate(channels, start=1):
+        link = ch.get("link")
+        if not link and str(ch.get("id", "")).startswith("@"):
+            link = f"https://t.me/{str(ch['id']).lstrip('@')}"
+        if not link:
+            continue  # کانال خصوصی بدون لینک دعوت - دکمه‌ای نمی‌شه ساخت
+        rows.append([InlineKeyboardButton(text=join_button_label(ch, i), url=link, style="primary")])
     rows.append([InlineKeyboardButton(text="✅ عضو شدم", callback_data="checkjoin", style="success")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _send_join_prompt(message: types.Message, channels: list):
     from db.session import async_session_maker
     async with async_session_maker() as session:
         text = await get_text(session, "text_force_join_prompt")
     await message.answer(
         text,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        reply_markup=_join_keyboard(channels),
     )
+
+
+# کش کوتاه‌مدتِ حالت تعمیر تا برای هر آپدیت یه کوئری دیتابیس نخوره
+_maintenance_cache: dict = {"value": False, "at": 0.0}
+_MAINTENANCE_CACHE_TTL = 5.0
+
+
+async def _is_maintenance() -> bool:
+    import time as _time
+    now = _time.monotonic()
+    if now - _maintenance_cache["at"] < _MAINTENANCE_CACHE_TTL:
+        return _maintenance_cache["value"]
+    from db.session import async_session_maker
+    from db.crud import BotConfigCRUD
+    try:
+        async with async_session_maker() as session:
+            value = await BotConfigCRUD.get_bool(session, MAINTENANCE_KEY, False)
+    except Exception as e:
+        logger.warning(f"خوندن حالت تعمیر ناموفق بود: {e}")
+        value = False
+    _maintenance_cache.update(value=value, at=now)
+    return value
+
+
+MAINTENANCE_TEXT = "🔧 <b>ربات در حال به‌روزرسانیه.</b>\nچند دقیقه دیگه دوباره امتحان کن 🙏"
+
+
+class _MaintenanceMiddleware(BaseMiddleware):
+    """حالت تعمیر: فقط ادمین‌ها رد می‌شن. تو پیوی یه پیام کوتاه، تو گروه سکوت
+    (تا گروه‌ها اسپم نشن)؛ دکمه‌ها هم با alert جواب می‌گیرن."""
+
+    async def __call__(self, handler, event, data: dict):
+        user = getattr(event, "from_user", None)
+        if user is None or _is_admin(user.id) or not await _is_maintenance():
+            return await handler(event, data)
+        if isinstance(event, CallbackQuery):
+            try:
+                await event.answer("🔧 ربات در حال به‌روزرسانیه، کمی بعد امتحان کن.", show_alert=True)
+            except Exception:
+                pass
+            return
+        if getattr(event, "chat", None) is not None and event.chat.type == "private":
+            try:
+                await event.answer(MAINTENANCE_TEXT)
+            except Exception:
+                pass
+        return
+
+
+dp.message.outer_middleware(_MaintenanceMiddleware())
+dp.callback_query.outer_middleware(_MaintenanceMiddleware())
 
 
 class _ForceJoinMiddleware(BaseMiddleware):
@@ -184,27 +258,66 @@ async def forcejoin_panel_handler(message: types.Message):
     if not _is_admin(message.from_user.id):
         return
 
+    text, keyboard = await _forcejoin_panel_content()
+    await message.answer(text, reply_markup=keyboard)
+
+
+async def _forcejoin_panel_content() -> tuple[str, InlineKeyboardMarkup]:
     from db.session import async_session_maker
+    from db.crud import BotConfigCRUD
     async with async_session_maker() as session:
         channels = await _get_force_join_channels(session)
+        enabled = await BotConfigCRUD.get_bool(session, FORCE_JOIN_ENABLED_KEY, True)
 
     if channels:
-        lines = [f"{i + 1}. {ch.get('title') or ch['id']} (<code>{ch['id']}</code>)" for i, ch in enumerate(channels)]
+        lines = []
+        for i, ch in enumerate(channels):
+            title = html.escape(str(ch.get('title') or ch['id']))
+            private = " 🔒" if is_private_invite(ch.get("link")) else ""
+            lines.append(f"{i + 1}. {title}{private} (<code>{html.escape(str(ch['id']))}</code>)")
         listing = "کانال‌های فعلی:\n" + "\n".join(lines)
     else:
         listing = "هنوز هیچ کانالی تنظیم نشده."
 
-    rows = [[InlineKeyboardButton(text="➕ افزودن کانال", callback_data="fj_add", style="success")]]
+    rows = [
+        [InlineKeyboardButton(
+            text=f"🔌 عضویت اجباری: {'روشن ✅' if enabled else 'خاموش ❌'}",
+            callback_data="fj_toggle", style="success" if enabled else "danger",
+        )],
+        [InlineKeyboardButton(text="➕ افزودن کانال", callback_data="fj_add", style="success")],
+    ]
     for i, ch in enumerate(channels):
         rows.append([InlineKeyboardButton(
             text=f"❌ حذف: {ch.get('title') or ch['id']}", callback_data=f"fj_remove:{i}", style="danger"
         )])
 
-    await message.answer(
+    text = (
         f"<b>📢 عضویت اجباری</b>\n\n{listing}\n\n"
-        "⚠️ برای هر کانال، خودِ بات باید ادمین اون کانال باشه، وگرنه نمی‌تونه عضویت کاربرا رو چک کنه.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+        "⚠️ برای هر کانال، خودِ بات باید ادمین اون کانال باشه. کانالی که بات توش ادمین "
+        "نیست کسی رو قفل نمی‌کنه (فقط تو لاگ هشدار می‌ده).\n"
+        "🔒 کانال خصوصی: <code>-100… https://t.me/+…</code> بفرست - لینک دعوت فقط تو دکمه نشون داده می‌شه.\n"
+        "ادمین‌ها هیچ‌وقت چک نمی‌شن."
     )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data == "fj_toggle")
+async def fj_toggle_callback(callback: CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    from db.session import async_session_maker
+    from db.crud import BotConfigCRUD
+    async with async_session_maker() as session:
+        enabled = await BotConfigCRUD.get_bool(session, FORCE_JOIN_ENABLED_KEY, True)
+        await BotConfigCRUD.set(session, FORCE_JOIN_ENABLED_KEY, "false" if enabled else "true",
+                                updated_by=callback.from_user.id)
+    await callback.answer("عضویت اجباری " + ("خاموش شد" if enabled else "روشن شد"))
+    text, keyboard = await _forcejoin_panel_content()
+    try:
+        await callback.message.edit_text(text, reply_markup=keyboard)
+    except Exception:
+        pass
 
 
 @dp.callback_query(F.data == "fj_add")
@@ -454,6 +567,7 @@ QUALITY_LABELS = {
     "720p": "720p",
     "480p": "480p",
     "audio": "🎵 فقط صدا",
+    "mp3v": "🎵 فقط آهنگ (MP3 192k)",
     "video_note": "⭕️ پیام ویدیویی (گرد)",
 }
 
@@ -668,13 +782,16 @@ async def menu_mystats_callback(callback: CallbackQuery):
             full_name=callback.from_user.first_name or "کاربر"
         )
         summary = await DownloadJobCRUD.get_user_summary(session, user.id)
+        daily_limit = await get_daily_limit(session)
 
+    unlimited = bool(user.is_premium) or _is_admin(callback.from_user.id) or daily_limit <= 0
+    limit_label = "نامحدود" + (" ⭐️ پرمیوم" if user.is_premium else "") if unlimited else str(daily_limit)
     await callback.answer()
     await callback.message.answer(
         f"<b>📊 آمار تو</b>\n\n"
         f"📥 کل دانلودها: {summary['total']}\n"
         f"✅ موفق: {summary['success']}\n"
-        f"📅 امروز: {summary['today']} از {settings.MAX_DAILY_DOWNLOADS}"
+        f"📅 امروز: {summary['today']} از {limit_label}"
     )
 
 
@@ -1048,6 +1165,8 @@ async def cancel_pending_handler(message: types.Message):
         or uid in _pending_selfdestruct
         or uid in _pending_text_edit
         or uid in _pending_support
+        or uid in _pending_cookies
+        or uid in _pending_limit
     )
     _pending_broadcast.pop(uid, None)
     _pending_thumb.discard(uid)
@@ -1059,6 +1178,8 @@ async def cancel_pending_handler(message: types.Message):
     _pending_selfdestruct.pop(uid, None)
     _pending_text_edit.pop(uid, None)
     _pending_support.discard(uid)
+    _pending_cookies.pop(uid, None)
+    _pending_limit.discard(uid)
     await message.answer("لغو شد." if had_pending else "چیزی برای لغو کردن نبود.")
 
 
@@ -1145,6 +1266,7 @@ async def userinfo_handler(message: types.Message):
         f"آیدی: <code>{target_id}</code>\n"
         f"یوزرنیم: @{user.username if user.username else '-'}\n"
         f"اسم: {html.escape(user.full_name or '-')}\n\n"
+        f"🚫 بن: {'بله' if user.is_banned else 'خیر'} · ⭐️ پرمیوم: {'بله' if user.is_premium else 'خیر'}\n\n"
         f"📥 کل دانلودها: {summary['total']}\n"
         f"✅ موفق: {summary['success']}\n"
         f"📅 امروز: {summary['today']}\n\n"
@@ -1156,7 +1278,7 @@ async def userinfo_handler(message: types.Message):
     else:
         text += "هنوز چیزی دانلود نکرده.\n"
 
-    await message.answer(text)
+    await message.answer(text, reply_markup=_user_admin_keyboard(target_id, user))
 
 
 def _resolve_target_user_id(message: types.Message) -> tuple[Optional[int], Optional[str]]:
@@ -1229,6 +1351,475 @@ async def unban_handler(message: types.Message):
             return
         await UserCRUD.unban(session, target_id)
     await message.answer(f"✅ بن کاربر <code>{target_id}</code> برداشته شد.")
+
+
+# ============================================================
+# 🛠 پنل ادمین یکپارچه (/admin) - پورت‌شده از media-downloader
+# ============================================================
+
+# ادمین‌هایی که منتظریم فایل cookies.txt بفرستن: telegram_id -> مسیر مقصد
+_pending_cookies: dict[int, str] = {}
+# ادمین‌هایی که منتظریم عدد سقف روزانه رو بفرستن
+_pending_limit: set[int] = set()
+
+_SUPPORT_PAGE_SIZE = 10
+
+
+def _cookie_targets() -> list[tuple[str, str, str]]:
+    """(کد، برچسب، مسیر) مقصدهای قابل‌انتخاب برای آپلود کوکی"""
+    targets = [("generic", "🌐 عمومی (همه‌ی سایت‌ها)", settings.COOKIES_FILE)]
+    if settings.INSTAGRAM_COOKIE_FILE:
+        targets.append(("instagram", "📸 اینستاگرام", settings.INSTAGRAM_COOKIE_FILE))
+    if settings.YOUTUBE_COOKIE_FILE:
+        targets.append(("youtube", "▶️ یوتیوب", settings.YOUTUBE_COOKIE_FILE))
+    return [t for t in targets if t[2]]
+
+
+async def _admin_panel_content() -> tuple[str, InlineKeyboardMarkup]:
+    from db.session import async_session_maker
+    from db.crud import BotConfigCRUD, SupportMessageCRUD
+
+    async with async_session_maker() as session:
+        maintenance = await BotConfigCRUD.get_bool(session, MAINTENANCE_KEY, False)
+        adult_on = await BotConfigCRUD.get_bool(session, ADULT_ENABLED_KEY, False)
+        fj_on = await BotConfigCRUD.get_bool(session, FORCE_JOIN_ENABLED_KEY, True)
+        daily_limit = await get_daily_limit(session)
+        unseen = await SupportMessageCRUD.count_unseen(session)
+
+    limit_label = "نامحدود" if daily_limit <= 0 else str(daily_limit)
+    rows = [
+        [InlineKeyboardButton(
+            text=f"🔧 حالت تعمیر: {'روشن' if maintenance else 'خاموش'}",
+            callback_data="adm:maint", style="danger" if maintenance else "success",
+        )],
+        [
+            InlineKeyboardButton(
+                text=f"📢 عضویت اجباری ({'روشن' if fj_on else 'خاموش'})",
+                callback_data="adm:fj", style="primary",
+            ),
+            InlineKeyboardButton(text=f"🔢 سقف روزانه: {limit_label}", callback_data="adm:limit", style="primary"),
+        ],
+        [
+            InlineKeyboardButton(text="🍪 آپلود کوکی", callback_data="adm:cookies", style="primary"),
+            InlineKeyboardButton(
+                text=f"📮 پشتیبانی ({unseen} جدید)", callback_data="adm:support",
+                style="success" if unseen else "primary",
+            ),
+        ],
+        [InlineKeyboardButton(
+            text=f"🔞 بخش ۱۸+: {'روشن' if adult_on else 'خاموش'}",
+            callback_data="adm:adult", style="danger" if adult_on else "success",
+        )],
+    ]
+    text = (
+        "<b>🛠 پنل ادمین</b>\n\n"
+        f"🔧 حالت تعمیر: <b>{'روشن' if maintenance else 'خاموش'}</b>\n"
+        f"🔢 سقف دانلود روزانه: <b>{limit_label}</b> (پرمیوم‌ها و ادمین‌ها بی‌سقف)\n"
+        f"📮 پیام پشتیبانیِ دیده‌نشده: <b>{unseen}</b>\n\n"
+        "<b>دستورهای کاربر:</b>\n"
+        "<code>/ban ID</code> · <code>/unban ID</code> · <code>/premium ID</code> · "
+        "<code>/unpremium ID</code> · <code>/userinfo ID</code>"
+    )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _show_admin_panel(target: types.Message, edit: bool = False):
+    text, keyboard = await _admin_panel_content()
+    if edit:
+        try:
+            await target.edit_text(text, reply_markup=keyboard)
+            return
+        except Exception:
+            pass
+    await target.answer(text, reply_markup=keyboard)
+
+
+@dp.message(Command("admin"))
+async def admin_panel_handler(message: types.Message):
+    if not _is_admin(message.from_user.id):
+        return
+    await _show_admin_panel(message)
+
+
+async def _toggle_config_bool(key: str, default: bool, admin_id: int) -> bool:
+    from db.session import async_session_maker
+    from db.crud import BotConfigCRUD
+    async with async_session_maker() as session:
+        current = await BotConfigCRUD.get_bool(session, key, default)
+        new_value = not current
+        await BotConfigCRUD.set(session, key, "true" if new_value else "false", updated_by=admin_id)
+    return new_value
+
+
+@dp.message(Command("maintenance"))
+async def maintenance_handler(message: types.Message):
+    if not _is_admin(message.from_user.id):
+        return
+    on = await _toggle_config_bool(MAINTENANCE_KEY, False, message.from_user.id)
+    _maintenance_cache["at"] = 0.0
+    await message.answer(
+        "🔧 حالت تعمیر <b>روشن</b> شد - فقط ادمین‌ها می‌تونن از بات استفاده کنن." if on
+        else "✅ حالت تعمیر <b>خاموش</b> شد - بات برای همه بازه."
+    )
+
+
+@dp.message(Command("adult"))
+async def adult_toggle_handler(message: types.Message):
+    if not _is_admin(message.from_user.id):
+        return
+    on = await _toggle_config_bool(ADULT_ENABLED_KEY, False, message.from_user.id)
+    await message.answer("🔞 بخش ۱۸+ <b>روشن</b> شد (فقط پیوی، با تأیید سن)." if on else "🔞 بخش ۱۸+ <b>خاموش</b> شد.")
+
+
+@dp.message(Command("setlimit"))
+async def setlimit_handler(message: types.Message):
+    if not _is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    value = parse_limit(parts[1]) if len(parts) > 1 else None
+    if value is None:
+        await message.answer("فرمت درست: <code>/setlimit 30</code> (۰ = بی‌سقف)")
+        return
+    from db.session import async_session_maker
+    from db.crud import BotConfigCRUD
+    async with async_session_maker() as session:
+        await BotConfigCRUD.set(session, DAILY_LIMIT_KEY, str(value), updated_by=message.from_user.id)
+    await message.answer(f"✅ سقف دانلود روزانه شد <b>{value if value else 'نامحدود'}</b>.")
+
+
+async def _set_premium_cmd(message: types.Message, value: bool):
+    if not _is_admin(message.from_user.id):
+        return
+    target_id, _rest = _resolve_target_user_id(message)
+    cmd = "premium" if value else "unpremium"
+    if not target_id or target_id < 0:
+        await message.answer(f"استفاده: <code>/{cmd} 123456789</code>\nیا ریپلای روی پیامِ فوروارد شده‌ی کاربر.")
+        return
+    from db.session import async_session_maker
+    async with async_session_maker() as session:
+        ok = await UserCRUD.set_premium(session, target_id, value)
+    if not ok:
+        await message.answer("این کاربر تو دیتابیس پیدا نشد (هنوز با بات تعامل نکرده).")
+        return
+    await message.answer(
+        f"⭐️ کاربر <code>{target_id}</code> پرمیوم شد (بدون سقف روزانه)." if value
+        else f"✅ پرمیوم کاربر <code>{target_id}</code> برداشته شد."
+    )
+
+
+@dp.message(Command("premium"))
+async def premium_handler(message: types.Message):
+    await _set_premium_cmd(message, True)
+
+
+@dp.message(Command("unpremium"))
+async def unpremium_handler(message: types.Message):
+    await _set_premium_cmd(message, False)
+
+
+def _user_admin_keyboard(target_id: int, user) -> InlineKeyboardMarkup:
+    banned = bool(getattr(user, "is_banned", False))
+    premium = bool(getattr(user, "is_premium", False))
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="✅ رفع بن" if banned else "⛔️ بن",
+            callback_data=f"adm_u:{'unban' if banned else 'ban'}:{target_id}",
+            style="success" if banned else "danger",
+        ),
+        InlineKeyboardButton(
+            text="➖ برداشتن پرمیوم" if premium else "⭐️ پرمیوم",
+            callback_data=f"adm_u:{'unprem' if premium else 'prem'}:{target_id}",
+            style="danger" if premium else "success",
+        ),
+    ]])
+
+
+@dp.callback_query(F.data.startswith("adm_u:"))
+async def admin_user_action_callback(callback: CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    try:
+        _, action, raw_id = callback.data.split(":", 2)
+        target_id = int(raw_id)
+    except ValueError:
+        await callback.answer()
+        return
+    if action == "ban" and (target_id in settings.ADMIN_IDS or target_id == callback.from_user.id):
+        await callback.answer("⛔️ ادمین‌ها قابل بن شدن نیستن.", show_alert=True)
+        return
+    from db.session import async_session_maker
+    async with async_session_maker() as session:
+        user = await UserCRUD.get_by_id(session, target_id)
+        if not user:
+            await callback.answer("کاربر پیدا نشد.", show_alert=True)
+            return
+        if action == "ban":
+            await UserCRUD.ban(session, target_id, "از پنل ادمین")
+        elif action == "unban":
+            await UserCRUD.unban(session, target_id)
+        elif action in ("prem", "unprem"):
+            await UserCRUD.set_premium(session, target_id, action == "prem")
+        else:
+            await callback.answer()
+            return
+        user = await UserCRUD.get_by_id(session, target_id)
+    labels = {"ban": "بن شد", "unban": "رفع بن شد", "prem": "پرمیوم شد", "unprem": "پرمیوم برداشته شد"}
+    await callback.answer(f"✅ {labels[action]}")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=_user_admin_keyboard(target_id, user))
+    except Exception:
+        pass
+
+
+async def _support_inbox_content() -> tuple[str, InlineKeyboardMarkup]:
+    from db.session import async_session_maker
+    from db.crud import SupportMessageCRUD
+
+    async with async_session_maker() as session:
+        items = await SupportMessageCRUD.list_unseen(session, limit=_SUPPORT_PAGE_SIZE)
+        await SupportMessageCRUD.mark_seen(session, [m.id for m in items])
+        remaining = await SupportMessageCRUD.count_unseen(session)
+
+    rows = []
+    if not items:
+        text = "📮 <b>پیام پشتیبانیِ دیده‌نشده‌ای نیست.</b>"
+    else:
+        parts = [f"📮 <b>پیام‌های پشتیبانی</b> ({len(items)} مورد)\n"]
+        for m in items:
+            who = html.escape(m.full_name or "کاربر")
+            uname = f" @{html.escape(m.username)}" if m.username else ""
+            when = m.created_at.strftime("%Y-%m-%d %H:%M") if m.created_at else "-"
+            body = html.escape((m.text or "")[:500])
+            parts.append(f"👤 {who}{uname} · <code>{m.user_telegram_id}</code> · {when} UTC\n{body}")
+        text = "\n\n".join(parts)
+        if len(text) > 3900:
+            text = text[:3900] + "…"
+        text += "\n\n<i>برای جواب: /userinfo ID یا ریپلای روی پیامِ فورواردشده‌ی همون کاربر.</i>"
+    if remaining:
+        rows.append([InlineKeyboardButton(
+            text=f"➡️ {remaining} پیام دیگه", callback_data="adm:support", style="primary",
+        )])
+    rows.append([InlineKeyboardButton(text="⬅️ پنل ادمین", callback_data="adm:home", style="primary")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(Command("support"))
+async def support_inbox_handler(message: types.Message):
+    if not _is_admin(message.from_user.id):
+        return
+    text, keyboard = await _support_inbox_content()
+    await message.answer(text, reply_markup=keyboard)
+
+
+@dp.callback_query(F.data.startswith("adm:"))
+async def admin_panel_callback(callback: CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    action = callback.data.split(":", 1)[1]
+    uid = callback.from_user.id
+
+    if action == "home":
+        await callback.answer()
+        await _show_admin_panel(callback.message, edit=True)
+    elif action == "maint":
+        on = await _toggle_config_bool(MAINTENANCE_KEY, False, uid)
+        _maintenance_cache["at"] = 0.0
+        await callback.answer("🔧 حالت تعمیر " + ("روشن شد" if on else "خاموش شد"))
+        await _show_admin_panel(callback.message, edit=True)
+    elif action == "adult":
+        on = await _toggle_config_bool(ADULT_ENABLED_KEY, False, uid)
+        await callback.answer("🔞 بخش ۱۸+ " + ("روشن شد" if on else "خاموش شد"))
+        await _show_admin_panel(callback.message, edit=True)
+    elif action == "fj":
+        await callback.answer()
+        text, keyboard = await _forcejoin_panel_content()
+        await callback.message.answer(text, reply_markup=keyboard)
+    elif action == "limit":
+        await callback.answer()
+        _pending_limit.add(uid)
+        await callback.message.answer(
+            "🔢 سقف دانلود روزانه‌ی هر کاربر رو بفرست (عدد؛ ۰ = بی‌سقف).\n"
+            "کاربرهای پرمیوم و ادمین‌ها سقف ندارن.\n\nبرای لغو: /cancel"
+        )
+    elif action == "support":
+        await callback.answer()
+        text, keyboard = await _support_inbox_content()
+        try:
+            await callback.message.edit_text(text, reply_markup=keyboard)
+        except Exception:
+            await callback.message.answer(text, reply_markup=keyboard)
+    elif action == "cookies":
+        await callback.answer()
+        targets = _cookie_targets()
+        rows = [
+            [InlineKeyboardButton(
+                text=f"{label} {'✅' if os.path.isfile(path) else '⛔️'}",
+                callback_data=f"ck:{code}", style="primary",
+            )]
+            for code, label, path in targets
+        ]
+        await callback.message.answer(
+            "🍪 <b>آپلود کوکی</b>\n\nفایل کوکی کدوم بخش رو عوض کنم؟\n"
+            "(✅ یعنی الان فایل داره، ⛔️ یعنی خالیه)",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+    else:
+        await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("ck:"))
+async def cookie_target_callback(callback: CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    code = callback.data.split(":", 1)[1]
+    target = next((t for t in _cookie_targets() if t[0] == code), None)
+    if not target:
+        await callback.answer("این مقصد تنظیم نشده.", show_alert=True)
+        return
+    await callback.answer()
+    _pending_cookies[callback.from_user.id] = target[2]
+    await callback.message.answer(
+        f"🍪 حالا فایل <code>cookies.txt</code> (فرمت Netscape) رو به‌صورت <b>فایل</b> بفرست - "
+        f"برای {target[1]}.\n"
+        "از افزونه‌ی «Get cookies.txt LOCALLY» تو مرورگرِ لاگین‌شده بگیرش.\n\nبرای لغو: /cancel"
+    )
+
+
+@dp.message(F.document)
+async def cookie_upload_handler(message: types.Message):
+    """فقط وقتی ادمین منتظرِ آپلود کوکیه؛ وگرنه آپدیت به هندلر بعدی (لینک مستقیم) می‌ره."""
+    uid = message.from_user.id if message.from_user else None
+    if uid is None or uid not in _pending_cookies or not _is_admin(uid):
+        raise SkipHandler()
+    from io import BytesIO
+    from utils.cookies_file import MAX_COOKIE_FILE_BYTES, save_cookies_atomic, validate_netscape_cookies
+
+    target_path = _pending_cookies[uid]
+    doc = message.document
+    if doc.file_size and doc.file_size > MAX_COOKIE_FILE_BYTES:
+        await message.answer("😕 فایل خیلی بزرگه - cookies.txt واقعی چند ده کیلوبایته. یه فایل دیگه بفرست یا /cancel.")
+        return
+    try:
+        buf = BytesIO()
+        await bot.download(doc, destination=buf)
+        data = buf.getvalue()
+    except Exception as e:
+        logger.warning(f"دریافت فایل کوکی ناموفق بود: {e}")
+        await message.answer("😕 نتونستم فایل رو از تلگرام بگیرم. دوباره بفرست یا /cancel.")
+        return
+
+    check = validate_netscape_cookies(data)
+    if not check.ok:
+        await message.answer(f"❌ این فایل کوکی معتبر نیست: {html.escape(check.error)}\nدوباره بفرست یا /cancel.")
+        return
+    try:
+        save_cookies_atomic(data, target_path)
+    except Exception as e:
+        logger.error(f"ذخیره‌ی فایل کوکی ناموفق بود: {e}")
+        _pending_cookies.pop(uid, None)
+        await message.answer("😕 ذخیره‌ی فایل روی سرور ناموفق بود (دسترسی پوشه رو چک کن).")
+        return
+    _pending_cookies.pop(uid, None)
+    domains = ", ".join(html.escape(d) for d in check.domains[:8])
+    more = "…" if len(check.domains) > 8 else ""
+    await message.answer(
+        f"✅ کوکی ذخیره شد: {check.count} کوکی برای {domains}{more}\n"
+        "از دانلود بعدی خودکار استفاده می‌شه (نیازی به ری‌استارت نیست)."
+    )
+
+
+# ============================================================
+# 🔞 بخش ۱۸+ - تأیید یک‌باره‌ی سن
+# ============================================================
+
+def _adult_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ تأیید می‌کنم بالای ۱۸ سال دارم", callback_data="adult_ok", style="danger")],
+        [InlineKeyboardButton(text="❌ انصراف", callback_data="adult_no", style="primary")],
+    ])
+
+
+ADULT_CONFIRM_TEXT = (
+    "🔞 <b>این لینک از یه سایت بزرگسال (۱۸+) هست.</b>\n\n"
+    "برای استفاده از این بخش باید یک بار تأیید کنی که بالای ۱۸ سال سن داری.\n"
+    "این بخش فقط تو چت خصوصی با بات کار می‌کنه.\n\n"
+    f"<i>سایت‌های پشتیبانی‌شده: {' · '.join(ADULT_SITE_NAMES)}</i>"
+)
+
+
+@dp.callback_query(F.data.in_({"adult_ok", "adult_no"}))
+async def adult_confirm_callback(callback: CallbackQuery):
+    if not callback.message or callback.message.chat.type != "private":
+        await callback.answer()
+        return
+    if callback.data == "adult_no":
+        await callback.answer("لغو شد.")
+        try:
+            await callback.message.edit_text("لغو شد.")
+        except Exception:
+            pass
+        return
+    from db.session import async_session_maker
+    async with async_session_maker() as session:
+        await UserCRUD.get_or_create(
+            session, telegram_id=callback.from_user.id,
+            username=callback.from_user.username,
+            full_name=callback.from_user.first_name or "کاربر",
+        )
+        await UserCRUD.set_adult_confirmed(session, callback.from_user.id, True)
+    await callback.answer("✅ تأیید شد")
+    try:
+        await callback.message.edit_text("✅ تأیید شد. حالا لینک رو <b>دوباره بفرست</b> تا دانلودش کنم.")
+    except Exception:
+        pass
+
+
+# ============================================================
+# 🎬 کارت اطلاعات قبل از دانلود
+# ============================================================
+
+def _card_keyboard(job_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎬 دانلود ویدیو", callback_data=f"card_v:{job_id}", style="success")],
+        [InlineKeyboardButton(text="🎵 فقط آهنگ", callback_data=f"quality:{job_id}:mp3v", style="primary")],
+        [InlineKeyboardButton(text="❌ لغو", callback_data=f"cancel_dl:{job_id}", style="danger")],
+    ])
+
+
+@dp.callback_query(F.data.startswith("card_v:"))
+async def card_video_callback(callback: CallbackQuery):
+    """«🎬 دانلود ویدیو» روی کارت → همون منوی کیفیتِ قبلی (کش/گروه/لینک مستقیم دست‌نخورده)"""
+    from db.session import async_session_maker
+    from db.crud import DownloadJobCRUD
+
+    try:
+        job_id = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    async with async_session_maker() as session:
+        job = await DownloadJobCRUD.get_by_id(session, job_id)
+        if not job:
+            await callback.answer("این درخواست پیدا نشد.", show_alert=True)
+            return
+        if not await _assert_job_owner(session, job, callback):
+            return
+        if job.status != DownloadStatus.PENDING:
+            await callback.answer("این درخواست قبلاً پردازش شده.", show_alert=True)
+            return
+    await callback.answer()
+    base = callback.message.html_text if callback.message and callback.message.text else ""
+    try:
+        await callback.message.edit_text(
+            (base + "\n\n" if base else "") + "<b>🎚 کیفیت مورد نظرت رو انتخاب کن:</b>",
+            reply_markup=_quality_keyboard(job_id),
+        )
+    except Exception as e:
+        logger.warning(f"نمایش منوی کیفیت برای job {job_id} ناموفق بود: {e}")
+        await callback.message.edit_reply_markup(reply_markup=_quality_keyboard(job_id))
 
 
 @dp.message(Command("history"))
@@ -1510,6 +2101,19 @@ async def handle_message(message: types.Message):
         if await _handle_pending_settings_text(message):
             return
 
+    # اگه ادمین از پنل «🔢 سقف روزانه» رو زده و منتظریم عدد رو بفرسته
+    if _is_admin(message.from_user.id) and message.from_user.id in _pending_limit:
+        value = parse_limit(text)
+        if value is None:
+            await message.answer("یه عدد بین ۰ تا ۱۰۰۰۰ بفرست (۰ = بی‌سقف)، یا /cancel.")
+            return
+        _pending_limit.discard(message.from_user.id)
+        from db.crud import BotConfigCRUD as _BCC
+        async with async_session_maker() as session:
+            await _BCC.set(session, DAILY_LIMIT_KEY, str(value), updated_by=message.from_user.id)
+        await message.answer(f"✅ سقف دانلود روزانه شد <b>{value if value else 'نامحدود'}</b>.")
+        return
+
     # اگه ادمین /broadcast زده و منتظریم متن پیام همگانی رو بفرسته
     if _is_admin(message.from_user.id) and message.from_user.id in _pending_broadcast:
         pending_b = _pending_broadcast[message.from_user.id]
@@ -1583,6 +2187,7 @@ async def handle_message(message: types.Message):
         channel_id = None
         channel_title = None
         channel_username = None
+        custom_invite_link = None
 
         origin = message.forward_origin
         if origin and getattr(origin, "type", None) == "channel":
@@ -1590,9 +2195,12 @@ async def handle_message(message: types.Message):
             channel_title = origin.chat.title
             channel_username = origin.chat.username
         else:
-            parsed = _parse_channel_input(text)
+            spec = parse_channel_spec(text)
+            parsed = spec["id"] if spec else _parse_channel_input(text)
             if parsed:
                 channel_id = parsed
+                if spec and is_private_invite(spec.get("link")):
+                    custom_invite_link = spec["link"]
 
         if channel_id is None:
             await message.answer(
@@ -1618,7 +2226,7 @@ async def handle_message(message: types.Message):
             )
             return
 
-        link = f"https://t.me/{channel_username}" if channel_username else None
+        link = custom_invite_link or (f"https://t.me/{channel_username}" if channel_username else None)
         if not link:
             try:
                 invite = await bot.create_chat_invite_link(channel_id)
@@ -1737,8 +2345,25 @@ async def handle_message(message: types.Message):
 
         _pending_support.discard(message.from_user.id)
 
+        # اول تو دیتابیس ثبت می‌شه تا ادمین از پنل (📮 پشتیبانی) دیده‌نشده‌ها رو
+        # ببینه - حتی اگه فوروارد زنده به ادمین (پایین) شکست بخوره
+        stored = False
+        try:
+            from db.crud import SupportMessageCRUD
+            async with async_session_maker() as session:
+                await SupportMessageCRUD.add(
+                    session, message.from_user.id, message.text,
+                    username=message.from_user.username, full_name=message.from_user.full_name,
+                )
+            stored = True
+        except Exception as e:
+            logger.warning(f"ذخیره‌ی پیام پشتیبانی ناموفق بود: {e}")
+
         if not settings.ADMIN_IDS:
-            await message.answer("⚠️ فعلاً پشتیبانی در دسترس نیست، بعداً دوباره امتحان کن.")
+            await message.answer(
+                "✅ پیامت ثبت شد، به‌زودی بررسی می‌شه." if stored
+                else "⚠️ فعلاً پشتیبانی در دسترس نیست، بعداً دوباره امتحان کن."
+            )
             return
 
         sender_name = message.from_user.full_name or "کاربر"
@@ -1765,7 +2390,7 @@ async def handle_message(message: types.Message):
             except Exception as e:
                 logger.warning(f"ارسال پیام پشتیبانی به ادمین {admin_id} ناموفق بود: {e}")
 
-        if delivered:
+        if delivered or stored:
             await message.answer("✅ پیامت برای پشتیبانی ارسال شد، به‌زودی جواب می‌گیری.")
         else:
             await message.answer("⚠️ ارسال پیام پشتیبانی ناموفق بود، بعداً دوباره امتحان کن.")
@@ -1816,6 +2441,26 @@ async def handle_message(message: types.Message):
     if not await _is_url_safe_to_fetch(text):
         await message.reply("⛔️ این لینک قابل پردازش نیست.")
         return
+
+    # 🔞 بخش ۱۸+: فقط پیوی، فقط وقتی ادمین روشنش کرده، فقط بعد از تأیید سن
+    is_adult = is_adult_url(text)
+    if is_adult:
+        async with async_session_maker() as adult_session:
+            adult_enabled = await BotConfigCRUD.get_bool(adult_session, ADULT_ENABLED_KEY, False)
+        decision = adult_gate(
+            chat_type=message.chat.type,
+            enabled=adult_enabled,
+            confirmed=bool(banned_row and banned_row.adult_confirmed),
+            is_admin=_is_admin(message.from_user.id),
+        )
+        if decision == "ignore":
+            return  # تو گروه/کانال هیچ واکنشی - نه پیام، نه دانلود
+        if decision == "disabled":
+            await message.reply("🔞 این بخش فعلاً غیرفعاله.")
+            return
+        if decision == "confirm":
+            await message.reply(ADULT_CONFIRM_TEXT, reply_markup=_adult_confirm_keyboard())
+            return
 
     detector = LinkDetector()
     site = detector.detect_site(text)
@@ -1878,8 +2523,9 @@ async def handle_message(message: types.Message):
                 full_name=message.from_user.first_name or "کاربر"
             )
             today_count = await DownloadJobCRUD.count_today_by_user(session, user.id, only_uploads=False)
-            if today_count >= settings.MAX_DAILY_DOWNLOADS:
-                limit_text = await get_text(session, "text_daily_limit", limit=settings.MAX_DAILY_DOWNLOADS)
+            daily_limit = await get_daily_limit(session)
+            if is_over_daily_limit(today_count, daily_limit, is_premium=bool(user.is_premium)):
+                limit_text = await get_text(session, "text_daily_limit", limit=daily_limit)
                 await status_msg.edit_text(limit_text)
                 return
 
@@ -1889,7 +2535,7 @@ async def handle_message(message: types.Message):
         # برای ویدیوی معمولی، چون ممکنه کاربر این‌بار کیفیت دیگه‌ای بخواد،
         # صبر می‌کنیم تا خودش کیفیت رو انتخاب کنه و بعد کش رو چک می‌کنیم.
         cached = None
-        if file_type != FileType.VIDEO or site in (SiteType.TWITTER, SiteType.PINTEREST):
+        if not is_adult and (file_type != FileType.VIDEO or site in (SiteType.TWITTER, SiteType.PINTEREST)):
             from db.crud import FileCacheCRUD
             from utils.cache_key import get_cache_hash
 
@@ -2063,6 +2709,12 @@ async def handle_message(message: types.Message):
             msg_text += f"<b>📌 لینک:</b> {text[:80]}{'...' if len(text) > 80 else ''}\n"
 
         if file_type == FileType.VIDEO and site not in (SiteType.TWITTER, SiteType.PINTEREST):
+            if metadata and metadata.raw_data:
+                # کارت اطلاعات (پلتفرم/صاحب پست/تاریخ/کپشن/آمار/مدت) با دو دکمه:
+                # «🎬 دانلود ویدیو» → همون منوی کیفیت، «🎵 فقط آهنگ» → MP3 از ویدیو
+                card_text = build_media_card(metadata.raw_data, platform_hint=display_name)
+                await status_msg.edit_text(card_text, reply_markup=_card_keyboard(job.id))
+                return
             # برای ویدیو، کیفیت رو از خود کاربر می‌پرسیم و دانلود رو شروع نمی‌کنیم
             msg_text += "\n<b>🎚 کیفیت مورد نظرت رو انتخاب کن:</b>"
             await status_msg.edit_text(msg_text, reply_markup=_quality_keyboard(job.id))
@@ -2359,7 +3011,7 @@ async def quality_callback(callback: CallbackQuery):
         if not await _assert_job_owner(session, job, callback):
             return
 
-        if code == "audio":
+        if code in ("audio", "mp3v"):
             new_file_type = FileType.AUDIO
         elif code == "video_note":
             new_file_type = FileType.VIDEO_NOTE
@@ -2381,9 +3033,11 @@ async def quality_callback(callback: CallbackQuery):
             await callback.answer("این درخواست قبلاً پردازش شده.", show_alert=True)
             return
 
-        # چک کش مخصوص همین کیفیت (نه لزوماً "best")
-        cache_hash = get_cache_hash(job.url, code, new_file_type.value)
-        cached = await FileCacheCRUD.get_by_hash(session, cache_hash)
+        # چک کش مخصوص همین کیفیت (نه لزوماً "best") - بخش ۱۸+ هیچ‌وقت از کش نمی‌خونه
+        cached = None
+        if not is_adult_url(job.url):
+            cache_hash = get_cache_hash(job.url, code, new_file_type.value)
+            cached = await FileCacheCRUD.get_by_hash(session, cache_hash)
 
         if cached and cached.telegram_file_id:
             # اگه لینک مستقیم فعاله، باید بازم از کاربر بپرسیم که آیا لینک مستقیم
@@ -3103,6 +3757,13 @@ async def set_bot_commands():
             BotCommand(command="unban", description="✅ رفع بن کاربر"),
             BotCommand(command="broadcast", description="📢 پیام همگانی به کاربرها"),
             BotCommand(command="cancel", description="✖️ لغو حالت انتظار در جریان"),
+            BotCommand(command="admin", description="🛠 پنل ادمین"),
+            BotCommand(command="maintenance", description="🔧 حالت تعمیر (روشن/خاموش)"),
+            BotCommand(command="setlimit", description="🔢 سقف دانلود روزانه"),
+            BotCommand(command="premium", description="⭐️ پرمیوم کردن کاربر"),
+            BotCommand(command="unpremium", description="➖ برداشتن پرمیوم"),
+            BotCommand(command="support", description="📮 پیام‌های پشتیبانی دیده‌نشده"),
+            BotCommand(command="adult", description="🔞 بخش ۱۸+ (روشن/خاموش)"),
             BotCommand(command="toggle", description="🔌 روشن/خاموش کردن بات"),
             BotCommand(command="maxsize", description="⚙️ تنظیم سقف حجم فایل"),
             BotCommand(command="texts", description="✏️ ویرایش متن‌های بات"),
