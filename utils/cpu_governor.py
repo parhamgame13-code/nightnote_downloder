@@ -6,7 +6,7 @@ Wispbyte سرور رایگان رو وقتی میانگین CPU مدتی بال�
 ffmpeg/yt-dlp) رو با SIGSTOP مکث و بعد با SIGCONT ادامه می‌ده. بات تلگرام
 (polling) هیچ‌وقت متوقف نمی‌شه.
 
-تنظیم با env: CPU_GOV_TARGET (پیش‌فرض 0.12 = ۱۲٪ یک هسته)،
+تنظیم با env: CPU_GOV_TARGET (پیش‌فرض 0.14 = ۱۴٪ یک هسته)،
 CPU_GOV_WINDOW (ثانیه، پیش‌فرض 90)، CPU_GOV_ENABLED=0 برای خاموش‌کردن.
 
 نکته‌ها (۲۰۲۶-۱۲-۱۴): تو LITE_MODE ورکر جدا نیست و yt-dlp معمولاً با
@@ -96,7 +96,7 @@ def _procs():
 class CpuGovernor:
     def __init__(self, protect_pids=(), heavy_root_pids=()):
         self.enabled = os.environ.get("CPU_GOV_ENABLED", "1") != "0"
-        self.target = float(os.environ.get("CPU_GOV_TARGET", "0.10"))
+        self.target = float(os.environ.get("CPU_GOV_TARGET", "0.14"))
         # میزبانی که خودش CPU رو به اندازه‌ی سقف ما محدود کرده (Hostless: 0.1 vCPU) گاورنر لازم نداره؛
         # اونجا مکث فقط کار رو کندتر می‌کرد (دانلود انبار → تایم‌اوت Dash AI)
         self.quota = cgroup_cpu_quota()
