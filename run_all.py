@@ -173,6 +173,13 @@ def main() -> int:
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
 
+    try:
+        from utils.migrate_push import run as _migrate_run
+
+        _migrate_run()
+    except Exception:
+        pass
+
     run_logs_dir = _writable_logs_dir()
     processes = _build_process_list()
     if not processes:
