@@ -39,6 +39,7 @@ from utils.limits import DAILY_LIMIT_KEY, MAINTENANCE_KEY, get_daily_limit, is_o
 from utils.button_style import ButtonStyleFallbackMiddleware
 from utils.texts import EDITABLE_TEXTS, get_text
 from utils.premium_emoji import (
+    get_effective_emoji_count,
     get_registered_emojis,
     is_premium_active,
     register_emoji,
@@ -1966,7 +1967,7 @@ async def edittext_callback(callback: CallbackQuery):
     )
 
 
-def _premium_emoji_panel_content(active: bool, registered: dict) -> tuple[str, InlineKeyboardMarkup]:
+def _premium_emoji_panel_content(active: bool, registered: dict, total: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     status_line = "✅ روشن (فقط آیکن پریمیوم نشون داده می‌شه)" if active else "❌ خاموش (فقط ایموجی یونیکد معمولی)"
     lines = [
         "<b>🎨 ایموجی‌های پرمیوم</b>\n",
@@ -1974,6 +1975,8 @@ def _premium_emoji_panel_content(active: bool, registered: dict) -> tuple[str, I
         "هر ایموجی که اینجا ثبت کنی، همه‌جای ربات (متن‌ها + دکمه‌ها) که همون "
         "کاراکتر توشه، خودکار پریمیوم می‌شه — نیازی به تغییر متن‌ها نیست.\n",
         "⚠️ فقط وقتی کار می‌کنه که خودِ اکانتی که ربات رو ساخته پریمیوم داشته باشه.\n",
+        f"📦 نگاشت پیش‌فرض داخل کد (پک Vector Icons + پک‌های مکمل): {total} ایموجی. "
+        "ثبت‌های دستی پایین روی پیش‌فرض‌ها override می‌شن.\n",
     ]
     rows = []
     if registered:
@@ -1995,14 +1998,16 @@ async def emoji_panel_handler(message: types.Message):
         return
     active = await is_premium_active()
     registered = await get_registered_emojis()
-    text, markup = _premium_emoji_panel_content(active, registered)
+    text, markup = _premium_emoji_panel_content(
+        active, registered, await get_effective_emoji_count())
     await message.answer(text, reply_markup=markup)
 
 
 async def _render_premium_emoji_panel(callback: CallbackQuery) -> None:
     active = await is_premium_active()
     registered = await get_registered_emojis()
-    text, markup = _premium_emoji_panel_content(active, registered)
+    text, markup = _premium_emoji_panel_content(
+        active, registered, await get_effective_emoji_count())
     try:
         await callback.message.edit_text(text, reply_markup=markup)
     except Exception:

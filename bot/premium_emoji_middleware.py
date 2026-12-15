@@ -20,19 +20,34 @@ from aiogram.methods import (
     SendAnimation,
     SendAudio,
     SendDocument,
+    SendMediaGroup,
     SendMessage,
+    SendMessageDraft,
     SendPhoto,
+    SendRichMessage,
+    SendRichMessageDraft,
     SendVideo,
+    SendVoice,
 )
-from aiogram.types import InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardMarkup, ReplyKeyboardMarkup
 
-from utils.premium_emoji import render_button_emoji, render_message_emoji
+from utils.premium_emoji import (
+    render_button_emoji,
+    render_message_emoji,
+    render_rich_emoji,
+)
 
 logger = logging.getLogger("premium_emoji")
 
-_TEXT_METHODS = (SendMessage, EditMessageText)
-_CAPTION_METHODS = (SendPhoto, SendVideo, SendDocument, SendAnimation, SendAudio, EditMessageCaption)
-_MARKUP_METHODS = _TEXT_METHODS + _CAPTION_METHODS + (EditMessageReplyMarkup,)
+_TEXT_METHODS = (SendMessage, EditMessageText, SendMessageDraft)
+_CAPTION_METHODS = (
+    SendPhoto, SendVideo, SendDocument, SendAnimation, SendAudio,
+    SendVoice, EditMessageCaption,
+)
+_RICH_METHODS = (SendRichMessage, SendRichMessageDraft)
+_MARKUP_METHODS = (
+    _TEXT_METHODS + _CAPTION_METHODS + _RICH_METHODS + (EditMessageReplyMarkup,)
+)
 
 
 def _safe_parse_mode(pm: Any) -> bool:
@@ -52,23 +67,44 @@ class PremiumEmojiRequestMiddleware(BaseRequestMiddleware):
         method: Any,
     ) -> Any:
         if isinstance(method, _TEXT_METHODS):
-            pm = getattr(method, "parse_mode", None)
-            text = getattr(method, "text", None)
-            if _safe_parse_mode(pm) and text:
-                method.text = await render_message_emoji(text)
+            # EditMessageText ممکنه به‌جای text، rich_message داشته باشه
+            rich = getattr(method, "rich_message", None)
+            if rich is not None:
+                await self._render_rich(rich)
+            else:
+                pm = getattr(method, "parse_mode", None)
+                text = getattr(method, "text", None)
+                if _safe_parse_mode(pm) and text:
+                    method.text = await render_message_emoji(text)
         elif isinstance(method, _CAPTION_METHODS):
             pm = getattr(method, "parse_mode", None)
             caption = getattr(method, "caption", None)
             if _safe_parse_mode(pm) and caption:
                 method.caption = await render_message_emoji(caption)
+        elif isinstance(method, _RICH_METHODS):
+            rich = getattr(method, "rich_message", None)
+            if rich is not None:
+                await self._render_rich(rich)
+        elif isinstance(method, SendMediaGroup):
+            for item in method.media or []:
+                caption = getattr(item, "caption", None)
+                if caption and _safe_parse_mode(getattr(item, "parse_mode", None)):
+                    item.caption = await render_message_emoji(caption)
 
         if isinstance(method, _MARKUP_METHODS):
             markup = getattr(method, "reply_markup", None)
+            rows = None
             if isinstance(markup, InlineKeyboardMarkup):
-                for row in markup.inline_keyboard:
+                rows = markup.inline_keyboard
+            elif isinstance(markup, ReplyKeyboardMarkup):
+                rows = markup.keyboard
+            if rows:
+                for row in rows:
                     for i, btn in enumerate(row):
-                        if not btn.text:
+                        if not getattr(btn, "text", None):
                             continue
+                        if getattr(btn, "icon_custom_emoji_id", None):
+                            continue  # آیکن دستی داره؛ دستش نزن
                         clean_text, emoji_id = await render_button_emoji(btn.text)
                         if emoji_id:
                             # دکمه‌ها ممکنه frozen باشن؛ به‌جای mutate کردن،
@@ -79,3 +115,10 @@ class PremiumEmojiRequestMiddleware(BaseRequestMiddleware):
                             )
 
         return await make_request(bot, method)
+
+    @staticmethod
+    async def _render_rich(rich) -> None:
+        if getattr(rich, "html", None):
+            rich.html = await render_rich_emoji(rich.html)
+        elif getattr(rich, "markdown", None):
+            rich.markdown = await render_rich_emoji(rich.markdown, markdown=True)
