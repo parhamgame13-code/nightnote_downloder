@@ -75,7 +75,6 @@ _IMPERSONATE_EXCLUDED_HOSTS = (
 )
 _YTDLP_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
 _STDBUF_PATH = shutil.which("stdbuf")
-_MAX_PLAYLIST_TRACKS = 40
 
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -691,7 +690,6 @@ async def _expand_playlist(
     هر فرزند جدا صف‌بندی و دانلود می‌شه؛ والد DONE می‌شه و فرانت‌اند فرزندها
     رو از روی playlist_id نشون می‌ده.
     """
-    track_urls = track_urls[:_MAX_PLAYLIST_TRACKS]
     playlist_batch_id = str(job.id)
     spawned = 0
     for idx, track_url in enumerate(track_urls, start=1):

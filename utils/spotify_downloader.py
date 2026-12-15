@@ -72,7 +72,7 @@ def canonical_spotify_url(url: str) -> str:
 # برای پیدا کردن لینک تک‌تکِ ترک‌ها داخل HTML صفحه‌ی پلی‌لیست/آلبوم
 _TRACK_IN_PAGE_RE = re.compile(r"open\.spotify\.com/track/([A-Za-z0-9]{15,25})")
 
-MAX_PLAYLIST_TRACKS = 40
+# سقف تعداد ترک پلی‌لیست/آلبوم برداشته شد (2026-12-15، به درخواست پرهام)
 _FETCH_TIMEOUT = 20
 
 
@@ -276,7 +276,7 @@ async def fetch_spotify_playlist_tracks(url: str) -> list[str]:
             f"هیچ ترکی از HTML صفحه‌ی پلی‌لیست/آلبوم {url} استخراج نشد - ممکنه "
             f"لیست ترک‌ها لِیزی‌لود بشه و تو HTML اولیه نباشه"
         )
-    return urls[:MAX_PLAYLIST_TRACKS]
+    return urls
 
 
 def build_search_query(track: SpotifyTrack) -> str:
