@@ -359,6 +359,29 @@ class DownloadJobCRUD:
         return {"total": total, "done": done, "failed": failed, "finished": done + failed}
 
     @staticmethod
+    async def cancel_playlist(session: AsyncSession, playlist_id: str) -> int:
+        """همه‌ی ترک‌های نهایی‌نشده‌ی یه پلی‌لیست/آلبوم رو لغو می‌کنه.
+
+        job والد بعد از فن‌اوت DONE می‌شه، پس لغو از روی پیام والد باید
+        فرزندها رو هدف بگیره؛ ورکر قبل از شروع و قبل از ارسال وضعیت
+        CANCELLED رو چک می‌کنه، پس ترک‌های در صف اصلاً شروع نمی‌شن و
+        ترک در حال دانلود هم فرستاده نمی‌شه.
+        """
+        stmt = (
+            update(DownloadJob)
+            .where(
+                DownloadJob.playlist_id == playlist_id,
+                DownloadJob.status.notin_(
+                    [DownloadStatus.DONE, DownloadStatus.FAILED, DownloadStatus.CANCELLED]
+                ),
+            )
+            .values(status=DownloadStatus.CANCELLED)
+        )
+        result = await session.execute(stmt)
+        await session.commit()
+        return result.rowcount or 0
+
+    @staticmethod
     async def count_active(session: AsyncSession) -> int:
         """تعداد جاب‌هایی که الان تو صف/در حال پردازشن (برای نمایش جایگاه صف به کاربر)"""
         stmt = select(func.count()).select_from(DownloadJob).where(

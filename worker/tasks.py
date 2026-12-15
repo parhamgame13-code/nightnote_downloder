@@ -1728,6 +1728,13 @@ def download_file(self, job_id: int, quality: str = "best"):
                                         f"شروع دانلود...\n{_progress_bar(0)}",
                                         chat_id=job.chat_id, message_id=job.status_message_id,
                                         parse_mode="HTML",
+                                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                            InlineKeyboardButton(
+                                                text="❌ لغو همه",
+                                                callback_data=f"cancel_dl:{job_id}",
+                                                style="danger",
+                                            )
+                                        ]]),
                                     )
                                 except Exception:
                                     pass
@@ -2037,6 +2044,13 @@ def download_file(self, job_id: int, quality: str = "best"):
                                         f"شروع دانلود...\n{_progress_bar(0)}",
                                         chat_id=job.chat_id, message_id=job.status_message_id,
                                         parse_mode="HTML",
+                                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                            InlineKeyboardButton(
+                                                text="❌ لغو همه",
+                                                callback_data=f"cancel_dl:{job_id}",
+                                                style="danger",
+                                            )
+                                        ]]),
                                     )
                                 except Exception:
                                     pass
@@ -3628,6 +3642,15 @@ def poll_playlist_progress(playlist_job_id: int, playlist_batch_id: str, _tick: 
                 await bot.edit_message_text(
                     text, chat_id=job.chat_id, message_id=job.status_message_id,
                     parse_mode="HTML",
+                    reply_markup=None if is_complete else InlineKeyboardMarkup(
+                        inline_keyboard=[[
+                            InlineKeyboardButton(
+                                text="❌ لغو همه",
+                                callback_data=f"cancel_dl:{playlist_job_id}",
+                                style="danger",
+                            )
+                        ]]
+                    ),
                 )
             except Exception:
                 pass  # متن فرقی نکرده یا پیام پاک شده - مهم نیست

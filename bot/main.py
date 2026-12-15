@@ -2956,6 +2956,19 @@ async def cancel_download_callback(callback: CallbackQuery):
         if not await _assert_job_owner(session, job, callback):
             return
 
+        # job والد پلی‌لیست/آلبوم بعد از فن‌اوت DONE ـه ولی ترک‌هاش هنوز
+        # تو صفن؛ لغو از روی پیام والد باید همه‌ی ترک‌ها رو لغو کنه.
+        cancelled_tracks = await DownloadJobCRUD.cancel_playlist(session, str(job_id))
+        if cancelled_tracks:
+            await callback.answer(f"{cancelled_tracks} تا ترک لغو شد.")
+            try:
+                await callback.message.edit_text(
+                    f"🚫 دانلود پلی‌لیست/آلبوم لغو شد ({cancelled_tracks} ترک باقی‌مونده)."
+                )
+            except Exception:
+                pass
+            return
+
         if job.status in (DownloadStatus.DONE, DownloadStatus.FAILED, DownloadStatus.CANCELLED):
             await callback.answer("این دانلود دیگه قابل لغو نیست.", show_alert=True)
             return
