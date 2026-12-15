@@ -53,13 +53,25 @@ def configured_paths() -> list[str]:
     return out
 
 
+def _has_ig_session(path: str) -> bool:
+    from utils.cookies_file import has_cookie
+
+    return has_cookie(path, "sessionid", "instagram.com")
+
+
 def pool_files() -> list[str]:
-    files = [p for p in configured_paths() if os.path.isfile(p) and os.path.getsize(p) > 0]
+    # فقط فایل‌هایی که واقعاً sessionid اینستاگرام دارن؛ یه instagram.txt
+    # بی‌سشن (کوکی ناشناس) نباید فایل عمومیِ سالم رو سایه بندازه.
+    files = [
+        p
+        for p in configured_paths()
+        if os.path.isfile(p) and os.path.getsize(p) > 0 and _has_ig_session(p)
+    ]
     if not files:
         from bot.config import settings
 
         generic = getattr(settings, "COOKIES_FILE", None)
-        if generic and os.path.isfile(generic):
+        if generic and os.path.isfile(generic) and _has_ig_session(generic):
             files = [generic]
     return files
 

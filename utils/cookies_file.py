@@ -77,3 +77,51 @@ def save_cookies_atomic(data: bytes, path: str) -> None:
         except OSError:
             pass
         raise
+
+
+def has_cookie(path: str, name: str, domain_suffix: str = "") -> bool:
+    """آیا فایل Netscape کوکیِ `name` (با مقدار غیرخالی) برای دامنه‌ی
+    خواسته‌شده داره؟ فقط اسم/دامنه خونده می‌شه، مقدار هیچ‌جا لاگ نمی‌شه."""
+    try:
+        with open(path, encoding="utf-8-sig", errors="ignore") as fh:
+            for raw in fh:
+                line = raw.rstrip("\r\n")
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):]
+                elif line.lstrip().startswith("#") or not line.strip():
+                    continue
+                parts = line.split("\t")
+                if len(parts) != 7:
+                    continue
+                domain, _flag, _path, _secure, _expiry, cname, value = parts
+                if cname != name or not value:
+                    continue
+                if domain_suffix and not domain.lstrip(".").endswith(domain_suffix):
+                    continue
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def ytdlp_cookie_args(path: str | None) -> list[str]:
+    """آرگومان --cookies برای yt-dlp، ولی روی یه کپی موقت از فایل.
+
+    yt-dlp آخر کار jar رو تو همون فایلی که بهش دادی بازنویسی می‌کنه؛ اگه
+    سایت سشن رو رد/چالش کرده باشه، sessionid از فایل اصلی پاک می‌شه و
+    کوکی کاملی که ادمین آپلود کرده خراب می‌شه (اتفاق 2026-12-15). کپی
+    موقت با اسم ثابت per-source ساخته و هر بار از اصل تازه می‌شه.
+    """
+    if not path or not os.path.isfile(path):
+        return []
+    import hashlib
+    import shutil
+
+    digest = hashlib.sha256(os.path.abspath(path).encode()).hexdigest()[:12]
+    copy_path = os.path.join(tempfile.gettempdir(), f"nn-cookies-{digest}.txt")
+    try:
+        shutil.copyfile(path, copy_path)
+        os.chmod(copy_path, 0o600)
+    except OSError:
+        return ["--cookies", path]
+    return ["--cookies", copy_path]

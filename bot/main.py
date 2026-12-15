@@ -3818,7 +3818,20 @@ async def _check_instagram_cookie_freshness():
 
     from utils.ig_pool import pool_files
 
-    for _path in (pool_files() or [settings.INSTAGRAM_COOKIE_FILE]):
+    _pool = pool_files()
+    if not _pool:
+        warning = (
+            "🍪 هیچ فایل کوکی اینستاگرام با sessionid پیدا نشد "
+            "(instagram.txt یا cookies.txt)؛ دانلودهای نیازمند لاگین کار نمی‌کنن."
+        )
+        logger.warning(warning)
+        for admin_id in settings.ADMIN_IDS:
+            try:
+                await bot.send_message(admin_id, warning)
+            except Exception as e:
+                logger.warning(f"ارسال هشدار کوکی اینستاگرام به ادمین {admin_id} ناموفق بود: {e}")
+        return
+    for _path in _pool:
         healthy, detail = await check_cookie_health(_path)
         if not healthy:
             warning = f"🍪 کوکی اینستاگرام ({os.path.basename(_path)}) سالم نیست: {detail}"

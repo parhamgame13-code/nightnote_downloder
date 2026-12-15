@@ -3,6 +3,7 @@ Tasks برای Celery - دانلود و پردازش فایل‌ها
 """
 import os
 from utils.ytdlp_bin import YTDLP_CMD
+from utils.cookies_file import ytdlp_cookie_args
 import sys
 import re
 import json
@@ -140,7 +141,7 @@ def _extra_args(url: str) -> list[str]:
     is_special = any(h in url for h in _IMPERSONATE_EXCLUDED_HOSTS)
     generic_cookie = resolve_cookie_file(None, settings.COOKIES_FILE)
     if generic_cookie and not is_special:
-        args += ['--cookies', generic_cookie]
+        args += ytdlp_cookie_args(generic_cookie)
     return args
 
 
@@ -1793,7 +1794,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 retry_args = ['--extractor-args', f'youtube:player_client={client}']
                                 _yt_cookie = resolve_cookie_file(settings.YOUTUBE_COOKIE_FILE, settings.COOKIES_FILE)
                                 if _yt_cookie:
-                                    retry_args += ['--cookies', _yt_cookie]
+                                    retry_args += ytdlp_cookie_args(_yt_cookie)
                                 # آپشن‌ها باید بعد از «python -m yt_dlp» بیان، نه بعد از python
                                 _n0 = len(YTDLP_CMD)
                                 retry_cmd = cmd[:_n0] + retry_args + cmd[_n0:]
@@ -2063,7 +2064,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                     cookie_args = []
                     _ig_cookie = resolve_cookie_file(settings.INSTAGRAM_COOKIE_FILE, settings.COOKIES_FILE)
                     instagram_cookie_args = (
-                        ['--cookies', _ig_cookie]
+                        ytdlp_cookie_args(_ig_cookie)
                         if is_instagram_job and _ig_cookie
                         else []
                     )
@@ -2229,7 +2230,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                         )
                         _ig_files = _ig_pool.ordered(_ig_cookie) or [_ig_cookie]
                         for _cf in _ig_files:
-                            cookie_args = ['--cookies', _cf]
+                            cookie_args = ytdlp_cookie_args(_cf)
                             retry_cmd = cmd[:-1] + [*cookie_args, cmd[-1]]
                             returncode, stderr_text = await _run_ytdlp_with_progress(
                                 retry_cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details
@@ -2276,7 +2277,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                             youtube_retry_args = ['--extractor-args', f'youtube:player_client={client}']
                             _yt_cookie = resolve_cookie_file(settings.YOUTUBE_COOKIE_FILE, settings.COOKIES_FILE)
                             if _yt_cookie:
-                                youtube_retry_args += ['--cookies', _yt_cookie]
+                                youtube_retry_args += ytdlp_cookie_args(_yt_cookie)
                             retry_cmd = cmd[:-1] + youtube_retry_args + [cmd[-1]]
                             returncode, stderr_text = await _run_ytdlp_with_progress(
                                 retry_cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details
@@ -4027,7 +4028,13 @@ def check_instagram_cookie():
     from utils.instagram_downloader import check_cookie_health
 
     async def _check():
-        healthy, detail = await check_cookie_health(settings.INSTAGRAM_COOKIE_FILE)
+        from utils.ig_pool import pool_files as _ig_pool_files
+
+        _pool = _ig_pool_files()
+        if _pool:
+            healthy, detail = await check_cookie_health(_pool[0])
+        else:
+            healthy, detail = False, "هیچ فایل کوکی اینستاگرام با sessionid نیست"
         async with async_session_maker() as session:
             was_broken = await BotConfigCRUD.get_bool(session, "instagram_cookie_broken", False)
             if not healthy and not was_broken:

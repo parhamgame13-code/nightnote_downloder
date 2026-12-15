@@ -3,6 +3,7 @@
 """
 import json
 from utils.ytdlp_bin import YTDLP_CMD
+from utils.cookies_file import ytdlp_cookie_args
 import asyncio
 import subprocess
 from pathlib import Path
@@ -114,7 +115,7 @@ class MetadataExtractor:
             cmd += extra_ytdlp_args(url, pot_base_url=_pot_base_url())
 
             if cookie_file:
-                cmd += ['--cookies', cookie_file]
+                cmd += ytdlp_cookie_args(cookie_file)
             
             cmd.append(url)
 

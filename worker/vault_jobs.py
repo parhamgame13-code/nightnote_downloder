@@ -170,6 +170,7 @@ async def download_audio(job: dict, out_dir: Path) -> tuple[Optional[dict], str]
     from bot.config import settings
     from utils.ytdlp_bin import YTDLP_CMD
     from utils.ytdlp_extra import extra_ytdlp_args, resolve_cookie_file
+    from utils.cookies_file import ytdlp_cookie_args
 
     url = str(job.get("url") or "")
     title, performer = str(job.get("title") or ""), str(job.get("performer") or "")
@@ -204,7 +205,7 @@ async def download_audio(job: dict, out_dir: Path) -> tuple[Optional[dict], str]
         for client in ("mweb", "android", "tv"):
             extra = [*base_extra, "--extractor-args", f"youtube:player_client={client}"]
             if cookie:
-                extra += ["--cookies", cookie]
+                extra += ytdlp_cookie_args(cookie)
             attempts.append((src, extra))
     attempts.append((search_src(title, performer, "scsearch1"), []))
 
