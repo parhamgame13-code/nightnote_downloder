@@ -22,6 +22,8 @@ from typing import Optional
 import aiohttp
 import httpx
 
+from utils.url_safety import safe_request_hooks
+
 logger = logging.getLogger(__name__)
 
 API = "https://api.steel.dev/v1"
@@ -76,7 +78,7 @@ def _download_urls(events: list[dict]) -> list[str]:
         elif m == "Network.responseReceived":
             r = p.get("response", {})
             mime = (r.get("mimeType") or "").lower()
-            if mime.startswith("audio/") or "zip" in mime or r.get("url", "").split("?")[0].endswith(".mp3"):
+            if mime.startswith("audio/") or r.get("url", "").split("?")[0].endswith(".mp3"):
                 urls.append(r.get("url", ""))
     return [u for u in urls if u]
 
@@ -86,7 +88,10 @@ async def download(
     max_bytes: Optional[int] = None,
 ) -> Optional[Path]:
     headers = {"steel-api-key": api_key, "content-type": "application/json"}
-    async with httpx.AsyncClient(timeout=30) as http:
+    hooks = safe_request_hooks(
+        sensitive_headers=("steel-api-key",), sensitive_domains=("steel.dev",)
+    )
+    async with httpx.AsyncClient(timeout=30, event_hooks=hooks) as http:
         r = await http.post(f"{API}/sessions", headers=headers,
                             json={"timeout": timeout * 1000, "blockAds": True})
         if r.status_code >= 300:
@@ -142,11 +147,13 @@ async def _run(http, headers, api_key, sid, spotify_url, out_dir: Path, max_byte
             await cdp.eval("document.querySelector('button.search-btn').click()", ps)
 
             clicked = False
+            tried_urls: set = set()
             for _ in range(60):
                 await asyncio.sleep(1)
                 urls = _download_urls(cdp.events)
-                http_urls = [u for u in urls if u.startswith("http")]
+                http_urls = [u for u in urls if u.startswith("http") and u not in tried_urls]
                 if http_urls:
+                    tried_urls.add(http_urls[-1])
                     path = await _fetch(http, http_urls[-1], out_dir, max_bytes)
                     if path:
                         return path
@@ -166,6 +173,77 @@ async def _run(http, headers, api_key, sid, spotify_url, out_dir: Path, max_byte
             cdp.close()
 
 
+
+# حداقل مدت قابل قبول: پیش‌نمایش رسمی اسپاتیفای و تبلیغ‌ها ~۳۰ ثانیه‌ان؛
+# فایل کوتاه‌تر از این «آهنگ کامل» نیست و باید به فال‌بک بعدی بریم (که
+# پیش‌نمایش رو صادقانه با برچسب خودش می‌فرسته) تا junk تحویل ندیم.
+_MIN_TRACK_SECONDS = 45
+_MIN_TRACK_BYTES = 50_000
+
+
+def _is_mp3_frame_header(b: bytes) -> bool:
+    """هدر فریم MP3 معتبر؟ (sync + لایه + بیت‌ریت/سمپل‌ریت غیررزرو)"""
+    if len(b) < 3 or b[0] != 0xFF or (b[1] & 0xE0) != 0xE0:
+        return False
+    version = (b[1] >> 3) & 0x03
+    layer = (b[1] >> 1) & 0x03
+    if version == 0x01 or layer == 0x00:  # رزرو
+        return False
+    bitrate_idx = (b[2] >> 4) & 0x0F
+    sample_idx = (b[2] >> 2) & 0x03
+    return bitrate_idx not in (0x00, 0x0F) and sample_idx != 0x03
+
+
+def _audio_magic_ok(head: bytes) -> bool:
+    """شروع فایل واقعاً صداست؟ HTML/JSON/zip/عکسِ خطا با حجم >50KB قبلاً
+    به‌عنوان آهنگ قبول می‌شد."""
+    if head.startswith(b"ID3") and len(head) >= 10:
+        # بعد از تگ ID3v2 باید فریم MP3 شروع بشه (سایز تگ synchsafeه)
+        tag_size = 10 + sum((c & 0x7F) << (7 * (3 - i)) for i, c in enumerate(head[6:10]))
+        return _is_mp3_frame_header(head[tag_size:tag_size + 3]) or tag_size >= len(head)
+    if _is_mp3_frame_header(head[:3]):
+        return True
+    if head[4:8] == b"ftyp":  # M4A/MP4 container
+        return True
+    return head.startswith((b"OggS", b"fLaC", b"RIFF"))
+
+
+def _content_type_ok(content_type: str) -> bool:
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if not ct:
+        return True
+    return ct.startswith("audio/") or ct in (
+        "application/octet-stream", "binary/octet-stream", "application/x-download",
+    )
+
+
+def _duration_seconds(path: Path):
+    try:
+        from mutagen import File as MutagenFile
+
+        audio = MutagenFile(path)
+        if audio is not None and audio.info is not None:
+            return float(audio.info.length)
+    except Exception:
+        pass
+    return None
+
+
+def _validate_track(path: Path, head: bytes, written: int) -> bool:
+    if written <= _MIN_TRACK_BYTES:
+        return False
+    if not _audio_magic_ok(head):
+        logger.warning("spotidown/steel: فایل دانلودشده صدا نیست (magic bytes)، رد شد")
+        return False
+    duration = _duration_seconds(path)
+    if duration is not None and duration < _MIN_TRACK_SECONDS:
+        logger.warning(
+            f"spotidown/steel: فایل فقط {duration:.0f} ثانیه‌ست (پیش‌نمایش/تبلیغ؟)، رد شد"
+        )
+        return False
+    return True
+
+
 async def _stream_to_path(response, path: Path, max_bytes: Optional[int]) -> Optional[Path]:
     """استریم پاسخ رو با سقف حجم رو دیسک می‌نویسه؛ رد شدن از سقف = None + پاک‌سازی.
 
@@ -173,13 +251,21 @@ async def _stream_to_path(response, path: Path, max_bytes: Optional[int]) -> Opt
     برای همین به‌جای FileTooLarge همون قرارداد None قدیمی حفظ می‌شه؛
     مهم اینه که دانلود حین استریم متوقف و فایل ناقص پاک بشه.
     """
+    if not _content_type_ok(response.headers.get("content-type", "")):
+        logger.warning(
+            f"spotidown/steel: content-type غیرصوتی {response.headers.get('content-type')!r}، رد شد"
+        )
+        return None
     cl = response.headers.get("content-length")
     if max_bytes is not None and cl and cl.isdigit() and int(cl) > max_bytes:
         logger.warning("spotidown/steel: فایل از سقف حجم بزرگ‌تره، دانلود شروع نشد")
         return None
     written = 0
+    head = b""
     with open(path, "wb") as f:
         async for chunk in response.aiter_bytes():
+            if len(head) < 65536:
+                head += chunk[: 65536 - len(head)]
             if max_bytes is not None and written + len(chunk) > max_bytes:
                 f.close()
                 path.unlink(missing_ok=True)
@@ -187,7 +273,7 @@ async def _stream_to_path(response, path: Path, max_bytes: Optional[int]) -> Opt
                 return None
             f.write(chunk)
             written += len(chunk)
-    if written <= 50_000:
+    if not _validate_track(path, head, written):
         path.unlink(missing_ok=True)
         return None
     return path

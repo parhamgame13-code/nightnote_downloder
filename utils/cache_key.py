@@ -2,8 +2,11 @@
 ایجاد و مدیریت cache key‌ها
 """
 import hashlib
+import re
 from urllib.parse import urlparse, parse_qs
 from typing import Optional
+
+from utils.url_safety import host_matches_domain, normalize_host
 
 
 # دامنه‌های پلتفرمی که هویت محتوا از مسیر (path) میاد و query فقط پارامتر
@@ -19,45 +22,58 @@ _QUERY_IS_NOISE_HOSTS = (
     "github.com", "githubusercontent.com", "codeload.github.com",
 )
 
+# هاست‌هایی که فرگمنت (#...) بخشی از هویت محتواست، نه نویز
+_FRAGMENT_IS_IDENTITY_HOSTS = ("mega.nz", "mega.co.nz")
+
 
 def normalize_url(url: str) -> str:
     """نرمال‌کردن URL برای cache"""
-    # تشخیص اگه لینک
-    # (چک case-insensitive - قبلاً startswith حساس به حروف بزرگ/کوچیک بود و
-    # لینک «HTTPS://...» دوباره پیشوند https:// می‌گرفت و کل نرمال‌سازی خراب می‌شد)
-    if not url.lower().startswith(('http://', 'https://')):
-        url = 'https://' + url
+    if not url.lower().startswith(("http://", "https://")):
+        url = "https://" + url
 
-    # نکته‌ی مهم: فقط scheme/domain رو lowercase می‌کنیم، نه کل URL رو.
-    # چون آی‌دی ویدیوی یوتیوب، شورت‌کدِ پست اینستاگرام، و آی‌دی پین پینترست
-    # case-sensitive هستن (base64-like؛ حروف بزرگ/کوچیک معنی متفاوتی دارن).
-    # قبلاً با url.lower() رو کل URL، دو تا ویدیوی کاملاً متفاوت که فقط تو
-    # حروف بزرگ/کوچیکِ آی‌دی‌شون فرق داشتن، یه cache hash یکسان می‌گرفتن -
-    # یعنی ممکن بود فایل ویدیوی اشتباه از کش برگرده!
+    # فقط scheme/host رو lowercase می‌کنیم، نه کل URL رو: آی‌دی ویدیوی
+    # یوتیوب و شورت‌کد اینستاگرام case-sensitive هستن و lowercase کردن کل
+    # URL دو محتوای متفاوت رو به یه cache hash می‌رسوند.
     parsed = urlparse(url)
-    parsed = parsed._replace(scheme=parsed.scheme.lower(), netloc=parsed.netloc.lower())
+    host = normalize_host(parsed.hostname or "")
+    scheme = parsed.scheme.lower()
+    # netloc از host واقعی بازسازی می‌شه (بدون userinfo، بدون نقطه‌ی انتهایی،
+    # بدون پورت پیش‌فرض) تا هاست جعلی هیچ‌وقت با هاست واقعی یکی نشه.
+    netloc = f"[{host}]" if ":" in host else host
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        netloc = f"{netloc}:{port}"
 
-    # فقط scheme + netloc + path — query params نمی‌خوریم (برای اینستاگرام و دیگر)
-    normalized = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-
-    # یوتیوب: همیشه لینک نرمال شده (فقط v=؛ تایم‌استمپ t= و بقیه دور ریخته می‌شن)
-    if 'youtube' in normalized or 'youtu.be' in normalized:
-        # استخراج video ID
-        params = parse_qs(parsed.query)
-        video_id = params.get('v', [None])[0]
-        if not video_id and 'youtu.be' in normalized:
-            video_id = parsed.path.strip('/')
+    # یوتیوب: فقط وقتی host واقعاً یوتیوبه به فرم canonical می‌ریم. قبلاً چک
+    # substring بود و هاست جعلیِ شبیه یوتیوب دقیقاً همون کلید کشِ ویدیوی
+    # واقعی رو می‌گرفت (فایل غلط از کش سرو می‌شد).
+    if host_matches_domain(host, "youtube.com") or host_matches_domain(host, "youtu.be"):
+        video_id = parse_qs(parsed.query).get("v", [None])[0]
+        if not video_id:
+            m = re.match(r"/(?:shorts|embed|live)/([\w-]+)", parsed.path or "")
+            if m:
+                video_id = m.group(1)
+            elif host_matches_domain(host, "youtu.be"):
+                video_id = (parsed.path or "").strip("/").split("/")[0] or None
         if video_id:
             return f"https://www.youtube.com/watch?v={video_id}"
 
-    # بقیه‌ی دامنه‌ها: query رو (نرمال‌شده) نگه می‌داریم مگر برای پلتفرم‌های بالا
+    normalized = f"{scheme}://{netloc}{(parsed.path or '').rstrip('/')}"
+
     if parsed.query and not any(
-        h in parsed.netloc.lower() for h in _QUERY_IS_NOISE_HOSTS
+        host_matches_domain(host, h) for h in _QUERY_IS_NOISE_HOSTS
     ):
-        # ترتیب پارامترها نرمال می‌شه که ?a=1&b=2 و ?b=2&a=1 یکی حساب بشن
         normalized += "?" + "&".join(sorted(parsed.query.split("&")))
 
-    return normalized.rstrip('/')
+    # فرگمنت MEGA کلید رمزگشایی فایله و بخشی از هویت لینکه؛ حذفش یعنی دو
+    # لینک با کلید متفاوت یه کلید کش می‌گیرن. برای بقیه فرگمنت نویزه.
+    if parsed.fragment and any(host_matches_domain(host, h) for h in _FRAGMENT_IS_IDENTITY_HOSTS):
+        normalized += "#" + parsed.fragment
+
+    return normalized
 
 
 def get_cache_hash(url: str, quality: str = "best", file_type: Optional[str] = None) -> str:

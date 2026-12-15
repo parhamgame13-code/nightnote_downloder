@@ -26,6 +26,7 @@ from typing import Optional
 import httpx
 
 from utils import ig_pool
+from utils.url_safety import safe_request_hooks, url_host_matches
 from loguru import logger
 
 # App ID عمومیِ وب‌کلاینت instagram.com - مخصوص یه اکانت یا secret نیست
@@ -36,6 +37,16 @@ USER_AGENT = (
 )
 
 _SHORTCODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def _safe_hooks() -> dict:
+    # هر hop ریدایرکت از نظر SSRF چک می‌شه و هدرهای احراز هویت اینستاگرام
+    # (کوکی سشن، X-CSRFToken) فقط به خودِ instagram.com می‌رن، نه هر هاستی
+    # که ریدایرکت بهش برسه.
+    return safe_request_hooks(
+        sensitive_headers=("x-csrftoken", "x-ig-app-id", "cookie", "authorization"),
+        sensitive_domains=("instagram.com",),
+    )
 
 
 @dataclass
@@ -53,6 +64,8 @@ class InstagramPost:
 
 
 def extract_shortcode(url: str) -> Optional[str]:
+    if not url_host_matches(url, "instagram.com"):
+        return None
     m = re.search(r"instagram\.com/(?:[^/]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
     return m.group(1) if m else None
 
@@ -97,7 +110,7 @@ async def check_cookie_health(cookie_file: Optional[str]) -> tuple[bool, str]:
     }
     try:
         async with httpx.AsyncClient(
-            headers=headers, cookies=cookies, timeout=15.0, follow_redirects=True
+            headers=headers, cookies=cookies, timeout=15.0, follow_redirects=True, event_hooks=_safe_hooks()
         ) as client:
             resp = await client.get("https://i.instagram.com/api/v1/accounts/current_user/?edit=true")
             if resp.status_code == 200:
@@ -206,7 +219,7 @@ async def _fetch_via_api(media_id: int, cookie_file: Optional[str]) -> Optional[
     # خودِ yt-dlp هم برای گرفتن JSON metadata ازش استفاده می‌کنه و موفقه.
     url = f"https://www.instagram.com/api/v1/media/{media_id}/info/"
     async with httpx.AsyncClient(
-        headers=headers, cookies=cookies, timeout=20.0, follow_redirects=True
+        headers=headers, cookies=cookies, timeout=20.0, follow_redirects=True, event_hooks=_safe_hooks()
     ) as client:
         resp = await client.get(url)
         if resp.status_code != 200:
@@ -287,7 +300,7 @@ async def _fetch_via_html_fallback(url: str, cookie_file: Optional[str] = None) 
     # برای همین این‌جا User-Agent بات استفاده می‌کنیم، نه USER_AGENT معمولی.
     headers = {"User-Agent": "facebookexternalhit/1.1", **_auth_headers(cookies)}
     async with httpx.AsyncClient(
-        headers=headers, cookies=cookies, timeout=20.0, follow_redirects=True
+        headers=headers, cookies=cookies, timeout=20.0, follow_redirects=True, event_hooks=_safe_hooks()
     ) as client:
         resp = await client.get(url)
         if resp.status_code != 200:
@@ -386,7 +399,7 @@ async def _fetch_via_embed(url: str, cookie_file: Optional[str] = None) -> Optio
     cookies = _load_cookies(cookie_file)
     headers = {"User-Agent": USER_AGENT, **_auth_headers(cookies)}
     async with httpx.AsyncClient(
-        headers=headers, cookies=cookies, timeout=20.0, follow_redirects=True
+        headers=headers, cookies=cookies, timeout=20.0, follow_redirects=True, event_hooks=_safe_hooks()
     ) as client:
         resp = await client.get(embed_url)
         if resp.status_code != 200:
@@ -404,7 +417,9 @@ async def _fetch_via_embed(url: str, cookie_file: Optional[str] = None) -> Optio
 
 
 def _is_reel_url(url: str) -> bool:
-    return bool(re.search(r"instagram\.com/(?:[^/]+/)?(?:reel|reels|tv)/", url or ""))
+    return url_host_matches(url or "", "instagram.com") and bool(
+        re.search(r"instagram\.com/(?:[^/]+/)?(?:reel|reels|tv)/", url or "")
+    )
 
 
 def _missing_video(item: dict, url: str = "") -> bool:

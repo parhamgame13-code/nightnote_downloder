@@ -34,6 +34,8 @@ from typing import Optional
 
 from loguru import logger
 
+from utils.url_safety import UnsafeUrlError, url_host_matches, url_is_safe_to_fetch_sync
+
 _TRACK_RE = re.compile(r"open\.spotify\.com/(?:intl-[\w-]+/)?(?:embed/)?track/([A-Za-z0-9]+)")
 _ALBUM_OR_PLAYLIST_RE = re.compile(
     r"open\.spotify\.com/(?:intl-[\w-]+/)?(?:embed/)?(?:album|playlist)/([A-Za-z0-9]+)"
@@ -44,6 +46,28 @@ _ANY_RE = re.compile(
 _URI_RE = re.compile(r"spotify:(track|album|playlist):([A-Za-z0-9]{10,40})")
 _SHORT_RE = re.compile(r"(?:https?://)?(?:spotify\.link|spoti\.fi|spotify\.app\.link)/\S+", re.I)
 _CANON_CACHE: dict[str, str] = {}
+_FETCH_TIMEOUT = 20
+
+
+def _curl_get_safe(curl_requests, url: str):
+    """GET با curl_cffi و ریدایرکت دستی: مقصد هر hop قبل از ارسال از نظر
+    SSRF چک می‌شه (allow_redirects=True یعنی لینک کوتاه می‌تونست به
+    آدرس داخلی سرور ریدایرکت بشه)."""
+    from urllib.parse import urljoin
+
+    current = url
+    resp = None
+    for _ in range(6):
+        if not url_is_safe_to_fetch_sync(current):
+            raise UnsafeUrlError(f"مقصد داخلی/خصوصی است: {current}")
+        resp = curl_requests.get(current, impersonate="chrome", timeout=_FETCH_TIMEOUT, allow_redirects=False)
+        if resp.status_code not in (301, 302, 303, 307, 308):
+            return resp
+        location = resp.headers.get("location") or resp.headers.get("Location")
+        if not location:
+            return resp
+        current = urljoin(current, location)
+    return resp
 
 
 def canonical_spotify_url(url: str) -> str:
@@ -56,12 +80,14 @@ def canonical_spotify_url(url: str) -> str:
     if url in _CANON_CACHE:
         return _CANON_CACHE[url]
     out = url
-    m = _ANY_RE.search(url) or _URI_RE.search(url)
-    if not m and _SHORT_RE.search(url):
+    # فقط host واقعی اسپاتیفای canonical می‌شه؛ هاست جعلیِ شبیه open.spotify.com
+    # نباید به لینک واقعی تبدیل بشه (تصادم کش/تشخیص اشتباه).
+    m = (_ANY_RE.search(url) if url_host_matches(url, "open.spotify.com") else None) or _URI_RE.search(url)
+    if not m and url_host_matches(url, "spotify.link", "spoti.fi", "spotify.app.link"):
         try:
             from curl_cffi import requests as curl_requests
             short = url if url.startswith("http") else "https://" + url
-            r = curl_requests.get(short, impersonate="chrome", timeout=_FETCH_TIMEOUT, allow_redirects=True)
+            r = _curl_get_safe(curl_requests, short)
             m = _ANY_RE.search(str(r.url)) or _ANY_RE.search(r.text or "") or _URI_RE.search(r.text or "")
         except Exception as e:
             logger.warning(f"باز کردن لینک کوتاه اسپاتیفای ناموفق: {e}")
@@ -73,7 +99,6 @@ def canonical_spotify_url(url: str) -> str:
 _TRACK_IN_PAGE_RE = re.compile(r"open\.spotify\.com/track/([A-Za-z0-9]{15,25})")
 
 # سقف تعداد ترک پلی‌لیست/آلبوم برداشته شد (2026-12-15، به درخواست پرهام)
-_FETCH_TIMEOUT = 20
 
 
 def _meta_content(html: str, *, prop: Optional[str] = None, name: Optional[str] = None) -> Optional[str]:
@@ -111,11 +136,13 @@ class SpotifyTrack:
 
 
 def is_track_url(url: str) -> bool:
-    return bool(_TRACK_RE.search(canonical_spotify_url(url)))
+    canon = canonical_spotify_url(url)
+    return url_host_matches(canon, "open.spotify.com") and bool(_TRACK_RE.search(canon))
 
 
 def is_playlist_or_album(url: str) -> bool:
-    return bool(_ALBUM_OR_PLAYLIST_RE.search(canonical_spotify_url(url)))
+    canon = canonical_spotify_url(url)
+    return url_host_matches(canon, "open.spotify.com") and bool(_ALBUM_OR_PLAYLIST_RE.search(canon))
 
 
 def _fetch_html_sync(url: str) -> Optional[str]:
@@ -126,7 +153,7 @@ def _fetch_html_sync(url: str) -> Optional[str]:
         return None
 
     try:
-        resp = curl_requests.get(url, impersonate="chrome", timeout=_FETCH_TIMEOUT)
+        resp = _curl_get_safe(curl_requests, url)
     except Exception as e:
         logger.error(f"گرفتن صفحه‌ی اسپاتیفای {url} ناموفق بود: {e}")
         return None
@@ -186,9 +213,9 @@ def _fetch_embed_sync(track_id: str, url: str) -> Optional[SpotifyTrack]:
         return None
     title = artist = cover_url = preview_url = None
     try:
-        r = curl_requests.get(
+        r = _curl_get_safe(
+            curl_requests,
             f"https://open.spotify.com/oembed?url=https://open.spotify.com/track/{track_id}",
-            impersonate="chrome", timeout=_FETCH_TIMEOUT,
         )
         if r.status_code == 200:
             d = r.json()
@@ -197,10 +224,7 @@ def _fetch_embed_sync(track_id: str, url: str) -> Optional[SpotifyTrack]:
     except Exception as e:
         logger.warning(f"oEmbed اسپاتیفای ناموفق: {e}")
     try:
-        r = curl_requests.get(
-            f"https://open.spotify.com/embed/track/{track_id}",
-            impersonate="chrome", timeout=_FETCH_TIMEOUT,
-        )
+        r = _curl_get_safe(curl_requests, f"https://open.spotify.com/embed/track/{track_id}")
         if r.status_code == 200:
             html = r.text
             m = re.search(r'"artists":(\[[^\]]*\])', html)
@@ -229,7 +253,7 @@ def _fetch_embed_sync(track_id: str, url: str) -> Optional[SpotifyTrack]:
 async def fetch_spotify_track(url: str) -> Optional[SpotifyTrack]:
     loop0 = asyncio.get_event_loop()
     url = await loop0.run_in_executor(None, canonical_spotify_url, url)
-    m = _TRACK_RE.search(url)
+    m = _TRACK_RE.search(url) if url_host_matches(url, "open.spotify.com") else None
     if not m:
         return None
     html = await _fetch_html(url)

@@ -6,7 +6,8 @@ from enum import Enum
 from typing import Optional
 from urllib.parse import urlparse
 
-from utils.streamtape import URL_PATTERN as _STREAMTAPE_URL_PATTERN, is_streamtape_url
+from utils.streamtape import is_streamtape_url
+from utils.url_safety import host_matches_domain, parse_host
 
 
 class SiteType(str, Enum):
@@ -76,136 +77,105 @@ class LinkDetector:
         '.AppImage',                         # لینوکس پرتابل
     )
 
-    PATTERNS = {
-        SiteType.YOUTUBE: [
-            r'(?:https?://)?(?:www\.)?(?:youtube\.com|youtu\.be)',
-        ],
-        SiteType.YOUTUBE_MUSIC: [
-            r'(?:https?://)?(?:www\.)?music\.youtube\.com',
-        ],
-        SiteType.SPOTIFY: [
-            r'(?:https?://)?(?:www\.)?spotify\.com',
-            r'(?:https?://)?(?:spotify\.link|spoti\.fi|spotify\.app\.link)/',
-        ],
-        SiteType.SOUNDCLOUD: [
-            r'(?:https?://)?(?:www\.)?soundcloud\.com',
-        ],
-        SiteType.APPLE_MUSIC: [
-            r'(?:https?://)?(?:www\.)?music\.apple\.com',
-        ],
-        SiteType.INSTAGRAM: [
-            r'(?:https?://)?(?:www\.)?instagram\.com',
-        ],
-        SiteType.TIKTOK: [
-            r'(?:https?://)?(?:www\.)?tiktok\.com',
-            r'(?:https?://)?(?:vm\.)?tiktok\.com',
-        ],
-        SiteType.TWITTER: [
-            r'(?:https?://)?(?:www\.)?(?:twitter\.com|x\.com)',
-        ],
-        SiteType.FACEBOOK: [
-            r'(?:https?://)?(?:www\.)?facebook\.com',
-        ],
-        SiteType.APARAT: [
-            r'(?:https?://)?(?:www\.)?aparat\.com',
-        ],
-        SiteType.VIMEO: [
-            r'(?:https?://)?(?:www\.)?vimeo\.com',
-        ],
-        SiteType.PINTEREST: [
-            r'(?:https?://)?(?:[a-z]{2,3}\.)?pinterest\.[a-z.]+',
-            r'(?:https?://)?pin\.it',
-        ],
-        SiteType.APKPURE: [
-            r'(?:https?://)?(?:m\.|www\.)?apkpure\.com',
-        ],
-        SiteType.GITHUB: [
-            r'(?:https?://)?(?:www\.)?github\.com',
-            r'(?:https?://)?(?:raw\.)?githubusercontent\.com',
-            r'(?:https?://)?codeload\.github\.com',
-        ],
-        SiteType.PIXELDRAIN: [
-            r'(?:https?://)?(?:www\.)?pixeldrain\.com',
-        ],
-        SiteType.GOFILE: [
-            r'(?:https?://)?(?:www\.)?gofile\.io',
-        ],
-        SiteType.DROPBOX: [
-            r'(?:https?://)?(?:www\.)?dropbox\.com',
-        ],
-        SiteType.FILELU: [
-            r'(?:https?://)?(?:www\.)?filelu\.com',
-            r'(?:https?://)?file\.lu',
-        ],
-        SiteType.MEDIAFIRE: [
-            r'(?:https?://)?(?:www\.)?mediafire\.com',
-        ],
-        SiteType.GOOGLE_DRIVE: [
-            r'(?:https?://)?drive\.google\.com',
-        ],
-        SiteType.MEGA: [
-            r'(?:https?://)?mega\.(?:nz|co\.nz)',
-        ],
-        SiteType.STREAMTAPE: [_STREAMTAPE_URL_PATTERN],
+    # دامنه‌ی واقعی هر سایت. تشخیص فقط بر اساس hostname پارس‌شده‌ست (خودِ
+    # دامنه یا زیردامنه‌ی واقعی‌ش) - نه substring تو کل URL، وگرنه هاست‌های
+    # جعلیِ شبیه دامنه‌ی واقعی هم همون سایت تشخیص داده می‌شدن و با کشِ
+    # لینک واقعی تصادم می‌کردن.
+    HOSTS = {
+        SiteType.YOUTUBE: ("youtube.com", "youtu.be"),
+        SiteType.YOUTUBE_MUSIC: ("music.youtube.com",),
+        SiteType.SPOTIFY: ("spotify.com", "spotify.link", "spoti.fi", "spotify.app.link"),
+        SiteType.SOUNDCLOUD: ("soundcloud.com",),
+        SiteType.APPLE_MUSIC: ("music.apple.com",),
+        SiteType.INSTAGRAM: ("instagram.com",),
+        SiteType.TIKTOK: ("tiktok.com",),
+        SiteType.TWITTER: ("twitter.com", "x.com"),
+        SiteType.FACEBOOK: ("facebook.com",),
+        SiteType.APARAT: ("aparat.com",),
+        SiteType.VIMEO: ("vimeo.com",),
+        SiteType.PINTEREST: ("pin.it",),
+        SiteType.APKPURE: ("apkpure.com",),
+        SiteType.GITHUB: ("github.com", "githubusercontent.com"),
+        SiteType.PIXELDRAIN: ("pixeldrain.com",),
+        SiteType.GOFILE: ("gofile.io",),
+        SiteType.DROPBOX: ("dropbox.com",),
+        SiteType.FILELU: ("filelu.com", "file.lu"),
+        SiteType.MEDIAFIRE: ("mediafire.com",),
+        SiteType.GOOGLE_DRIVE: ("drive.google.com",),
+        SiteType.MEGA: ("mega.nz", "mega.co.nz"),
     }
 
     # دامنه‌هایی که خودشون host فایل با share-link هستن (نه لینک مستقیم فایل).
     # این‌ها باید قبل از چک پسوند بررسی بشن، چون مسیر لینک‌شون می‌تونه به یه
     # پسوند فایل واقعی (مثل .mp4) ختم بشه ولی خودِ لینک یه صفحه‌ی پیش‌نمایش/API
-    # جداگونه‌ست، نه لینک مستقیم قابل GET زدن (مثل dropbox که با dl=0 صفحه‌ی
-    # HTML برمی‌گردونه نه فایل). قبلاً این‌جا نبود و لینک‌های dropbox که به
-    # .mp4/.zip/... ختم می‌شدن اشتباهی DIRECT_VIDEO/DIRECT_FILE تشخیص داده
-    # می‌شدن و بدون تبدیل به لینک دانلود واقعی، مستقیم fetch می‌شدن.
-    _CLOUD_HOST_PATTERNS = {
-        SiteType.DROPBOX: PATTERNS[SiteType.DROPBOX],
-        SiteType.GOFILE: PATTERNS[SiteType.GOFILE],
-        SiteType.PIXELDRAIN: PATTERNS[SiteType.PIXELDRAIN],
-        SiteType.FILELU: PATTERNS[SiteType.FILELU],
-        SiteType.MEDIAFIRE: PATTERNS[SiteType.MEDIAFIRE],
-        SiteType.GOOGLE_DRIVE: PATTERNS[SiteType.GOOGLE_DRIVE],
-        SiteType.MEGA: PATTERNS[SiteType.MEGA],
-    }
+    # جداگونه‌ست، نه لینک مستقیم قابل GET زدن.
+    _CLOUD_HOSTS = (
+        SiteType.DROPBOX, SiteType.GOFILE, SiteType.PIXELDRAIN, SiteType.FILELU,
+        SiteType.MEDIAFIRE, SiteType.GOOGLE_DRIVE, SiteType.MEGA,
+    )
+
+    @staticmethod
+    def _host_matches(host: str, site_type: SiteType) -> bool:
+        if site_type == SiteType.PINTEREST and LinkDetector.is_pinterest_host(host):
+            return True
+        return any(host_matches_domain(host, d) for d in LinkDetector.HOSTS.get(site_type, ()))
+
+    @staticmethod
+    def is_pinterest_host(host: str) -> bool:
+        # pinterest با TLDهای کشوری - ولی نه هاست جعلی که pinterest فقط
+        # یه برچسب وسطشه: پسوند بعد از pinterest یا یه برچسبه (com/de/fr)
+        # یا فرم com.au/co.uk (برچسب دوم کد کشور دوحرفی).
+        labels = host.split(".")
+        if "pinterest" not in labels:
+            return False
+        i = labels.index("pinterest")
+        prefix, suffix = labels[:i], labels[i + 1:]
+        if len(prefix) > 1 or (prefix and not (2 <= len(prefix[0]) <= 3 and prefix[0].isalpha())):
+            return False
+        if len(suffix) == 1:
+            return 2 <= len(suffix[0]) <= 3 and suffix[0].isalpha()
+        if len(suffix) == 2:
+            return suffix[0] in ("com", "co", "org", "net") and len(suffix[1]) == 2 and suffix[1].isalpha()
+        return False
 
     @staticmethod
     def detect_site(url: str) -> SiteType:
-        """تشخیص سایت از لینک"""
+        """تشخیص سایت از لینک - فقط بر اساس hostname واقعی، نه substring."""
         url_lower = url.lower().strip()
+        host = parse_host(url_lower)
+        try:
+            parsed = urlparse(url_lower if "://" in url_lower else "https://" + url_lower)
+            path = parsed.path or ""
+        except ValueError:
+            path = ""
 
-        # Streamtape و آینه‌هاش (yt-dlp اکسترکتور نداره؛ utils/streamtape.py) - با
-        # hostname چک می‌شه تا لینک‌های /v/<id>/name.mp4 اشتباهی DIRECT_VIDEO نشن.
         if is_streamtape_url(url_lower):
             return SiteType.STREAMTAPE
 
         # اول دامنه‌های cloud-host (بالاترین اولویت - قبل از چک پسوند)
-        for site_type, patterns in LinkDetector._CLOUD_HOST_PATTERNS.items():
-            for pattern in patterns:
-                if re.search(pattern, url_lower, re.IGNORECASE):
-                    return site_type
+        for site_type in LinkDetector._CLOUD_HOSTS:
+            if LinkDetector._host_matches(host, site_type):
+                return site_type
 
-        # بعدش پسوند چک کن
         if LinkDetector._is_direct_app_file(url_lower):
             return SiteType.DIRECT_FILE
-
         if LinkDetector._is_direct_audio(url_lower):
             return SiteType.DIRECT_AUDIO
-
         if LinkDetector._is_direct_video(url_lower):
             return SiteType.DIRECT_VIDEO
 
-        if 'youtube.com/shorts' in url_lower or 'youtu.be' in url_lower:
+        if host_matches_domain(host, "youtu.be") or (
+            host_matches_domain(host, "youtube.com") and path.startswith("/shorts/")
+        ):
             return SiteType.YOUTUBE_SHORTS
-
-        if 'music.youtube.com' in url_lower:
+        if host_matches_domain(host, "music.youtube.com"):
             return SiteType.YOUTUBE_MUSIC
-
-        if 'instagram.com' in url_lower and ('reel' in url_lower or 'reels' in url_lower):
+        if host_matches_domain(host, "instagram.com") and re.search(r"/(?:reel|reels)(?:/|$)", path):
             return SiteType.INSTAGRAM_REEL
 
-        for site_type, patterns in LinkDetector.PATTERNS.items():
-            for pattern in patterns:
-                if re.search(pattern, url_lower, re.IGNORECASE):
-                    return site_type
-
+        for site_type in LinkDetector.HOSTS:
+            if LinkDetector._host_matches(host, site_type):
+                return site_type
         return SiteType.UNKNOWN
 
     @staticmethod
@@ -237,55 +207,80 @@ class LinkDetector:
 
     @staticmethod
     def extract_id(url: str, site_type: SiteType) -> Optional[str]:
-        """استخراج شناسه محتوا از لینک"""
-        url_lower = url.lower()
+        """استخراج شناسه محتوا از لینک - فقط وقتی host واقعاً مال همون سایته."""
+        host = parse_host(url)
+        try:
+            parsed = urlparse(url if "://" in url else "https://" + url)
+        except ValueError:
+            return None
+        path = (parsed.path or "").lower()
 
-        if site_type == SiteType.YOUTUBE or site_type == SiteType.YOUTUBE_SHORTS:
-            match = re.search(r'(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)([\w-]+)', url_lower)
-            return match.group(1) if match else None
+        if site_type in (SiteType.YOUTUBE, SiteType.YOUTUBE_SHORTS):
+            if host_matches_domain(host, "youtu.be"):
+                seg = path.strip("/").split("/")[0]
+                return seg or None
+            if host_matches_domain(host, "youtube.com"):
+                m = re.match(r"/(?:shorts|embed|live)/([\w-]+)", path)
+                if m:
+                    return m.group(1)
+                from urllib.parse import parse_qs
+                v = parse_qs(parsed.query).get("v", [None])[0]
+                return v.lower() if v else None
+            return None
 
-        elif site_type == SiteType.YOUTUBE_MUSIC:
-            match = re.search(r'v=([\w-]+)', url_lower)
-            return match.group(1) if match else None
+        if site_type == SiteType.YOUTUBE_MUSIC:
+            if not host_matches_domain(host, "music.youtube.com"):
+                return None
+            from urllib.parse import parse_qs
+            v = parse_qs(parsed.query).get("v", [None])[0]
+            return v.lower() if v else None
 
-        elif site_type == SiteType.SPOTIFY:
-            match = re.search(r'spotify\.com/(?:intl-[\w-]+/)?(?:track|playlist|album)/([a-zA-Z0-9]+)', url)
-            return match.group(1) if match else None
+        if site_type == SiteType.SPOTIFY:
+            if not host_matches_domain(host, "spotify.com"):
+                return None
+            m = re.match(r"/(?:intl-[\w-]+/)?(?:track|playlist|album)/([A-Za-z0-9]+)", parsed.path or "")
+            return m.group(1) if m else None
 
-        elif site_type == SiteType.SOUNDCLOUD:
-            return url
+        if site_type == SiteType.SOUNDCLOUD:
+            return url if host_matches_domain(host, "soundcloud.com") else None
 
-        elif site_type == SiteType.INSTAGRAM:
-            match = re.search(r'instagram\.com/(?:p|reel)/([a-zA-Z0-9-]+)', url_lower)
-            return match.group(1) if match else None
+        if site_type in (SiteType.INSTAGRAM, SiteType.INSTAGRAM_REEL):
+            if not host_matches_domain(host, "instagram.com"):
+                return None
+            m = re.search(r"/(?:p|reel|reels|tv)/([a-z0-9_-]+)", path)
+            return m.group(1) if m else None
 
-        elif site_type == SiteType.TIKTOK:
-            match = re.search(r'(?:tiktok\.com/@\w+/video/|vm\.tiktok\.com/)(\d+)', url_lower)
-            return match.group(1) if match else None
+        if site_type == SiteType.TIKTOK:
+            if not host_matches_domain(host, "tiktok.com"):
+                return None
+            m = re.search(r"/@\w+/video/(\d+)", path) or re.match(r"/(\d+)", path)
+            return m.group(1) if m else None
 
-        elif site_type == SiteType.APARAT:
-            match = re.search(r'aparat\.com/v/([a-zA-Z0-9]+)', url_lower)
-            return match.group(1) if match else None
+        if site_type == SiteType.APARAT:
+            if not host_matches_domain(host, "aparat.com"):
+                return None
+            m = re.match(r"/v/([a-z0-9]+)", path)
+            return m.group(1) if m else None
 
         return None
 
     @staticmethod
     def is_playlist(url: str, site_type: SiteType) -> bool:
-        """آیا لینک برای پلی‌لیست است"""
-        url_lower = url.lower()
+        """آیا لینک برای پلی‌لیست است - با چک host واقعی."""
+        host = parse_host(url)
+        try:
+            path = (urlparse(url if "://" in url else "https://" + url).path or "").lower()
+        except ValueError:
+            return False
 
         if site_type == SiteType.YOUTUBE:
-            return 'playlist?list=' in url_lower or 'youtube.com/playlist' in url_lower
-
-        elif site_type == SiteType.SPOTIFY:
-            return '/playlist/' in url_lower
-
-        elif site_type == SiteType.SOUNDCLOUD:
-            return '/sets/' in url_lower
-
-        elif site_type == SiteType.APPLE_MUSIC:
-            return '/playlist/' in url_lower
-
+            return host_matches_domain(host, "youtube.com") and path.rstrip("/") == "/playlist"
+        if site_type == SiteType.SPOTIFY:
+            return host_matches_domain(host, "spotify.com") and "/playlist/" in path
+        if site_type == SiteType.SOUNDCLOUD:
+            return host_matches_domain(host, "soundcloud.com") and "/sets/" in path
+        if site_type == SiteType.APPLE_MUSIC:
+            return host_matches_domain(host, "music.apple.com") and "/playlist/" in path
         return False
 
     @staticmethod
@@ -371,7 +366,8 @@ class LinkDetector:
         قبل یا بعد لینک هم می‌نویسه: 'ایول\nhttps://instagram.com/...').
         اگه هیچ لینکی تو متن نبود None برمی‌گرده.
         """
-        url_pattern = r'http[s]?://(?:[a-zA-Z]|[0-9]|[$-_@.&+]|[!*\\(\\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+'
+        # # هم جزو لینکه: کلید رمزگشایی MEGA بعد از # میاد و بدون اون لینک بی‌مصرفه
+        url_pattern = r'http[s]?://(?:[a-zA-Z]|[0-9]|[#$-_@.&+]|[!*\\(\\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+'
         match = re.search(url_pattern, text)
         if match:
             return match.group(0).strip().rstrip('.,)\u200c')
@@ -386,7 +382,8 @@ class LinkDetector:
     @staticmethod
     def is_valid_url(text: str) -> bool:
         """آیا متن یک لینک معتبر است"""
-        url_pattern = r'http[s]?://(?:[a-zA-Z]|[0-9]|[$-_@.&+]|[!*\\(\\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+'
+        # # هم جزو لینکه: کلید رمزگشایی MEGA بعد از # میاد و بدون اون لینک بی‌مصرفه
+        url_pattern = r'http[s]?://(?:[a-zA-Z]|[0-9]|[#$-_@.&+]|[!*\\(\\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+'
 
         if re.search(url_pattern, text):
             return True

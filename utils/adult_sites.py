@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from urllib.parse import urlparse
 
+from utils.url_safety import host_matches_domain, normalize_host
+
 ADULT_ENABLED_KEY = "adult_enabled"
 
 ADULT_DOMAINS = (
@@ -35,12 +37,14 @@ ADULT_SITE_NAMES = (
 
 def is_adult_url(url: str) -> bool:
     try:
-        host = (urlparse((url or "").strip()).hostname or "").lower()
+        # نقطه‌ی انتهایی host (دامنه با نقطه‌ی آخر) از نظر DNS همون دامنه‌ست
+        # و نباید گیت ۱۸+ و قانون «بدون کش» رو دور بزنه
+        host = normalize_host(urlparse((url or "").strip()).hostname or "")
     except ValueError:
         return False
     if not host:
         return False
-    return any(host == d or host.endswith("." + d) for d in ADULT_DOMAINS)
+    return any(host_matches_domain(host, d) for d in ADULT_DOMAINS)
 
 
 def adult_gate(*, chat_type: str, enabled: bool, confirmed: bool, is_admin: bool = False) -> str:

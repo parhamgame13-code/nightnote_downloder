@@ -330,11 +330,15 @@ def test_spotidown_fetch_size_cap(tmp_path):
                 client, "https://example.com/a.mp3", tmp_path, max_bytes,
             )
 
-    assert _run(go(b"x" * (2 * MB), MB)) is None
+    # فریم‌های معتبر MP3 (128kbps) - بایت‌های junk حالا با اعتبارسنجی
+    # magic/duration رد می‌شن و این تست فقط سقف حجم رو می‌سنجه
+    frame = b"\xff\xfb\x90\x00" + b"\x00" * 413
+    assert _run(go(frame * 6000, MB)) is None
     assert list(tmp_path.iterdir()) == []
 
-    path = _run(go(b"x" * 60_000, MB))
-    assert path is not None and path.stat().st_size == 60_000
+    data = frame * 2200  # ~۹۱۷KB ≈ ۵۷ ثانیه
+    path = _run(go(data, MB))
+    assert path is not None and path.stat().st_size == len(data)
 
 
 # ---------------------------------------------------------------------------

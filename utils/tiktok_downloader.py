@@ -15,12 +15,13 @@ TikTok می‌خونه (نه صفحه‌ی وب)، پس این مسیر challeng
 هم لینک‌های واترمارک‌دار/بدون‌واترمارک برمی‌گردونه - برای همین به‌عنوان
 fallback استفاده می‌شه، نه جایگزین همیشگی یت-دی‌ال‌پی.
 """
-import re
 from dataclasses import dataclass
 from typing import Optional
 
 import httpx
 from loguru import logger
+
+from utils.url_safety import safe_request_hooks, url_host_matches
 
 API_URL = "https://www.tikwm.com/api/"
 USER_AGENT = (
@@ -41,7 +42,7 @@ class TikTokMedia:
 
 
 def _looks_like_tiktok_url(url: str) -> bool:
-    return bool(re.search(r"tiktok\.com|vt\.tiktok|vm\.tiktok", url, re.IGNORECASE))
+    return url_host_matches(url, "tiktok.com")
 
 
 async def fetch_tiktok_video(url: str) -> Optional[TikTokMedia]:
@@ -55,7 +56,7 @@ async def fetch_tiktok_video(url: str) -> Optional[TikTokMedia]:
 
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     try:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True, event_hooks=safe_request_hooks()) as client:
             resp = await client.get(API_URL, params={"url": url, "hd": "1"}, headers=headers)
             resp.raise_for_status()
             payload = resp.json()

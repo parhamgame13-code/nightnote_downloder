@@ -16,6 +16,8 @@ from typing import Optional
 import httpx
 from loguru import logger
 
+from utils.url_safety import safe_request_hooks
+
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -40,7 +42,10 @@ async def login_and_save(username: str, password: str, target: str) -> tuple[boo
     from utils.cookies_file import save_cookies_atomic, validate_netscape_cookies
 
     headers = {"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.9", "X-IG-App-ID": _APP_ID}
-    async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=30) as client:
+    # allowed_domains: بدنه‌ی POST لاگین پسورد داره و ریدایرکت 307/308 اون رو
+    # به هاست جدید می‌بره؛ مقصد بیرون از instagram.com کلاً رد می‌شه.
+    hooks = safe_request_hooks(allowed_domains=("instagram.com",))
+    async with httpx.AsyncClient(headers=headers, follow_redirects=True, event_hooks=hooks, timeout=30) as client:
         r = await client.get("https://www.instagram.com/accounts/login/")
         csrf = client.cookies.get("csrftoken")
         if not csrf:

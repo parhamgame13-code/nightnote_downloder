@@ -22,6 +22,8 @@ from typing import Optional
 import httpx
 from loguru import logger
 
+from utils.url_safety import safe_request_hooks
+
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -37,6 +39,11 @@ class PinterestMedia:
 
 
 def extract_pin_id(url: str) -> Optional[str]:
+    from utils.link_detector import LinkDetector
+    from utils.url_safety import parse_host
+
+    if not LinkDetector.is_pinterest_host(parse_host(url)):
+        return None
     m = re.search(r"pinterest\.[a-z.]+/pin/(\d+)", url)
     return m.group(1) if m else None
 
@@ -79,7 +86,7 @@ async def _fetch_via_resource_api(pin_id: str, pin_url: str) -> Optional[Pintere
     # باشه رو قبول می‌کنیم.
     field_set_keys = ("detailed", "unauth_react_main_pin")
 
-    async with httpx.AsyncClient(headers=headers, timeout=20.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(headers=headers, timeout=20.0, follow_redirects=True, event_hooks=safe_request_hooks()) as client:
         for field_set_key in field_set_keys:
             options = {"id": pin_id, "field_set_key": field_set_key}
             params = {"data": json.dumps({"options": options})}
@@ -192,7 +199,7 @@ def _parse_pin_data(data: dict, pin_id: str, field_set_key: str) -> Optional["Pi
 
 async def _fetch_via_html_fallback(pin_url: str) -> Optional[PinterestMedia]:
     headers = {"User-Agent": USER_AGENT}
-    async with httpx.AsyncClient(headers=headers, timeout=20.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(headers=headers, timeout=20.0, follow_redirects=True, event_hooks=safe_request_hooks()) as client:
         resp = await client.get(pin_url)
         if resp.status_code != 200:
             logger.warning(f"صفحه‌ی پین پینترست ({pin_url}) کد {resp.status_code} داد")
@@ -242,7 +249,7 @@ async def fetch_pinterest_pin(url: str) -> Optional[PinterestMedia]:
         # لینک کوتاه (pin.it/...) - باید ریدایرکت بشه تا لینک اصلیِ پین به‌دست بیاد
         try:
             async with httpx.AsyncClient(
-                headers={"User-Agent": USER_AGENT}, follow_redirects=True, timeout=15.0
+                headers={"User-Agent": USER_AGENT}, follow_redirects=True, event_hooks=safe_request_hooks(), timeout=15.0
             ) as client:
                 resp = await client.get(url)
                 resolved_url = str(resp.url)

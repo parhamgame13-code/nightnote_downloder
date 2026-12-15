@@ -10,6 +10,8 @@ import httpx
 from typing import Optional
 from dataclasses import dataclass
 
+from utils.url_safety import UnsafeUrlError, safe_request_hooks, url_host_matches
+
 
 _HEADERS = {
     "User-Agent": (
@@ -33,10 +35,15 @@ async def resolve_apkpure_download(page_url: str) -> Optional[ApkInfo]:
     اگه پیدا نشه None برمی‌گردونه (نه Exception، چون این یه حالت قابل‌انتظاره وقتی
     ساختار صفحه فرق کرده یا اپ حذف شده).
     """
-    async with httpx.AsyncClient(follow_redirects=True, timeout=30.0, headers=_HEADERS) as client:
-        resp = await client.get(page_url)
-        resp.raise_for_status()
-        html = resp.text
+    if not url_host_matches(page_url, "apkpure.com"):
+        return None
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, event_hooks=safe_request_hooks(), timeout=30.0, headers=_HEADERS) as client:
+            resp = await client.get(page_url)
+    except UnsafeUrlError:
+        return None
+    resp.raise_for_status()
+    html = resp.text
 
     # عنوان اپ (برای caption)
     title_match = re.search(r'<title>([^<]+)</title>', html)

@@ -13,6 +13,8 @@ import httpx
 from typing import Optional, List
 from dataclasses import dataclass, field
 
+from utils.url_safety import UnsafeUrlError, safe_request_hooks, url_host_matches
+
 
 _HEADERS = {
     "User-Agent": (
@@ -49,6 +51,8 @@ async def resolve_pixeldrain(url: str) -> Optional[CloudFile]:
     pixeldrain.com/u/{id} -> فایل تکی
     API رسمی و ساده داره، نیاز به هیچ توکنی نداره برای فایل‌های عمومی.
     """
+    if not url_host_matches(url, "pixeldrain.com"):
+        return None
     match = _PIXELDRAIN_ID_RE.search(url)
     if not match:
         return None
@@ -80,7 +84,7 @@ def resolve_dropbox(url: str) -> Optional[CloudFile]:
     پارامتر dl رو 1 می‌کنیم (Dropbox خودش این‌طوری صفحه‌ی پیش‌نمایش رو رد
     می‌کنه و مستقیم فایل رو serve می‌کنه).
     """
-    if "dropbox.com" not in url.lower():
+    if not url_host_matches(url, "dropbox.com"):
         return None
 
     # اسم فایل از انتهای مسیر (قبل از query string)
@@ -121,6 +125,8 @@ async def resolve_gofile(url: str) -> Optional[List[CloudFile]]:
     برای همین لیست برمی‌گردونه. اگه پوشه پسورد داشته باشه یا API عوض شده باشه
     None برمی‌گردونه.
     """
+    if not url_host_matches(url, "gofile.io"):
+        return None
     match = _GOFILE_ID_RE.search(url)
     if not match:
         return None
@@ -198,6 +204,8 @@ async def resolve_filelu(url: str, api_key: Optional[str]) -> Optional[CloudFile
     if not api_key:
         return None
 
+    if not url_host_matches(url, "filelu.com", "file.lu"):
+        return None
     match = _FILELU_ID_RE.search(url)
     if not match:
         return None
@@ -244,14 +252,17 @@ async def resolve_mediafire(url: str) -> Optional[CloudFile]:
     <a id="downloadButton" href="..."> داره. API رسمی عمومی نداره، پس مثل
     apk_downloader فقط HTML رو پارس می‌کنیم.
     """
-    if not _MEDIAFIRE_RE.search(url):
+    if not url_host_matches(url, "mediafire.com") or not _MEDIAFIRE_RE.search(url):
         return None
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=20.0, headers=_HEADERS) as client:
-        resp = await client.get(url)
-        if resp.status_code != 200:
-            return None
-        html_text = resp.text
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, event_hooks=safe_request_hooks(), timeout=20.0, headers=_HEADERS) as client:
+            resp = await client.get(url)
+    except UnsafeUrlError:
+        return None
+    if resp.status_code != 200:
+        return None
+    html_text = resp.text
 
     match = re.search(r'id="downloadButton"[^>]*href="([^"]+)"', html_text)
     if not match:
@@ -289,6 +300,8 @@ async def resolve_google_drive(url: str) -> Optional[CloudFile]:
     باشه یا محدودیت quota دانلود عمومی خورده باشه (خطای معروف گوگل درایو
     برای فایل‌های پربازدید)، None برمی‌گردونه.
     """
+    if not url_host_matches(url, "drive.google.com"):
+        return None
     file_id = None
     for pattern in _GDRIVE_ID_PATTERNS:
         m = pattern.search(url)
@@ -304,7 +317,7 @@ async def resolve_google_drive(url: str) -> Optional[CloudFile]:
     # اگه نشد از filename پیش‌فرض تو _download_generic_file استفاده می‌شه)
     title = None
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=15.0, headers=_HEADERS) as client:
+        async with httpx.AsyncClient(follow_redirects=True, event_hooks=safe_request_hooks(), timeout=15.0, headers=_HEADERS) as client:
             resp = await client.get(f"https://drive.google.com/file/d/{file_id}/view")
             if resp.status_code == 200:
                 m = re.search(r'<meta property="og:title" content="([^"]+)"', resp.text)
@@ -349,7 +362,7 @@ async def download_mega_file(
 
     from utils.fast_download import FileTooLarge
 
-    if not _MEGA_URL_RE.search(url):
+    if not url_host_matches(url, "mega.nz", "mega.co.nz") or not _MEGA_URL_RE.search(url):
         return None
 
     def _sync_download():

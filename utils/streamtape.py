@@ -28,6 +28,8 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 
+from utils.url_safety import UnsafeUrlError, safe_request_hooks
+
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -97,7 +99,7 @@ class StreamtapeVideo:
 
 def is_streamtape_url(url: str) -> bool:
     try:
-        host = urlparse(url if "://" in url else "https://" + url).hostname or ""
+        host = (urlparse(url if "://" in url else "https://" + url).hostname or "").lower().rstrip(".")
     except ValueError:
         return False
     return bool(HOST_RE.match(host))
@@ -372,11 +374,11 @@ async def resolve_streamtape(url: str, client: Optional[httpx.AsyncClient] = Non
 
     own = client is None
     if own:
-        client = httpx.AsyncClient(timeout=25.0, headers=_HEADERS, follow_redirects=True)
+        client = httpx.AsyncClient(timeout=25.0, headers=_HEADERS, follow_redirects=True, event_hooks=safe_request_hooks())
     try:
         try:
             resp = await client.get(page_url, headers=_HEADERS)
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, UnsafeUrlError) as e:
             raise StreamtapeError("network", MSG_NETWORK, type(e).__name__) from e
         body = resp.text or ""
         if resp.status_code == 404 or is_removed_page(body):
@@ -402,7 +404,7 @@ async def resolve_final_url(url: str) -> Optional[str]:
     """
     try:
         video = await resolve_streamtape(url)
-        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True, headers=download_headers(video)) as c:
+        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True, event_hooks=safe_request_hooks(), headers=download_headers(video)) as c:
             async with c.stream("GET", video.download_url, headers={"Range": "bytes=0-0"}) as r:
                 if r.status_code in (200, 206):
                     return str(r.url)
