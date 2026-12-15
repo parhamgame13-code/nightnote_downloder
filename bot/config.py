@@ -3,6 +3,27 @@ from pydantic_settings import BaseSettings, SettingsConfigDict, NoDecode
 from typing import Optional, Annotated
 
 
+def normalize_database_url(url: str) -> str:
+    """درایور async رو به DATABASE_URL اضافه می‌کنه اگه کاربر ننوشته باشه.
+
+    همه‌ی مصرف‌کننده‌ها (db/session, db/migrate) async‌ان؛ ولی URL رایج
+    «postgresql://...» (مثل خروجی اکثر پنل‌های هاستینگ) بدون +asyncpg
+    باعث می‌شد create_async_engine دنبال psycopg2 بگرده و نصب تازه‌ی
+    Postgres همون اول کرش کنه. فقط پیشوند scheme دست می‌خوره — رمز و
+    بقیه‌ی URL عیناً می‌مونن. (بدون import sqlalchemy: این ماژول تو
+    مسیر VAULT_ONLY هم لود می‌شه و باید سبک بمونه.)"""
+    if not url:
+        return url
+    for plain, async_ in (
+        ("postgresql://", "postgresql+asyncpg://"),
+        ("postgres://", "postgresql+asyncpg://"),
+        ("sqlite://", "sqlite+aiosqlite://"),
+    ):
+        if url.startswith(plain):
+            return async_ + url[len(plain):]
+    return url
+
+
 class Settings(BaseSettings):
     """تنظیمات بات از .env"""
     model_config = SettingsConfigDict(
@@ -134,8 +155,9 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = ""
     # رمز پنل ادمین وب؛ خالی = پنل ادمین وب کاملاً غیرفعاله
     ADMIN_PASSWORD: str = ""
-    # کلید امضای کوکی سشن ادمین؛ خالی = هر بار استارت یه کلید موقت ساخته
-    # می‌شه (سشن‌ها بعد از ری‌استارت باطل می‌شن) - برای پروداکشن ست کن
+    # کلید امضای کوکی‌های وب (هویت + سشن ادمین)؛ خالی = کلید پایدار تو
+    # DATA_DIR/.web_signing_secret ساخته/خونده می‌شه (اگه DATA_DIR
+    # غیرقابل‌نوشتن بود کلید موقت هر-استارت) - برای پروداکشن ست کن
     WEB_SECRET_KEY: str = ""
     # SameSite کوکی هویت وب (lax/none)؛ برای حالت cross-origin (رابط جدا)
     # باید "none" باشه و سایت حتماً روی HTTPS سرو بشه
@@ -184,6 +206,11 @@ class Settings(BaseSettings):
     # ممکنه رفتار دانلود رو بدون اطلاع عوض کنه.
     AUTO_UPDATE_YTDLP: bool = True
     
+    @field_validator("DATABASE_URL", mode="after")
+    @classmethod
+    def _normalize_database_url(cls, value):
+        return normalize_database_url(value or "")
+
     @field_validator("ADMIN_IDS", "ALLOWED_GROUP_IDS", mode="before")
     @classmethod
     def _parse_id_list(cls, value):

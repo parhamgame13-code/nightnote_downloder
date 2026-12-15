@@ -473,7 +473,9 @@ def test_brpop_fallback_when_blmove_unsupported(env):
 # ───────────── فایل‌سیستم read-only (Hostless) ─────────────
 
 def test_ytdlp_writes_only_under_temp_dir(monkeypatch, tmp_path):
-    """کوکی (yt-dlp آخر کار بازنویسیش می‌کنه) و کش yt-dlp باید زیر TEMP_DIR باشن."""
+    """yt-dlp نباید تو فایل کوکی اصلی بنویسه: --cookies کپی موقت
+    nn-cookies-*.txt تو tempdir سیستمه (utils/cookies_file) و کش
+    yt-dlp زیر TEMP_DIR می‌مونه."""
     from bot.config import settings
     ro = tmp_path / "ro"
     ro.mkdir()
@@ -496,12 +498,20 @@ def test_ytdlp_writes_only_under_temp_dir(monkeypatch, tmp_path):
     finally:
         ro.chmod(0o755)
     assert info is None
+    import tempfile
+
     for c in cmds:
         if "--cookies" in c:
-            assert c[c.index("--cookies") + 1].startswith(str(tmpd)), "کوکیِ اصلی هیچ‌وقت مستقیم به yt-dlp داده نمی‌شه"
+            used = c[c.index("--cookies") + 1]
+            assert used != str(ck), "کوکیِ اصلی هیچ‌وقت مستقیم به yt-dlp داده نمی‌شه"
+            assert os.path.dirname(used) == tempfile.gettempdir()
+            assert os.path.basename(used).startswith("nn-cookies-") and used.endswith(".txt")
+            with open(used, encoding="utf-8") as fh:
+                assert fh.read() == "# Netscape HTTP Cookie File\n"
         if "--cache-dir" in c:
             assert c[c.index("--cache-dir") + 1].startswith(str(tmpd))
     assert any("--cookies" in c for c in cmds) and any("--cache-dir" in c for c in cmds)
+    assert ck.read_text() == "# Netscape HTTP Cookie File\n"
 
 
 def test_download_accepted_when_ytdlp_fails_only_at_cookie_save(monkeypatch, tmp_path):

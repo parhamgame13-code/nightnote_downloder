@@ -35,7 +35,14 @@ def _missing_schema(db_path: Path) -> list:
             diff = compare_metadata(MigrationContext.configure(conn), Base.metadata)
     finally:
         engine.dispose()
-    return [d for d in diff if isinstance(d, tuple) and d[0] in ("add_column", "add_table")]
+    missing = [d for d in diff if isinstance(d, tuple) and d[0] in ("add_column", "add_table")]
+    # ستون NOT NULL تو دیتابیس ولی nullable تو مدل = کرش روی اولین نوشتن
+    # NULL (مثل label_fa تو نصب تازه‌ی Postgres) — این جهت هم باید خالی باشه
+    too_strict = [
+        d for d in diff
+        if isinstance(d, tuple) and d[0] == "modify_nullable" and d[5] is False and d[6] is True
+    ]
+    return missing + too_strict
 
 
 def test_fresh_database_matches_models(tmp_path):
@@ -45,6 +52,23 @@ def test_fresh_database_matches_models(tmp_path):
     assert _missing_schema(db) == []
     # استارت بات (create_all + seed) نباید روی اسکیمای migration کرش کنه
     res = _run("import asyncio; from db.session import init_db; asyncio.run(init_db())", db)
+    assert res.returncode == 0, res.stderr[-2000:]
+    # اولین تنظیم ادمین (label_fa=None) و کش بدون حجم روی اسکیمای
+    # migration‌ساخته نباید NotNullViolation بدن
+    code = (
+        "import asyncio\n"
+        "from db.session import async_session_maker\n"
+        "from db.crud import BotConfigCRUD\n"
+        "from db.models import FileCache, FileType\n"
+        "async def main():\n"
+        "    async with async_session_maker() as s:\n"
+        "        await BotConfigCRUD.set(s, 'bot_enabled', 'false', updated_by=9999999999)\n"
+        "        s.add(FileCache(url_hash='a'*64, source_url='https://e.com', quality='best',"
+        " telegram_file_id='fid', file_type=FileType.VIDEO, file_name='f.mp4', file_size_mb=None))\n"
+        "        await s.commit()\n"
+        "asyncio.run(main())\n"
+    )
+    res = _run(code, db)
     assert res.returncode == 0, res.stderr[-2000:]
 
 

@@ -74,11 +74,13 @@ def _to_async_url(url: str) -> str:
     parsed = make_url(url)
     if parsed.drivername == "sqlite":
         parsed = parsed.set(drivername="sqlite+aiosqlite")
-    elif parsed.drivername == "postgresql":
+    elif parsed.drivername in ("postgresql", "postgres"):
         parsed = parsed.set(drivername="postgresql+asyncpg")
     # اگه از قبل درایور async مشخص شده (sqlite+aiosqlite, postgresql+asyncpg و...)
     # دست نمی‌زنیم و همون رو برمی‌گردونیم
-    return str(parsed)
+    # ⚠️ str(URL) رمز رو ماسک می‌کنه («***») و اتصال Postgres با رمز اشتباه
+    # fail می‌شد؛ حتماً render با hide_password=False (مثل db/migrate.py).
+    return parsed.render_as_string(hide_password=False)
 
 
 async def run_async_migrations() -> None:

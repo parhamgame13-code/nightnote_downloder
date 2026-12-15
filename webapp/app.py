@@ -20,7 +20,7 @@ from loguru import logger
 from bot.config import settings
 from db.session import close_db, init_db
 from webapp import storage
-from webapp.deps import WEB_COOKIE_NAME, is_valid_web_id, new_web_id
+from webapp.deps import WEB_COOKIE_NAME, new_web_id, parse_web_cookie, sign_web_id
 from webapp.routes_admin import router as admin_router
 from webapp.routes_public import router as public_router
 
@@ -94,17 +94,20 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def _web_identity_cookie(request: Request, call_next):
         """ست کردن کوکی هویت وب اگه مرورگر نداشت (برای همه‌ی پاسخ‌ها)."""
-        existing = request.cookies.get(WEB_COOKIE_NAME)
-        web_id = existing if is_valid_web_id(existing) else new_web_id()
+        # کوکی هویت امضاشده‌ست (deps.parse_web_cookie): کوکی قدیمیِ
+        # بدون امضا همون شناسه رو نگه می‌داره و این‌جا امضاشده بازصدور
+        # می‌شه؛ کوکی دستکاری‌شده شناسه‌ی تازه می‌گیره.
+        existing_id, needs_reissue = parse_web_cookie(request.cookies.get(WEB_COOKIE_NAME))
+        web_id = existing_id or new_web_id()
         request.state.nn_web_id = web_id
         response = await call_next(request)
-        if not is_valid_web_id(existing):
+        if needs_reissue:
             samesite = (settings.WEB_COOKIE_SAMESITE or "lax").lower()
             if samesite not in ("lax", "strict", "none"):
                 samesite = "lax"
             response.set_cookie(
                 WEB_COOKIE_NAME,
-                web_id,
+                sign_web_id(web_id),
                 max_age=365 * 24 * 3600,
                 httponly=True,
                 samesite=samesite,

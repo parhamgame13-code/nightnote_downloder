@@ -3,7 +3,8 @@
 
 هویت وب — نکته‌ی معماری مهم:
 کاربرهای وب هیچ لاگینی ندارن؛ هر مرورگر یه شناسه‌ی تصادفی (uuid) تو کوکی
-`nn_web_id` می‌گیره. این شناسه با یه هش قطعی (SHA-256) به یه telegram_id
+امضاشده‌ی `nn_web_id` می‌گیره (HMAC؛ کوکی قدیمیِ بدون امضا همون شناسه رو
+نگه می‌داره و امضاشده بازصدور می‌شه). این شناسه با یه هش قطعی (SHA-256) به یه telegram_id
 مصنوعیِ *منفی* نگاشت می‌شه:
 
     telegram_id = -(10**15 + (sha256(web_id)[:8 bytes] % 9*10**14))
@@ -19,10 +20,12 @@ users و download_jobs. جاب‌های وب با chat_id=0 و message_id=None �
 import base64
 import hashlib
 import hmac
+import os
 import secrets
 import time
 import uuid
 from collections import defaultdict, deque
+from pathlib import Path
 from typing import Optional
 
 from fastapi import Cookie, Depends, HTTPException, Request
@@ -41,8 +44,10 @@ ADMIN_COOKIE_NAME = "nn_admin"
 _WEB_ID_BASE = 10**15
 _WEB_ID_SPAN = 9 * 10**14
 
-# کلید موقت امضای کوکی ادمین وقتی WEB_SECRET_KEY ست نشده (هر استارت عوض می‌شه)
-_ephemeral_secret: Optional[str] = None
+# کلید امضای کوکی‌ها وقتی WEB_SECRET_KEY ست نشده: اول از فایل پایدار
+# DATA_DIR خونده/ساخته می‌شه تا کوکی‌های امضاشده بعد از ری‌استارت هم
+# معتبر بمونن؛ اگه فایل قابل‌نوشتن نبود، کلید موقت هر-استارت.
+_cached_secret: Optional[str] = None
 
 
 def synthetic_telegram_id(web_id: str) -> int:
@@ -58,20 +63,59 @@ def new_web_id() -> str:
 
 
 def is_valid_web_id(value: Optional[str]) -> bool:
-    """کوکی وب باید یه رشته‌ی کوتاهِ امن باشه، نه هر چیزی که کلاینت بفرسته."""
+    """شناسه‌ی خام وب باید یه رشته‌ی کوتاهِ امن باشه، نه هر چیزی که کلاینت بفرسته."""
     if not value or len(value) > 128:
         return False
     return all(c.isalnum() or c in "-_" for c in value)
 
 
+def _web_id_signature(web_id: str) -> str:
+    return hmac.new(
+        _signing_secret().encode("utf-8"),
+        f"nn-web-id-v1:{web_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+
+
+def sign_web_id(web_id: str) -> str:
+    """مقدار کوکی هویت: «web_id.امضای HMAC» — کلاینت نمی‌تونه شناسه‌ی
+    دلخواه (مثلاً شناسه‌ی یه کاربر دیگه) رو خودش جعل کنه؛ فقط شناسه‌ای
+    که سرور صادر کرده پذیرفته می‌شه."""
+    return f"{web_id}.{_web_id_signature(web_id)}"
+
+
+def parse_web_cookie(value: Optional[str]) -> tuple[Optional[str], bool]:
+    """(web_id, needs_reissue) — کوکی رو اعتبارسنجی می‌کنه.
+
+    - امضاشده‌ی معتبر: همون شناسه، بدون صدور مجدد.
+    - بدون امضا (کوکی قدیمیِ قبل از امضادارشدن): همون شناسه پذیرفته
+      می‌شه تا کاربرهای موجود هویت/سهمیه/بنشون رو از دست ندن، ولی
+      needs_reissue=True تا میدلور نسخه‌ی امضاشده‌ی همون شناسه رو ست کنه.
+    - امضای خراب/دستکاری‌شده یا مقدار نامعتبر: (None, True) — شناسه‌ی
+      تازه صادر می‌شه؛ از روی کوکی دستکاری‌شده هرگز شناسه استخراج نمی‌شه.
+    """
+    if not value or len(value) > 256:
+        return None, True
+    if "." in value:
+        web_id, _, signature = value.rpartition(".")
+        if is_valid_web_id(web_id) and hmac.compare_digest(
+            signature, _web_id_signature(web_id)
+        ):
+            return web_id, False
+        return None, True
+    if is_valid_web_id(value):
+        return value, True
+    return None, True
+
+
 def get_web_id(request: Request) -> str:
     """
-    شناسه‌ی وب از روی کوکی؛ اگه کوکی معتبر نباشه یه شناسه‌ی تازه برمی‌گردونه
-    (میدلورِ اپ همون شناسه رو تو کوکی پاسخ ست می‌کنه).
+    شناسه‌ی وب از روی کوکی امضاشده؛ اگه کوکی معتبر نباشه یه شناسه‌ی تازه
+    برمی‌گردونه (میدلورِ اپ همون شناسه رو تو کوکی پاسخ ست می‌کنه).
     """
-    raw = request.cookies.get(WEB_COOKIE_NAME)
-    if is_valid_web_id(raw):
-        return raw  # type: ignore[return-value]
+    web_id, _ = parse_web_cookie(request.cookies.get(WEB_COOKIE_NAME))
+    if web_id:
+        return web_id
     # میدلور شناسه‌ی تازه رو روی request.state گذاشته (اگه گذاشته باشه)
     state_id = getattr(request.state, "nn_web_id", None)
     if is_valid_web_id(state_id):
@@ -150,24 +194,134 @@ def check_rate_limit(request: Request) -> None:
 
 
 # ---------------------------------------------------------------------------
+# محدودیت تلاش ورود ادمین (درون‌حافظه، به‌ازای IP — وب تک‌ورکری اجرا می‌شه)
+# ---------------------------------------------------------------------------
+
+ADMIN_LOGIN_MAX_FAILURES = 5  # تلاش ناموفق در پنجره‌ی زیر = قفل
+ADMIN_LOGIN_WINDOW_SECONDS = 600
+ADMIN_LOGIN_LOCKOUT_SECONDS = 900
+
+_login_failures: dict[str, deque] = defaultdict(deque)
+_login_locked_until: dict[str, float] = {}
+
+
+def _prune_login_state(now: float) -> None:
+    """ورودی‌های منقضی رو پاک می‌کنه تا dict با IPهای جعلی بی‌نهایت رشد نکنه."""
+    if len(_login_failures) < 10000 and len(_login_locked_until) < 10000:
+        return
+    for ip in list(_login_locked_until):
+        if _login_locked_until[ip] <= now:
+            del _login_locked_until[ip]
+    for ip in list(_login_failures):
+        bucket = _login_failures[ip]
+        while bucket and now - bucket[0] > ADMIN_LOGIN_WINDOW_SECONDS:
+            bucket.popleft()
+        if not bucket and ip not in _login_locked_until:
+            del _login_failures[ip]
+
+
+def admin_login_retry_after(ip: str, now: Optional[float] = None) -> int:
+    """ثانیه‌های باقی‌مونده‌ی قفل این IP؛ ۰ یعنی تلاش مجازه."""
+    now = time.monotonic() if now is None else now
+    locked_until = _login_locked_until.get(ip, 0.0)
+    if locked_until > now:
+        return max(1, int(locked_until - now) + 1)
+    return 0
+
+
+def record_admin_login_failure(ip: str, now: Optional[float] = None) -> int:
+    """یه تلاش ناموفق ثبت می‌کنه؛ اگه به سقف رسید IP قفل می‌شه و
+    مدت قفل (ثانیه) برمی‌گرده، وگرنه ۰."""
+    now = time.monotonic() if now is None else now
+    _prune_login_state(now)
+    bucket = _login_failures[ip]
+    while bucket and now - bucket[0] > ADMIN_LOGIN_WINDOW_SECONDS:
+        bucket.popleft()
+    bucket.append(now)
+    if len(bucket) >= ADMIN_LOGIN_MAX_FAILURES:
+        _login_locked_until[ip] = now + ADMIN_LOGIN_LOCKOUT_SECONDS
+        bucket.clear()
+        logger.warning(f"ورود ادمین وب از {ip} بعد از {ADMIN_LOGIN_MAX_FAILURES} تلاش ناموفق قفل شد.")
+        return ADMIN_LOGIN_LOCKOUT_SECONDS
+    return 0
+
+
+def record_admin_login_success(ip: str) -> None:
+    """ورود موفق: شمارنده و قفل این IP پاک می‌شه."""
+    _login_failures.pop(ip, None)
+    _login_locked_until.pop(ip, None)
+
+
+def reset_admin_login_throttle() -> None:
+    """فقط برای تست‌ها."""
+    _login_failures.clear()
+    _login_locked_until.clear()
+
+
+# ---------------------------------------------------------------------------
 # احراز هویت ادمین وب (کوکی امضاشده با HMAC، بدون وابستگی جدید)
 # ---------------------------------------------------------------------------
 
 ADMIN_SESSION_MAX_AGE_SECONDS = 12 * 3600
 
 
-def _admin_secret() -> str:
-    """کلید امضا: WEB_SECRET_KEY، وگرنه یه کلید موقتِ هر-استارت."""
-    global _ephemeral_secret
+def _persisted_secret() -> Optional[str]:
+    """کلید امضا از DATA_DIR/.web_signing_secret — اگه نبود می‌سازه (0600).
+
+    بدون پایداری، هر ری‌استارت کلید عوض می‌شد و همه‌ی کوکی‌های هویت
+    امضاشده باطل می‌شدن (کاربر وب = کاربر تازه، سهمیه/بن ریست)."""
+    path = Path(settings.DATA_DIR) / ".web_signing_secret"
+    try:
+        existing = path.read_text(encoding="utf-8").strip()
+        if len(existing) >= 32:
+            return existing
+    except OSError:
+        pass
+    candidate = secrets.token_hex(32)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, candidate.encode("ascii"))
+        finally:
+            os.close(fd)
+        return candidate
+    except FileExistsError:
+        # پروسه‌ی دیگه‌ای همزمان ساخته — همون رو بخون
+        try:
+            existing = path.read_text(encoding="utf-8").strip()
+            return existing if len(existing) >= 32 else None
+        except OSError:
+            return None
+    except OSError:
+        return None
+
+
+def _signing_secret() -> str:
+    """کلید امضای کوکی‌ها: WEB_SECRET_KEY، وگرنه کلید پایدار DATA_DIR،
+    وگرنه (DATA_DIR غیرقابل‌نوشتن) کلید موقت هر-استارت."""
+    global _cached_secret
     if settings.WEB_SECRET_KEY:
         return settings.WEB_SECRET_KEY
-    if _ephemeral_secret is None:
-        _ephemeral_secret = secrets.token_hex(32)
-        logger.warning(
-            "WEB_SECRET_KEY ست نشده؛ سشن‌های ادمین وب با کلید موقت امضا می‌شن "
-            "و بعد از ری‌استارت باطل می‌شن."
-        )
-    return _ephemeral_secret
+    if _cached_secret is None:
+        _cached_secret = _persisted_secret()
+        if _cached_secret is None:
+            _cached_secret = secrets.token_hex(32)
+            logger.warning(
+                "WEB_SECRET_KEY ست نشده و کلید امضا تو DATA_DIR قابل ذخیره "
+                "نیست؛ کوکی‌های وب/سشن ادمین بعد از ری‌استارت باطل می‌شن."
+            )
+    return _cached_secret
+
+
+def _reset_signing_secret_cache() -> None:
+    """فقط برای تست‌ها: کش کلید امضا رو خالی می‌کنه."""
+    global _cached_secret
+    _cached_secret = None
+
+
+def _admin_secret() -> str:
+    return _signing_secret()
 
 
 def admin_enabled() -> bool:

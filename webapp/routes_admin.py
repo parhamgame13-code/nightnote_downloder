@@ -25,8 +25,11 @@ from utils.texts import EDITABLE_TEXTS
 from webapp.deps import (
     ADMIN_COOKIE_NAME,
     admin_enabled,
+    admin_login_retry_after,
     create_admin_token,
     get_db,
+    record_admin_login_failure,
+    record_admin_login_success,
     require_admin,
 )
 
@@ -70,8 +73,20 @@ async def login(payload: LoginRequest, request: Request, response: Response):
         raise HTTPException(status_code=503, detail="پنل ادمین وب غیرفعال است (ADMIN_PASSWORD تنظیم نشده).")
     import hmac as _hmac
 
+    # محدودیت تلاش به‌ازای IP: بعد از چند رمز اشتباه، ورود (حتی با رمز
+    # درست) موقتاً قفل می‌شه تا حدس‌زدن آنلاین رمز ممکن نباشه.
+    client_ip = request.client.host if request.client else "unknown"
+    retry_after = admin_login_retry_after(client_ip)
+    if retry_after:
+        raise HTTPException(
+            status_code=429,
+            detail="تلاش‌های ورود زیاد شد؛ کمی بعد دوباره امتحان کن.",
+            headers={"Retry-After": str(retry_after)},
+        )
     if not _hmac.compare_digest(payload.password, settings.ADMIN_PASSWORD):
+        record_admin_login_failure(client_ip)
         raise HTTPException(status_code=401, detail="رمز ادمین اشتباه است.")
+    record_admin_login_success(client_ip)
     token = create_admin_token()
     is_https = request.url.scheme == "https"
     response.set_cookie(

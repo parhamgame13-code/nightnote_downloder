@@ -42,10 +42,24 @@ def _has_psycopg2() -> bool:
         return False
 
 
+def _async_url(url: str) -> str:
+    """URL رو برای create_async_engine آماده می‌کنه (درایور async + رمز سالم).
+
+    بدون این، DATABASE_URL ساده‌ی «postgresql://...» وقتی psycopg2 نصب
+    نیست (تو requirements هم نیست) این‌جا با ModuleNotFoundError کرش
+    می‌کرد و نصب تازه‌ی Postgres اصلاً به migration نمی‌رسید."""
+    parsed = make_url(url)
+    if parsed.drivername == "sqlite":
+        parsed = parsed.set(drivername="sqlite+aiosqlite")
+    elif parsed.drivername in ("postgresql", "postgres"):
+        parsed = parsed.set(drivername="postgresql+asyncpg")
+    return parsed.render_as_string(hide_password=False)
+
+
 async def _tables_async(url: str) -> set[str]:
     from sqlalchemy.ext.asyncio import create_async_engine
 
-    engine = create_async_engine(url)
+    engine = create_async_engine(_async_url(url))
     try:
         async with engine.connect() as conn:
             return set(await conn.run_sync(lambda c: inspect(c).get_table_names()))

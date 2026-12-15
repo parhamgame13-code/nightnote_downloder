@@ -197,7 +197,10 @@ class BotConfig(Base):
     description = Column(Text, nullable=True)
     value_type = Column(String(50), default="str")  # str, int, bool, list
     
-    updated_by = Column(Integer, nullable=True)  # telegram_id ادمین
+    # BigInteger: telegram_id ادمین‌های جدید از سقف int32 رد می‌شه و روی
+    # Postgres با Integer اینسرت با «value out of int32 range» کرش می‌کرد
+    # (migration 001 از اول BigInteger بود؛ مدل عقب بود)
+    updated_by = Column(BigInteger, nullable=True)  # telegram_id ادمین
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     __table_args__ = ()

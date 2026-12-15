@@ -5,6 +5,7 @@
 """
 import asyncio
 import os
+import tempfile
 from types import SimpleNamespace
 
 os.environ.setdefault("BOT_TOKEN", "123456:TEST-TOKEN-DO-NOT-USE")
@@ -266,7 +267,18 @@ def test_worker_extra_args(monkeypatch, tmp_path):
 
     generic = tasks._extra_args("https://www.example.com/watch/1")
     assert ["--add-header", "Referer:https://www.example.com/"] == generic[:2]
-    assert generic[-2:] == ["--cookies", str(cookie)]
+    # --cookies باید کپی موقت باشه نه فایل اصلی: yt-dlp آخر کار jar رو
+    # بازنویسی می‌کنه و سشن ردشده sessionid رو از فایل اصلی پاک می‌کرد
+    # (utils/cookies_file.ytdlp_cookie_args)
+    assert generic[-2] == "--cookies"
+    used = generic[-1]
+    assert used != str(cookie)
+    assert os.path.basename(used).startswith("nn-cookies-") and used.endswith(".txt")
+    assert os.path.dirname(used) == tempfile.gettempdir()
+    with open(used, encoding="utf-8") as fh:
+        assert fh.read() == ".x.com\tTRUE\t/\tFALSE\t0\ta\tb\n"
+    assert oct(os.stat(used).st_mode)[-3:] == "600"
+    assert cookie.read_text() == ".x.com\tTRUE\t/\tFALSE\t0\ta\tb\n"
 
     yt = tasks._extra_args("https://www.youtube.com/watch?v=1")
     assert "youtubepot-bgutilhttp:base_url=http://pot:4416" in yt
