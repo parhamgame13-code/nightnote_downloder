@@ -1690,17 +1690,18 @@ def download_file(self, job_id: int, quality: str = "best"):
                             spawned = 0
                             for idx, track_url in enumerate(track_urls, start=1):
                                 try:
-                                    sub_status_msg = await bot.send_message(
-                                        job.chat_id, "⏳ تو صف دانلود...",
-                                        parse_mode="HTML",
-                                        reply_to_message_id=job.message_id or None,
-                                    )
+                                    # پیام وضعیت جدا برای هر ترک نمی‌فرستیم؛
+                                    # گروه با ده‌ها «تو صف دانلود» پر می‌شد و
+                                    # flood control تلگرام بعضی ترک‌ها رو
+                                    # کلاً از صف حذف می‌کرد. فقط پیام والد
+                                    # پیشرفت کلی (X از N) رو نشون می‌ده و
+                                    # فایل‌ها وقتی آماده شدن میان.
                                     sub_job = await DownloadJobCRUD.create(
                                         session,
                                         user_id=job.user_id,
                                         chat_id=job.chat_id,
                                         message_id=job.message_id,
-                                        status_message_id=sub_status_msg.message_id,
+                                        status_message_id=None,
                                         url=track_url,
                                         detected_site=SiteType.SPOTIFY.value,
                                         file_type=FileType.AUDIO,
@@ -1726,6 +1727,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                         f"🎧 {spawned} تا آهنگ از این پلی‌لیست/آلبوم پیدا شد، "
                                         f"شروع دانلود...\n{_progress_bar(0)}",
                                         chat_id=job.chat_id, message_id=job.status_message_id,
+                                        parse_mode="HTML",
                                     )
                                 except Exception:
                                     pass
@@ -1737,6 +1739,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                     await bot.edit_message_text(
                                         "❌ هیچ‌کدوم از ترک‌های این پلی‌لیست/آلبوم قابل صف‌کردن نبودن.",
                                         chat_id=job.chat_id, message_id=job.status_message_id,
+                                        parse_mode="HTML",
                                     )
                                 except Exception:
                                     pass
@@ -1998,17 +2001,18 @@ def download_file(self, job_id: int, quality: str = "best"):
                             spawned = 0
                             for idx, track_url in enumerate(playlist_track_urls, start=1):
                                 try:
-                                    sub_status_msg = await bot.send_message(
-                                        job.chat_id, "⏳ تو صف دانلود...",
-                                        parse_mode="HTML",
-                                        reply_to_message_id=job.message_id or None,
-                                    )
+                                    # پیام وضعیت جدا برای هر ترک نمی‌فرستیم؛
+                                    # گروه با ده‌ها «تو صف دانلود» پر می‌شد و
+                                    # flood control تلگرام بعضی ترک‌ها رو
+                                    # کلاً از صف حذف می‌کرد. فقط پیام والد
+                                    # پیشرفت کلی (X از N) رو نشون می‌ده و
+                                    # فایل‌ها وقتی آماده شدن میان.
                                     sub_job = await DownloadJobCRUD.create(
                                         session,
                                         user_id=job.user_id,
                                         chat_id=job.chat_id,
                                         message_id=job.message_id,
-                                        status_message_id=sub_status_msg.message_id,
+                                        status_message_id=None,
                                         url=track_url,
                                         detected_site=SiteType.SOUNDCLOUD.value,
                                         raw_domain=urlparse(track_url).netloc.lower(),
@@ -2032,6 +2036,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                         f"☁️ {spawned} تا آهنگ از این پلی‌لیست ساندکلاود پیدا شد، "
                                         f"شروع دانلود...\n{_progress_bar(0)}",
                                         chat_id=job.chat_id, message_id=job.status_message_id,
+                                        parse_mode="HTML",
                                     )
                                 except Exception:
                                     pass
@@ -2043,6 +2048,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                     await bot.edit_message_text(
                                         "❌ هیچ‌کدوم از ترک‌های این پلی‌لیست ساندکلاود قابل صف‌کردن نبودن.",
                                         chat_id=job.chat_id, message_id=job.status_message_id,
+                                        parse_mode="HTML",
                                     )
                                 except Exception:
                                     pass
@@ -3621,6 +3627,7 @@ def poll_playlist_progress(playlist_job_id: int, playlist_batch_id: str, _tick: 
             try:
                 await bot.edit_message_text(
                     text, chat_id=job.chat_id, message_id=job.status_message_id,
+                    parse_mode="HTML",
                 )
             except Exception:
                 pass  # متن فرقی نکرده یا پیام پاک شده - مهم نیست
