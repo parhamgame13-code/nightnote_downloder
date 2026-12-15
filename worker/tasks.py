@@ -152,9 +152,16 @@ def _extra_args(url: str) -> list[str]:
     if _geo:
         # سرور CDN پورن‌هاب از پشت پروکسی برای هر اتصال فقط ~۱.۴MB/s می‌ده (خودِ تونل
         # ~۱۴MB/s جا داره) - دانلود موازی تکه‌های HLS: تست ۵۱MB از ۴۷ ثانیه به ۱۲ ثانیه
-        _n = int(getattr(settings, "GEO_PROXY_FRAGMENTS", 8) or 1)
-        if _n > 1:
-            args += ["--concurrent-fragments", str(_n)]
+        _n = getattr(settings, "GEO_PROXY_FRAGMENTS", 8)
+    else:
+        # بقیه‌ی سایت‌ها (HLS/DASH تکه‌ای مثل دیلی‌موشن/TED/توییتر): پیش‌فرض 4
+        _n = getattr(settings, "YTDLP_FRAGMENTS", 4)
+    try:
+        _n = int(_n or 1)
+    except (TypeError, ValueError):
+        _n = 1
+    if _n > 1:
+        args += ["--concurrent-fragments", str(_n)]
     return args
 
 

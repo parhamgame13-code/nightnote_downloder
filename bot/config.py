@@ -218,6 +218,10 @@ class Settings(BaseSettings):
     )
     # تعداد تکه‌های HLS که هم‌زمان از پشت GEO_PROXY دانلود می‌شن (yt-dlp -N). 1 = خاموش
     GEO_PROXY_FRAGMENTS: int = 8
+    # تعداد تکه‌های HLS/DASH هم‌زمان برای بقیه‌ی سایت‌ها (بدون پروکسی، yt-dlp -N). 1 = خاموش.
+    # تست روی مستر (1vCPU/1GB): دیلی‌موشن 145MB از 38.6s به 21.8s، TED از 12.0s به 8.1s؛
+    # 8 فقط ~۸٪ سریع‌تر از 4 بود با ~60MB رم بیشتر، پس 4. روی لینک مستقیم (یوتیوب https) اثری نداره.
+    YTDLP_FRAGMENTS: int = 4
     
     @field_validator("DATABASE_URL", mode="after")
     @classmethod

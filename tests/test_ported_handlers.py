@@ -264,6 +264,7 @@ def test_worker_extra_args(monkeypatch, tmp_path):
     cookie.write_text(".x.com\tTRUE\t/\tFALSE\t0\ta\tb\n")
     monkeypatch.setattr(tasks.settings, "COOKIES_FILE", str(cookie))
     monkeypatch.setattr(tasks.settings, "YTDLP_POT_PROVIDER_URL", "http://pot:4416")
+    monkeypatch.setattr(tasks.settings, "YTDLP_FRAGMENTS", 1)  # -N جدا تست می‌شه
 
     generic = tasks._extra_args("https://www.example.com/watch/1")
     assert ["--add-header", "Referer:https://www.example.com/"] == generic[:2]
@@ -299,10 +300,29 @@ def test_worker_geo_proxy_concurrent_fragments(monkeypatch):
     monkeypatch.setattr(tasks.settings, "GEO_PROXY_FRAGMENTS", 8)
     ph = tasks._extra_args("https://www.pornhub.com/view_video.php?viewkey=x")
     assert ph[-4:] == ["--proxy", "socks5h://127.0.0.1:1", "--concurrent-fragments", "8"]
+    monkeypatch.setattr(tasks.settings, "YTDLP_FRAGMENTS", 1)
     other = tasks._extra_args("https://www.example.com/v/1")
     assert "--concurrent-fragments" not in other and "--proxy" not in other
     monkeypatch.setattr(tasks.settings, "GEO_PROXY_FRAGMENTS", 1)
     assert "--concurrent-fragments" not in tasks._extra_args("https://www.pornhub.com/view_video.php?viewkey=x")
+
+
+def test_worker_general_concurrent_fragments(monkeypatch):
+    import worker.tasks as tasks
+
+    monkeypatch.setattr(tasks.settings, "COOKIES_FILE", None)
+    monkeypatch.setattr(tasks.settings, "GEO_PROXY", "socks5h://127.0.0.1:1")
+    monkeypatch.setattr(tasks.settings, "GEO_PROXY_FRAGMENTS", 8)
+    monkeypatch.setattr(tasks.settings, "YTDLP_FRAGMENTS", 4)
+    other = tasks._extra_args("https://www.dailymotion.com/video/x1")
+    assert other[-2:] == ["--concurrent-fragments", "4"] and "--proxy" not in other
+    assert other.count("--concurrent-fragments") == 1
+    # سایت‌های پروکسی‌شده همچنان مقدار خودشون (8) رو می‌گیرن، نه دوتا -N
+    ph = tasks._extra_args("https://www.pornhub.com/view_video.php?viewkey=x")
+    assert ph[-4:] == ["--proxy", "socks5h://127.0.0.1:1", "--concurrent-fragments", "8"]
+    assert ph.count("--concurrent-fragments") == 1
+    monkeypatch.setattr(tasks.settings, "YTDLP_FRAGMENTS", 0)
+    assert "--concurrent-fragments" not in tasks._extra_args("https://www.dailymotion.com/video/x1")
 
 
 def test_style_fallback_keeps_colors_when_retry_also_fails():
