@@ -73,6 +73,7 @@ from utils.ytdlp_extra import (
 from utils.adult_sites import is_adult_url
 from utils.button_style import ButtonStyleFallbackMiddleware
 from utils.janitor import has_free_space, human_size, find_orphan_entries, remove_entries
+from utils.rich_slideshow import build_slideshow_rich_message
 from worker import concurrency
 
 
@@ -1313,7 +1314,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                             # صفِ آپلود معمولی می‌فرسته، همه‌ی آیتم‌ها رو همین‌جا دانلود
                             # و یه‌جا به‌صورت آلبوم (media group) می‌فرستیم
                             downloaded = []
-                            for idx, sub_item in enumerate(ig_post.items[:10]):  # سقف تلگرام برای آلبوم: ۱۰ آیتم
+                            for idx, sub_item in enumerate(ig_post.items[:20]):  # سقف کاروسل اینستاگرام: ۲۰ آیتم (Rich Message تا ۵۰ مدیا می‌گیره)
                                 try:
                                     sub_path = await _download_generic_file(
                                         sub_item.url, temp_dir, status=status, details=_details
@@ -1334,18 +1335,36 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 raise RuntimeError("هیچ‌کدوم از آیتم‌های کاروسل دانلود نشدن")
 
                             safe_title, caption_body = _build_caption_header_and_body(job)
-                            album_caption = f"<b>🖼 {safe_title}</b>\n{caption_body}"
 
-                            media_group = []
-                            for i, (m_type, m_path) in enumerate(downloaded):
-                                cap = album_caption if i == 0 else None
-                                cap_kwargs = {"caption": cap, "parse_mode": "HTML"} if cap else {}
-                                if m_type == "video":
-                                    media_group.append(InputMediaVideo(media=FSInputFile(str(m_path)), **cap_kwargs))
-                                else:
-                                    media_group.append(InputMediaPhoto(media=FSInputFile(str(m_path)), **cap_kwargs))
-
-                            await bot.send_media_group(job.chat_id, media=media_group)
+                            # فرمت اصلی: Rich Message اسلایدی (tg-slideshow) -
+                            # مثل کاروسل اینستاگرام ورق می‌خوره. اگه به هر
+                            # دلیلی رد شد (نسخه‌ی Local Bot API، سینتکس،
+                            # فایل خراب)، فال‌بک به آلبوم معمولی قدیمی.
+                            sent_as_slideshow = False
+                            rich_message = build_slideshow_rich_message(
+                                safe_title, caption_body, downloaded,
+                                site_label=job.detected_site or "instagram",
+                            )
+                            if rich_message is not None:
+                                try:
+                                    await bot.send_rich_message(job.chat_id, rich_message)
+                                    sent_as_slideshow = True
+                                except Exception as e:
+                                    logger.warning(
+                                        f"ارسال اسلایدشوی Rich Message برای job {job_id} رد شد، "
+                                        f"فال‌بک به آلبوم: {e}"
+                                    )
+                            if not sent_as_slideshow:
+                                album_caption = f"<b>🖼 {safe_title}</b>\n{caption_body}"
+                                media_group = []
+                                for i, (m_type, m_path) in enumerate(downloaded[:10]):
+                                    cap = album_caption if i == 0 else None
+                                    cap_kwargs = {"caption": cap, "parse_mode": "HTML"} if cap else {}
+                                    if m_type == "video":
+                                        media_group.append(InputMediaVideo(media=FSInputFile(str(m_path)), **cap_kwargs))
+                                    else:
+                                        media_group.append(InputMediaPhoto(media=FSInputFile(str(m_path)), **cap_kwargs))
+                                await bot.send_media_group(job.chat_id, media=media_group)
 
                             if job.message_id:
                                 try:
@@ -1386,7 +1405,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                             await DownloadStatsCRUD.increment_today(
                                 session, successful=True, size_mb=total_size_mb, site=job.detected_site
                             )
-                            logger.info(f"✅ آلبوم اینستاگرام ارسال شد (job {job_id}, {len(downloaded)} آیتم)")
+                            logger.info(f"✅ {'اسلایدشو' if sent_as_slideshow else 'آلبوم'} اینستاگرام ارسال شد (job {job_id}, {len(downloaded)} آیتم)")
                             await _delete_status_message(job)
                             _remove_job_dir(job_id)
                             return "album_sent"

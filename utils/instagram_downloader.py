@@ -10,9 +10,13 @@ GitHub خودشون)، نه چیزی که با تنظیمات ما درست بش
 این ماژول به‌جاش مستقیم از همون API داخلیِ اپ موبایل اینستاگرام استفاده
 می‌کنه (با هدر X-IG-App-ID که تو باندل جاوااسکریپت وب‌کلاینت instagram.com هم
 عمومی و قابل مشاهده‌ست) - برای پست‌های عمومی نیازی به لاگین نیست. اگه این
-مسیر جواب نداد (مثلاً پست محدودشده)، یه fallback ساده‌تر از روی og:image/
-og:video خودِ صفحه هم داریم (فقط تک‌آیتم، بدون کاروسل/موزیک).
+مسیر جواب نداد (مثلاً پست محدودشده)، صفحه‌ی embed عمومیِ پست
+(/p/<code>/embed/captioned/) رو می‌خونیم که JSON کامل پست - از جمله همه‌ی
+آیتم‌های کاروسل با display_url تمام‌قد - توش هست و بدون لاگین هم جواب
+می‌ده. آخرین fallback هم og:image/og:video خودِ صفحه‌ست (فقط تک‌آیتم و
+برای عکسِ عمودی، کراپ مربعی - برای همین آخرین راهه، نه دومین).
 """
+import json
 import re
 import html as html_module
 import http.cookiejar
@@ -318,6 +322,87 @@ async def _fetch_via_html_fallback(url: str, cookie_file: Optional[str] = None) 
     return None
 
 
+def _parse_embed_node(node: dict) -> Optional[InstagramMediaItem]:
+    if node.get("is_video") and node.get("video_url"):
+        return InstagramMediaItem(type="video", url=node["video_url"])
+    resources = node.get("display_resources") or []
+    if resources:
+        best = max(
+            resources,
+            key=lambda r: (r.get("config_width") or 0) * (r.get("config_height") or 0),
+        )
+        if best.get("src"):
+            return InstagramMediaItem(type="photo", url=best["src"])
+    if node.get("display_url"):
+        return InstagramMediaItem(type="photo", url=node["display_url"])
+    return None
+
+
+def _parse_embed_html(html_text: str, shortcode: Optional[str] = None) -> Optional[InstagramPost]:
+    """JSON کامل پست رو از صفحه‌ی embed درمیاره.
+
+    صفحه‌ی embed یه contextJSON داره که توش gql_data.shortcode_media هست؛
+    برای کاروسل (GraphSidecar) همه‌ی آیتم‌ها زیر edge_sidecar_to_children
+    با display_url تمام‌قد میان - برخلاف og:image که فقط عکس اول و اون هم
+    کراپ مربعیه (همون چیزی که باعث می‌شد پست ۱۰ عکسیِ عمودی، یه عکس بریده
+    تحویل بده)."""
+    match = re.search(r'"contextJSON":"((?:\\.|[^"\\])*)"', html_text)
+    if not match:
+        return None
+    try:
+        data = json.loads(json.loads(f'"{match.group(1)}"'))
+        media = (data.get("gql_data") or {}).get("shortcode_media") or {}
+    except Exception as e:
+        logger.warning(f"پارس contextJSON صفحه‌ی embed اینستاگرام ناموفق بود: {e}")
+        return None
+    if not media:
+        return None
+    if shortcode and media.get("shortcode") not in (None, shortcode):
+        logger.warning("صفحه‌ی embed اینستاگرام پست دیگه‌ای برگردوند، ردش می‌کنیم")
+        return None
+
+    caption = None
+    caption_edges = ((media.get("edge_media_to_caption") or {}).get("edges")) or []
+    if caption_edges:
+        caption = ((caption_edges[0].get("node") or {}).get("text") or "").strip() or None
+
+    sidecar_edges = ((media.get("edge_sidecar_to_children") or {}).get("edges")) or []
+    nodes = [edge.get("node") or {} for edge in sidecar_edges] or [media]
+    items = [item for item in (_parse_embed_node(node) for node in nodes) if item]
+    if not items:
+        return None
+    return InstagramPost(items=items, caption=caption)
+
+
+async def _fetch_via_embed(url: str, cookie_file: Optional[str] = None) -> Optional[InstagramPost]:
+    """صفحه‌ی embed عمومی پست؛ برای پست‌های عمومی بدون لاگین کار می‌کنه،
+    حتی وقتی API داخلی از IP سرور 401 require_login می‌ده."""
+    shortcode = extract_shortcode(url)
+    if not shortcode:
+        return None
+    kind_match = re.search(r"instagram\.com/(?:[^/]+/)?(p|reel|reels|tv)/", url)
+    kind = kind_match.group(1) if kind_match else "p"
+    embed_url = f"https://www.instagram.com/{kind}/{shortcode}/embed/captioned/"
+    cookies = _load_cookies(cookie_file)
+    headers = {"User-Agent": USER_AGENT, **_auth_headers(cookies)}
+    async with httpx.AsyncClient(
+        headers=headers, cookies=cookies, timeout=20.0, follow_redirects=True
+    ) as client:
+        resp = await client.get(embed_url)
+        if resp.status_code != 200:
+            logger.warning(
+                f"صفحه‌ی embed اینستاگرام برای {shortcode} با کد {resp.status_code} رد شد."
+            )
+            return None
+        result = _parse_embed_html(resp.text, shortcode)
+        if not result:
+            logger.warning(
+                f"صفحه‌ی embed اینستاگرام برای {shortcode} مدیایی نداد "
+                f"(شروع صفحه: {resp.text[:200]!r})"
+            )
+        return result
+
+
 def _is_reel_url(url: str) -> bool:
     return bool(re.search(r"instagram\.com/(?:[^/]+/)?(?:reel|reels|tv)/", url or ""))
 
@@ -382,6 +467,33 @@ async def fetch_instagram_post(url: str, cookie_file: Optional[str] = None) -> O
                     data = None
 
     if not data or not data.get("items"):
+        # API داخلی از IP سرور معمولاً 401 require_login می‌ده و سشن کوکی هم
+        # روی همین IP چالش می‌خوره؛ صفحه‌ی embed عمومی بدون لاگین همه‌ی
+        # آیتم‌های کاروسل رو تمام‌قد می‌ده، پس قبل از og:image امتحانش می‌کنیم.
+        result = None
+        try:
+            result = await _fetch_via_embed(url, cookie_file=None)
+        except Exception as e:
+            logger.warning(f"گرفتن اطلاعات پست اینستاگرام از embed (anonymous) ناموفق بود: {e}")
+
+        if not result and cookie_file:
+            for cf in ig_pool.ordered(cookie_file):
+                try:
+                    result = await _fetch_via_embed(url, cookie_file=cf)
+                except Exception as e:
+                    logger.warning(f"گرفتن اطلاعات پست اینستاگرام از embed (با کوکی) ناموفق بود: {e}")
+                    result = None
+                if result:
+                    break
+
+        # ریل که فقط عکس کاور گیرمون اومده = شکست؛ کاور رو به‌جای ویدیو نفرست.
+        if result and _is_reel_url(url) and not any(i.type == "video" for i in result.items):
+            logger.warning("embed برای ریل فقط کاور داد - می‌ریم سراغ fallback بعدی")
+            result = None
+
+        if result:
+            return result
+
         try:
             result = await _fetch_via_html_fallback(url, cookie_file=None)
         except Exception as e:
