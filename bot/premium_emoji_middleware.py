@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 from aiogram.client.default import Default
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import (
     EditMessageCaption,
     EditMessageReplyMarkup,
@@ -65,6 +66,79 @@ def _safe_parse_mode(pm: Any, bot: Any = None) -> bool:
     return False
 
 
+def _is_premium_rejection(exc: Exception) -> bool:
+    """رد شدن درخواست به‌خاطر خودِ ایموجی پریمیوم/پارس موجودیت‌ها — یعنی
+    نسخه‌ی ساده (ایموجی یونیکد) شانس ارسال داره و باید فال‌بک کنیم."""
+    msg = str(getattr(exc, "message", "") or exc).lower()
+    return any(marker in msg for marker in (
+        "can't parse entities",
+        "cannot parse entities",
+        "custom emoji",
+        "custom_emoji",
+        "tg-emoji",
+        "inline keyboard button",
+    ))
+
+
+def _snapshot(method: Any) -> dict:
+    """نسخه‌ی ساده‌ی (قبل از پریمیوم) همه‌ی فیلدهایی که میدلور دست می‌زنه،
+    برای فال‌بک: اگه رندر یا ارسال پریمیوم شکست خورد، پیام با ایموجی
+    معمولی بره و گم نشه."""
+    snap: dict = {}
+    for field in ("text", "caption"):
+        if hasattr(method, field):
+            snap[field] = getattr(method, field)
+    markup = getattr(method, "reply_markup", None)
+    if markup is not None:
+        try:
+            snap["reply_markup"] = markup.model_copy(deep=True)
+        except Exception:
+            snap["reply_markup"] = markup
+    rich = getattr(method, "rich_message", None)
+    if rich is not None:
+        snap["rich"] = (getattr(rich, "html", None), getattr(rich, "markdown", None))
+    media = getattr(method, "media", None)
+    if isinstance(media, list):
+        snap["media_captions"] = [getattr(item, "caption", None) for item in media]
+    return snap
+
+
+def _restore(method: Any, snap: dict) -> None:
+    for field in ("text", "caption", "reply_markup"):
+        if field in snap:
+            try:
+                setattr(method, field, snap[field])
+            except Exception:
+                pass
+    rich = getattr(method, "rich_message", None)
+    if rich is not None and "rich" in snap:
+        rich.html, rich.markdown = snap["rich"]
+    media = getattr(method, "media", None)
+    if isinstance(media, list) and "media_captions" in snap:
+        for item, caption in zip(media, snap["media_captions"]):
+            try:
+                item.caption = caption
+            except Exception:
+                pass
+
+
+def _changed(method: Any, snap: dict) -> bool:
+    """آیا رندر واقعاً چیزی رو عوض کرد؟ (وگرنه فال‌بک بی‌معنیه)"""
+    current = _snapshot(method)
+    for field in ("text", "caption", "rich", "media_captions"):
+        if current.get(field) != snap.get(field):
+            return True
+    cur_markup, old_markup = current.get("reply_markup"), snap.get("reply_markup")
+    if (cur_markup is None) != (old_markup is None):
+        return True
+    if cur_markup is not None:
+        try:
+            return cur_markup.model_dump() != old_markup.model_dump()
+        except Exception:
+            return cur_markup is not old_markup
+    return False
+
+
 class PremiumEmojiRequestMiddleware(BaseRequestMiddleware):
     """روی هر SendMessage/EditMessageText/... متن و روی هر دکمه‌ی اینلاین
     داخل reply_markup، از render_message_emoji/render_button_emoji رد می‌شه."""
@@ -75,6 +149,29 @@ class PremiumEmojiRequestMiddleware(BaseRequestMiddleware):
         bot: Any,
         method: Any,
     ) -> Any:
+        snap = _snapshot(method)
+        try:
+            await self._apply(bot, method)
+        except Exception as e:
+            # رندر پریمیوم (مثلاً لود نگاشت از دیتابیس) شکست خورد: پیام
+            # نباید گم بشه — با ایموجی ساده بفرست
+            logger.warning(f"رندر ایموجی پریمیوم شکست خورد، ارسال ساده: {e}")
+            _restore(method, snap)
+            return await make_request(bot, method)
+        if not _changed(method, snap):
+            return await make_request(bot, method)
+        try:
+            return await make_request(bot, method)
+        except TelegramBadRequest as e:
+            if not _is_premium_rejection(e):
+                raise
+            # تلگرام نسخه‌ی پریمیوم رو رد کرد (موجودیت/ایموجی نامعتبر):
+            # همون پیام رو یک بار با ایموجی معمولی دوباره بفرست
+            logger.warning(f"تلگرام ایموجی پریمیوم رو رد کرد، فال‌بک ساده: {e}")
+            _restore(method, snap)
+            return await make_request(bot, method)
+
+    async def _apply(self, bot: Any, method: Any) -> None:
         if isinstance(method, _TEXT_METHODS):
             # EditMessageText ممکنه به‌جای text، rich_message داشته باشه
             rich = getattr(method, "rich_message", None)
@@ -122,8 +219,6 @@ class PremiumEmojiRequestMiddleware(BaseRequestMiddleware):
                             row[i] = btn.model_copy(
                                 update={"text": clean_text, "icon_custom_emoji_id": emoji_id}
                             )
-
-        return await make_request(bot, method)
 
     @staticmethod
     async def _render_rich(rich) -> None:

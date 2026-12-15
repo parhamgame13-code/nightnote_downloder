@@ -1,6 +1,7 @@
 """
 استخراج metadata از فایل‌ها و لینک‌ها
 """
+import html
 import json
 from utils.ytdlp_bin import YTDLP_CMD
 from utils.cookies_file import ytdlp_cookie_args
@@ -290,20 +291,24 @@ class MetadataExtractor:
 
 
 def format_metadata_message(metadata: MediaMetadata) -> str:
-    """فرمت کردن metadata برای نمایش"""
-    msg = f"<b>🎵 {metadata.title}</b>\n"
-    msg += f"👤 <b>هنرمند:</b> {metadata.artist}\n"
-    
+    """فرمت کردن metadata برای نمایش (HTML) — همه‌ی فیلدها از منبع بیرونی
+    میان (عنوان ترک/هنرمند/آلبوم) و باید escape بشن؛ یه «<» تو عنوان کل
+    پیام رو با خطای پارس موجودیت تلگرام می‌کشت."""
+    def esc(v) -> str:
+        return html.escape(str(v))
+    msg = f"<b>🎵 {esc(metadata.title)}</b>\n"
+    msg += f"👤 <b>هنرمند:</b> {esc(metadata.artist)}\n"
+
     if metadata.album:
-        msg += f"💿 <b>آلبوم:</b> {metadata.album}\n"
-    
+        msg += f"💿 <b>آلبوم:</b> {esc(metadata.album)}\n"
+
     if metadata.duration_formatted:
-        msg += f"⏱ <b>مدت:</b> {metadata.duration_formatted}\n"
-    
+        msg += f"⏱ <b>مدت:</b> {esc(metadata.duration_formatted)}\n"
+
     if metadata.genre:
-        msg += f"🎼 <b>ژانر:</b> {metadata.genre}\n"
-    
+        msg += f"🎼 <b>ژانر:</b> {esc(metadata.genre)}\n"
+
     if metadata.year:
-        msg += f"📅 <b>سال:</b> {metadata.year}\n"
-    
+        msg += f"📅 <b>سال:</b> {esc(metadata.year)}\n"
+
     return msg

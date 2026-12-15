@@ -37,6 +37,7 @@ from utils.force_join import (
 )
 from utils.limits import DAILY_LIMIT_KEY, MAINTENANCE_KEY, get_daily_limit, is_over_daily_limit, parse_limit
 from utils.button_style import ButtonStyleFallbackMiddleware
+from utils.telegram_html import truncate_html
 from utils.texts import EDITABLE_TEXTS, get_text
 from utils.premium_emoji import (
     get_effective_emoji_count,
@@ -62,6 +63,34 @@ bot.session.middleware(PremiumEmojiRequestMiddleware())
 # دکمه‌های رنگی (style): اگه Bot API ردشون کرد، خودکار بدون رنگ دوباره فرستاده می‌شه
 bot.session.middleware(ButtonStyleFallbackMiddleware())
 dp = Dispatcher()
+
+
+class _CallbackAnswerSafetyMiddleware(BaseMiddleware):
+    """هر کالبکی باید جواب بگیره، وگرنه دکمه تو تلگرام می‌چرخه و کاربر
+    فکر می‌کنه بات هنگ کرده. دکمه‌های قدیمی/خراب (مثلاً fj_remove:xyz یا
+    confirm_large_dl:abc از پیام‌های قدیمی) تو پارس int(...) کرش می‌کردن
+    و هیچ جوابی نمی‌گرفتن. این میدلور بیرونی‌ترینه تا کرش هر هندلر/میدلور
+    داخلی رو بگیره و حداقل یه جواب به کاربر بده. دکمه‌ای که اصلاً هندلر
+    نداره رو هندلر catch-all آخر فایل جواب می‌ده (میدلور بیرونی فقط وقتی
+    یه هندلر match شده اجرا می‌شه)."""
+
+    async def __call__(self, handler, event: CallbackQuery, data: dict):
+        try:
+            return await handler(event, data)
+        except SkipHandler:
+            raise
+        except Exception:
+            logger.exception(f"کرش هندلر کالبک {event.data!r}")
+            try:
+                await event.answer(
+                    "⚠️ این دکمه دیگه معتبر نیست یا خطایی پیش اومد. دوباره تلاش کن.",
+                    show_alert=True,
+                )
+            except Exception:
+                pass  # قبلاً جواب گرفته یا کالبک منقضی شده
+
+
+dp.callback_query.outer_middleware(_CallbackAnswerSafetyMiddleware())
 
 
 _bot_username: str | None = None
@@ -463,6 +492,22 @@ _pending_timezone: set[int] = set()
 # مقدار: {"html_text": ...} - بعد از دریافت متن، منتظر انتخاب target می‌مونیم
 _pending_broadcast: dict[int, dict] = {}
 
+
+def _broadcast_preview_text(html_text: str) -> str:
+    """پیش‌نمایش broadcast با سقف ۴۰۹۶ کاراکتر تلگرام: متن ادمین خودش تا
+    ۴۰۹۶ می‌تونه باشه و html_text (تگ/موجودیت) + هدر/فوتر پیش‌نمایش از
+    سقف ردش می‌کرد؛ تلگرام پیش‌نمایش رو رد می‌کرد و ادمین بدون دکمه‌ی
+    تأیید/لغو تو حالت confirm گیر می‌کرد. بدنه رو امن (بدون شکستن
+    تگ/موجودیت) کوتاه می‌کنیم؛ متن کاملِ ذخیره‌شده برای ارسال دست‌نخورده‌ست."""
+    header = "پیش‌نمایش پیام:\n\n"
+    footer = "\n\n⬆️ این پیام دقیقاً همینطوری برای کاربرها فرستاده می‌شه. برای کیا بفرستم؟"
+    note = "\n(پیش‌نمایش کوتاه شد؛ متن کامل ارسال می‌شه)"
+    budget = 4096 - len(header) - len(footer)
+    if len(html_text) > budget:
+        budget -= len(note)
+        return header + truncate_html(html_text, budget) + note + footer
+    return header + html_text + footer
+
 # (chat_id ادمین، message_id پیام فوروارد شده) -> telegram_id کاربر اصلی
 # تا وقتی ادمین روی پیام پشتیبانی ریپلای می‌کنه، بدونیم باید جواب کدوم کاربر بره
 _support_replies: dict[tuple[int, int], int] = {}
@@ -743,7 +788,12 @@ async def start_handler(message: types.Message):
             username=message.from_user.username,
             full_name=message.from_user.first_name or "کاربر"
         )
-        text = await get_text(session, "text_start", name=message.from_user.first_name or "دوست")
+        # اسم کاربر کنترل‌شده‌ی خودشه؛ یه «<» توش پیام /start رو با خطای
+        # پارس موجودیت تلگرام می‌کشت
+        text = await get_text(
+            session, "text_start",
+            name=html.escape(message.from_user.first_name or "دوست"),
+        )
         keyboard = await _main_menu_keyboard(session)
     await message.answer(text, reply_markup=keyboard)
 
@@ -1602,7 +1652,7 @@ async def _support_inbox_content() -> tuple[str, InlineKeyboardMarkup]:
             parts.append(f"👤 {who}{uname} · <code>{m.user_telegram_id}</code> · {when} UTC\n{body}")
         text = "\n\n".join(parts)
         if len(text) > 3900:
-            text = text[:3900] + "…"
+            text = truncate_html(text, 3900)
         text += "\n\n<i>برای جواب: /userinfo ID یا ریپلای روی پیامِ فورواردشده‌ی همون کاربر.</i>"
     if remaining:
         rows.append([InlineKeyboardButton(
@@ -2140,8 +2190,7 @@ async def handle_message(message: types.Message):
                 [InlineKeyboardButton(text="❌ لغو", callback_data="bcast_send:cancel", style="danger")],
             ])
             await message.answer(
-                "پیش‌نمایش پیام:\n\n" + (message.html_text or html.escape(message.text)) +
-                "\n\n⬆️ این پیام دقیقاً همینطوری برای کاربرها فرستاده می‌شه. برای کیا بفرستم؟",
+                _broadcast_preview_text(message.html_text or html.escape(message.text)),
                 reply_markup=preview_keyboard
             )
             return
@@ -2734,7 +2783,7 @@ async def handle_message(message: types.Message):
         elif metadata:
             msg_text += format_metadata_message(metadata)
         else:
-            msg_text += f"<b>📌 لینک:</b> {text[:80]}{'...' if len(text) > 80 else ''}\n"
+            msg_text += f"<b>📌 لینک:</b> {html.escape(text[:80])}{'...' if len(text) > 80 else ''}\n"
 
         if file_type == FileType.VIDEO and site not in (SiteType.TWITTER, SiteType.PINTEREST):
             if metadata and metadata.raw_data:
@@ -3756,6 +3805,15 @@ async def _start_download_job(
         # ورکر ممکنه همزمان ست کرده برگردونده نشه.
         await DownloadJobCRUD.set_celery_task_id(session, job_id, result.id)
     return True
+
+
+# ⚠️ باید بعد از همه‌ی هندلرهای کالبک ثبت بشه: دکمه‌ی قدیمی/ناشناخته‌ای که
+# هیچ هندلری نداره (از پیام‌های قبل از آپدیت بات) وگرنه بی‌جواب می‌مونه و
+# دکمه تو تلگرام می‌چرخه.
+@dp.callback_query()
+async def unknown_callback(callback: CallbackQuery):
+    await callback.answer(
+        "⚠️ این دکمه دیگه معتبر نیست. /start رو دوباره بزن.", show_alert=True)
 
 
 @dp.message()
