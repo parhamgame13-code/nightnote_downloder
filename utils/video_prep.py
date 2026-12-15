@@ -8,13 +8,15 @@
 - prepare_for_telegram(path): پسوندِ گم‌شده رو اضافه می‌کنه، moov رو با
   «ffmpeg -c copy -movflags +faststart» (بدون re-encode) جلو می‌بره، و کانتینرهایی
   که تلگرام استریم نمی‌کنه (mkv/avi/…) رو اگه کدک‌ها اجازه بدن با -c copy به mp4
-  تبدیل می‌کنه. هیچ‌وقت re-encode نمی‌کنه؛ ffmpeg نبود → همون فایل.
+  تبدیل می‌کنه. GOP بلند: اول I-frameهای open-GOP رو تو stss علامت می‌زنه (بدون
+  re-encode، utils/mp4_sync)؛ فقط اگه باز هم فاصله زیاد بود re-encode بودجه‌دار.
 - make_thumbnail(path, out): یه فریم 320px برای thumbnail.
 """
 from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import struct
 import subprocess
@@ -280,6 +282,7 @@ def video_timing(path, timeout: int = 120) -> Optional[TimingInfo]:
 # فقط با re-encode درست می‌شه؛ رو 1vCPU، 1080p superfast ~۰.۵x realtime ـه، پس فقط وقتی
 # هزینه‌ی تخمینی زیر سقف باشه (کلیپ‌های کوتاه یا رزولوشن پایین).
 REGOP_MAX_KEYINT = 5.0
+SYNC_MARK_MIN_KEYINT = 4.0          # بیشتر از این → I-frameهای open-GOP رو sync علامت بزن
 REGOP_TARGET_GOP_SECONDS = 2
 REGOP_COST_PER_SECOND_1080P = 2.2   # ثانیه‌ی CPU به ازای هر ثانیه ویدیوی 1080p (superfast، مستر)
 
@@ -327,6 +330,38 @@ def _fps(path) -> Optional[float]:
     except Exception:  # noqa: BLE001
         pass
     return None
+
+
+def _mark_open_gop_sync(path: Path) -> Optional[float]:
+    """I-frameهای open-GOP → stss (درجا، با فایل موقت). بیشترین فاصله‌ی بین sync sampleها
+    (ثانیه، از روی خود stss) رو بعد از کار برمی‌گردونه؛ None یعنی فایل پشتیبانی نشد."""
+    from utils import mp4_sync
+
+    tmp = path.with_name(path.stem + ".sync.tmp.mp4")
+    try:
+        res = mp4_sync.mark_intra_sync_samples(path, tmp, min_gap_seconds=SYNC_MARK_MIN_KEYINT)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"open-GOP sync marking failed ({e}); keeping file as-is")
+        tmp.unlink(missing_ok=True)
+        return None
+    if res is None:
+        tmp.unlink(missing_ok=True)
+        return None
+    if not res.changed:
+        tmp.unlink(missing_ok=True)
+        return res.max_gap_before
+    # قبل از جایگزینی: ffprobe باید همون تعداد پکت رو با تایم‌استمپ سالم بخونه
+    t1, t2 = video_timing(path), video_timing(tmp)
+    if not t2 or (t1 and t2.packets != t1.packets) or t2.non_monotonic > (t1.non_monotonic if t1 else 0):
+        logger.warning("open-GOP sync marking produced an unexpected file; keeping original")
+        tmp.unlink(missing_ok=True)
+        return res.max_gap_before
+    os.replace(tmp, path)
+    logger.info(
+        f"open-GOP sync marked: stss {res.old_sync}->{res.new_sync}, max seek gap "
+        f"{res.max_gap_before:.1f}s -> {res.max_gap_after:.1f}s (no re-encode): {path.name}"
+    )
+    return res.max_gap_after
 
 
 def _with_suffix(path: Path, ext: str) -> Path:
@@ -397,21 +432,27 @@ def prepare_for_telegram(path, content_type: Optional[str] = None, regop_budget:
     else:
         return path, info
 
-    # ۴) GOP خیلی بلند → keyframe هر ۲ ثانیه (فقط اگه بودجه‌ی CPU اجازه بده)
-    if regop_budget > 0 and path.suffix.lower() == ".mp4":
-        t = video_timing(path)
-        cost = regop_cost_estimate(info)
-        if t and t.max_keyframe_interval and t.max_keyframe_interval > REGOP_MAX_KEYINT:
+    # ۴) GOP بلند (IDR دیر به دیر، مثلاً پورن‌هاب هر ۱۰.۷ ثانیه):
+    #   الف) بدون re-encode: I-frameهای open-GOP رو تو stss به‌عنوان sync علامت می‌زنیم
+    #        (فقط moov عوض می‌شه، چند ده میلی‌ثانیه). تست واقعی تو تلگرام: seek مثل re-encode.
+    #   ب) اگه هنوز فاصله‌ی sync بیشتر از REGOP_MAX_KEYINT بود → re-encode بودجه‌دار.
+    if path.suffix.lower() in (".mp4", ".m4v", ".mov"):
+        keyint = _mark_open_gop_sync(path)
+        if keyint is None:            # کدک/ساختار پشتیبانی‌نشده → همون معیار قبلی (ffprobe)
+            t = video_timing(path)
+            keyint = t.max_keyframe_interval if t else None
+        if regop_budget > 0 and path.suffix.lower() == ".mp4" and keyint and keyint > REGOP_MAX_KEYINT:
+            cost = regop_cost_estimate(info)
             if cost is not None and cost <= regop_budget:
                 tmp = path.with_name(path.stem + ".gop.tmp.mp4")
                 if _ffmpeg_regop(path, tmp, _fps(path), timeout=int(regop_budget * 3) + 60):
                     path.unlink(missing_ok=True)
                     tmp.rename(path)
                     info = probe(path) or info
-                    logger.info(f"re-GOP done (keyint {t.max_keyframe_interval:.1f}s -> {REGOP_TARGET_GOP_SECONDS}s): {path.name}")
+                    logger.info(f"re-GOP done (keyint {keyint:.1f}s -> {REGOP_TARGET_GOP_SECONDS}s): {path.name}")
             else:
                 logger.info(
-                    f"long GOP ({t.max_keyframe_interval:.1f}s) left as-is: est. re-encode {cost and round(cost)}s > budget {regop_budget}s"
+                    f"long GOP ({keyint:.1f}s) left as-is: est. re-encode {cost and round(cost)}s > budget {regop_budget}s"
                 )
     return path, info
 
