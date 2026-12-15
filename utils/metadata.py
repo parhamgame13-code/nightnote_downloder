@@ -114,6 +114,14 @@ class MetadataExtractor:
                 cmd += ['--impersonate', target]
             # Referer همون origin + POT provider یوتیوب (اگه تنظیم شده باشه)
             cmd += extra_ytdlp_args(url, pot_base_url=_pot_base_url())
+            # پراکسی منطقه‌ای (GEO_PROXY) برای دامنه‌های Aylo مثل پورن‌هاب - همونی که دانلود هم ازش رد می‌شه
+            try:
+                from bot.config import settings as _s
+                from utils.ytdlp_extra import geo_proxy_args
+
+                cmd += geo_proxy_args(url, getattr(_s, "GEO_PROXY", None), getattr(_s, "GEO_PROXY_DOMAINS", ""))
+            except Exception:
+                pass
 
             if cookie_file:
                 cmd += ytdlp_cookie_args(cookie_file)
