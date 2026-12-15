@@ -145,3 +145,26 @@ def test_composite_too_large_text_gets_clean_message():
         "(2000 مگابایت) بیشتر است و دانلود متوقف شد."
     )
     assert msg is not None and "سقف مجاز" in msg and "yt-dlp" not in msg
+
+
+def test_pornhub_redirection_is_geo_block_not_deleted():
+    from utils.error_classifier import classify_download_error
+    msg = ("ERROR: [PornHub] 6aed86590aa3f: Redirection detected; the video may be "
+           "deleted or require login")
+    r = classify_download_error(msg)
+    assert r and r.startswith("🌍") and "حذف نشده" in r
+
+
+def test_generic_redirection_detected():
+    from utils.error_classifier import classify_download_error
+    r = classify_download_error("ERROR: [SomeSite] abc: Redirection detected")
+    assert r and "ریدایرکت" in r
+
+
+def test_geo_proxy_args():
+    from utils.ytdlp_extra import geo_proxy_args
+    doms = "pornhub.com,youporn.com"
+    assert geo_proxy_args("https://www.pornhub.com/view_video.php?viewkey=x", "socks5h://p:1", doms) == ["--proxy", "socks5h://p:1"]
+    assert geo_proxy_args("https://www.youtube.com/watch?v=x", "socks5h://p:1", doms) == []
+    assert geo_proxy_args("https://www.pornhub.com/x", "", doms) == []
+    assert geo_proxy_args("https://evilpornhub.com/x", "http://p:1", doms) == []

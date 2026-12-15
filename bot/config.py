@@ -205,6 +205,17 @@ class Settings(BaseSettings):
     # خاموشش کنید اگه می‌خواید نسخه‌ها کاملاً پین بمونن - آپگرید وسط اجرا
     # ممکنه رفتار دانلود رو بدون اطلاع عوض کنه.
     AUTO_UPDATE_YTDLP: bool = True
+
+    # پروکسی منطقه‌ای (اختیاری) برای سایت‌هایی که IP سرور رو منطقه‌ای بلاک کردن.
+    # مثال: Pornhub و بقیه‌ی شبکه‌ی Aylo برای IPهای ایالت‌های آمریکا که قانون
+    # تأیید سن دارن (سرورهای Smol تو آیووا) صفحه‌ی ویدیو رو به صفحه‌ی اصلی
+    # ریدایرکت می‌کنن و yt-dlp خطای «Redirection detected» می‌ده.
+    # فرمت yt-dlp --proxy: http://user:pass@host:port یا socks5h://host:port
+    # خالی = خاموش (رفتار قبلی). فقط برای دامنه‌های GEO_PROXY_DOMAINS اعمال می‌شه.
+    GEO_PROXY: Optional[str] = None
+    GEO_PROXY_DOMAINS: str = (
+        "pornhub.com,pornhub.org,youporn.com,redtube.com,tube8.com,thumbzilla.com"
+    )
     
     @field_validator("DATABASE_URL", mode="after")
     @classmethod

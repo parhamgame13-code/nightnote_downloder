@@ -146,6 +146,8 @@ def _extra_args(url: str) -> list[str]:
     generic_cookie = resolve_cookie_file(None, settings.COOKIES_FILE)
     if generic_cookie and not is_special:
         args += ytdlp_cookie_args(generic_cookie)
+    from utils.ytdlp_extra import geo_proxy_args
+    args += geo_proxy_args(url, getattr(settings, "GEO_PROXY", None), getattr(settings, "GEO_PROXY_DOMAINS", ""))
     return args
 
 

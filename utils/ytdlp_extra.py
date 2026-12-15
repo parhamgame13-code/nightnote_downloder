@@ -113,6 +113,17 @@ def extra_ytdlp_args(url: str, *, pot_base_url: Optional[str] = None) -> list[st
     return [*referer_args(url), *pot_provider_args(url, pot_base_url)]
 
 
+def geo_proxy_args(url: str, proxy: Optional[str], domains: str) -> list[str]:
+    """--proxy برای دامنه‌هایی که IP سرور رو منطقه‌ای بلاک می‌کنن (اگه GEO_PROXY ست باشه)."""
+    proxy = (proxy or "").strip()
+    if not proxy:
+        return []
+    doms = [d.strip().lower() for d in (domains or "").split(",") if d.strip()]
+    if doms and host_matches(url, doms):
+        return ["--proxy", proxy]
+    return []
+
+
 def build_mp3_extract_cmd(src: Path, dst: Path, bitrate: str = MP3_BITRATE) -> list[str]:
     return [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",

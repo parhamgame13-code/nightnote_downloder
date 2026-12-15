@@ -105,6 +105,20 @@ def classify_download_error(err: Union[Exception, str]) -> Optional[str]:
             "می‌تونی کیفیت پایین‌تری رو امتحان کنی."
         )
 
+    # Pornhub/YouPorn/RedTube (شبکه‌ی Aylo): وقتی IP سرور تو منطقه‌ی بلاک‌شده
+    # (مثلاً ایالت‌های آمریکا با قانون تأیید سن) باشه، هر صفحه‌ی ویدیو رو به صفحه‌ی
+    # اصلی ریدایرکت می‌کنن و yt-dlp می‌گه «Redirection detected; the video may be
+    # deleted or require login». این یعنی بلاک منطقه‌ای سرور، نه حذف ویدیو.
+    if "redirection detected" in low:
+        if re.search(r"\[(pornhub|youporn|redtube|tube8|thumbzilla)", low) or any(
+            d in low for d in ("pornhub.", "youporn.", "redtube.")
+        ):
+            return (
+                "🌍 سایت دسترسی سرور ربات رو بسته: آی‌پی سرور (آمریکا) جزو منطقه‌هاییه که "
+                "این سایت به‌خاطر قانون تأیید سن، همه‌ی ویدیوهاش رو براشون مسدود کرده. "
+                "ویدیو حذف نشده و لینکت درسته؛ فعلاً از این سرور قابل دانلود نیست."
+            )
+        return "↪️ سایت به‌جای ویدیو به صفحه‌ی دیگه‌ای ریدایرکت کرد؛ احتمالاً ویدیو حذف شده یا نیاز به لاگین داره."
     if "sign in to confirm" in low or "confirm you're not a bot" in low:
         return "🤖 سایت درخواست تایید هویت/لاگین کرده (احتمالاً محدودیت ضدربات)."
     if "private video" in low or ("private" in low and "video" in low):
