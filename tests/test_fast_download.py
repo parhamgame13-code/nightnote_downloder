@@ -344,3 +344,67 @@ def test_is_video_file_and_probe_gate():
     from worker.tasks import _is_video_file, _should_probe_video
     assert _is_video_file("x.MP4") and _is_video_file("a.mkv") and not _is_video_file("a.zip")
     assert _should_probe_video("138237_1080p سایت") and not _should_probe_video("app.apk")
+
+
+# ---------------------------------------------------------------------------
+# سقف حجم حین دانلود (max_bytes)
+# ---------------------------------------------------------------------------
+
+from utils.fast_download import FileTooLarge, ytdlp_max_filesize_args  # noqa: E402
+
+
+def test_max_bytes_upfront_content_length_rejected_before_writing(tmp_path):
+    def handler(request):
+        return httpx.Response(200, content=DATA, headers={"content-type": "video/mp4"})
+
+    with pytest.raises(FileTooLarge) as ei:
+        _fetch(tmp_path, handler, url="https://files.example/big.mp4",
+               max_bytes=1024 * 1024)
+    assert "سقف مجاز" in ei.value.user_message
+    assert list(tmp_path.iterdir()) == []  # هیچ فایل ناقصی رو دیسک نمونده
+
+
+def test_max_bytes_upfront_content_range_rejected_before_parallel(tmp_path):
+    stats = []
+    with pytest.raises(FileTooLarge):
+        _fetch(tmp_path, _range_handler(DATA, stats), connections=8,
+               max_bytes=len(DATA) - 1)
+    # قبل از ftruncate/دانلود موازی رد شده؛ فایل sparse هم ساخته نشده
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_max_bytes_streaming_unknown_length_aborts_and_cleans(tmp_path):
+    class Endless(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(100):
+                yield b"x" * (256 * 1024)
+
+    def handler(request):
+        # بدون Content-Length: فقط شمارش بایت حین استریم جلوش رو می‌گیره
+        return httpx.Response(200, stream=Endless(),
+                              headers={"content-type": "application/octet-stream"})
+
+    with pytest.raises(FileTooLarge) as ei:
+        _fetch(tmp_path, handler, url="https://files.example/x.bin",
+               max_bytes=1024 * 1024)
+    assert "سقف مجاز" in ei.value.user_message
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_max_bytes_exact_limit_and_under_limit_ok(tmp_path):
+    small = b"y" * 1000
+    stats = []
+    res = _fetch(tmp_path, _range_handler(small, stats), connections=8,
+                 max_bytes=len(small))
+    assert res.path.read_bytes() == small
+
+    stats = []
+    res = _fetch(tmp_path, _range_handler(DATA, stats), connections=8,
+                 max_bytes=len(DATA))
+    assert res.parallel and res.path.read_bytes() == DATA
+
+
+def test_ytdlp_max_filesize_args():
+    assert ytdlp_max_filesize_args(None) == []
+    assert ytdlp_max_filesize_args(2000) == ["--max-filesize", "2000M"]
+    assert ytdlp_max_filesize_args(0) == ["--max-filesize", "0M"]

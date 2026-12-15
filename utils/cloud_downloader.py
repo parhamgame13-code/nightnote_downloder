@@ -328,15 +328,26 @@ async def resolve_google_drive(url: str) -> Optional[CloudFile]:
 _MEGA_URL_RE = re.compile(r'mega\.(?:nz|co\.nz)/(?:file|folder)?/?', re.IGNORECASE)
 
 
-async def download_mega_file(url: str, dest_dir: str) -> Optional["CloudFile"]:
+async def download_mega_file(
+    url: str, dest_dir: str, max_bytes: Optional[int] = None
+) -> Optional["CloudFile"]:
     """
     برخلاف بقیه‌ی resolver ها (که فقط لینک مستقیم برمی‌گردونن و دانلود واقعی
     با _download_generic_file/httpx انجام می‌شه)، MEGA همچین لینک مستقیمی
     نداره - فایل رمزنگاری‌شده‌ست و mega.py خودش هم‌زمان دانلود و رمزگشایی
     می‌کنه. برای همین این تابع مستقیماً فایل رو تو dest_dir دانلود می‌کنه و
     مسیر نهایی رو برمی‌گردونه (نه یه URL).
+
+    سقف حجم: mega.py پارامتر سقف نداره و دانلودش رو نمی‌شه وسط کار قطع کرد،
+    پس اگه max_bytes داده بشه اول با get_public_url_info حجم رو می‌پرسیم و
+    اگه از سقف بزرگ‌تر بود قبل از دانلود حتی یه بایت FileTooLarge می‌ندازیم
+    (برخلاف بقیه‌ی خطاها که None برمی‌گردونن تا caller پیام کلی بده).
+    اگه پرسیدن حجم ممکن نشد، دانلود مثل قبل ادامه پیدا می‌کنه تا فایل سالم
+    به‌خاطر یه probe ناموفق از دست نره؛ چک حجم بعد از دانلود caller سر جاشه.
     """
     import asyncio
+
+    from utils.fast_download import FileTooLarge
 
     if not _MEGA_URL_RE.search(url):
         return None
@@ -345,10 +356,20 @@ async def download_mega_file(url: str, dest_dir: str) -> Optional["CloudFile"]:
         from mega import Mega  # type: ignore
         m = Mega()
         client = m.login()  # اکانت مهمان/anonymous - برای لینک‌های عمومی کافیه
+        if max_bytes is not None:
+            try:
+                info = client.get_public_url_info(url)
+            except Exception:
+                info = None
+            size = info.get("size") if isinstance(info, dict) else None
+            if isinstance(size, (int, float)) and size > max_bytes:
+                raise FileTooLarge(max_bytes, int(size))
         return client.download_url(url, dest_path=dest_dir)
 
     try:
         file_path = await asyncio.to_thread(_sync_download)
+    except FileTooLarge:
+        raise
     except Exception:
         return None
 

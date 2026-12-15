@@ -15,6 +15,10 @@
    برمی‌گرده (اون هم اگه Range داشت، قطعی رو resume می‌کنه).
 ۴. آخر کار حجم فایل دقیقاً با Content-Length/Content-Range مقایسه می‌شه؛ فایلِ ناقص
    هیچ‌وقت به‌عنوان موفق برنمی‌گرده (IncompleteDownload).
+۵. اگه max_bytes داده بشه، سقف حجم *حین* دانلود اعمال می‌شه: حجم اعلام‌شده
+   (Content-Length/Content-Range) قبل از نوشتن حتی یه بایت چک می‌شه و تو استریم
+   تکی هم بایت‌ها شمرده می‌شن؛ به محض رد شدن از سقف FileTooLarge می‌ندازه و
+   فایلِ ناقص پاک می‌شه (قبلاً فایل کامل دانلود می‌شد و تازه بعدش رد می‌شد).
 
 همه‌ی اتصال‌ها روی همین ماشین و با همون کلاینت/هدرها هستن (توکنِ Streamtape به IP
 گره خورده).
@@ -46,6 +50,87 @@ _CR_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.IGNORECASE)
 
 class IncompleteDownload(RuntimeError):
     pass
+
+
+def too_large_message(max_bytes: int, size_bytes: Optional[int] = None) -> str:
+    """پیام فارسیِ واضح برای رد شدن از سقف حجم (مستقیم به کاربر نشون داده می‌شه)."""
+    max_mb = max_bytes / (1024 * 1024)
+    max_text = f"{max_mb:.0f}" if max_mb == int(max_mb) else f"{max_mb:.1f}"
+    if size_bytes:
+        return (
+            f"📦 حجم فایل ({size_bytes / (1024 * 1024):.0f} مگابایت) از سقف مجاز "
+            f"({max_text} مگابایت) بیشتر است و دانلود متوقف شد."
+        )
+    return f"📦 حجم فایل از سقف مجاز ({max_text} مگابایت) بیشتر شد و دانلود متوقف شد."
+
+
+class FileTooLarge(RuntimeError):
+    """فایل از سقف حجم مجاز بزرگ‌تره؛ دانلود حین استریم متوقف شده.
+
+    user_message همون پیام فارسیِ آماده‌ی نمایش به کاربره (مثل
+    StreamtapeError.user_message) تا callerها به‌جای پیام کلیِ «لینک
+    منقضی شده» دلیل واقعی رو نشون بدن.
+    """
+
+    def __init__(
+        self, max_bytes: int, size_bytes: Optional[int] = None,
+        user_message: Optional[str] = None,
+    ):
+        self.max_bytes = max_bytes
+        self.size_bytes = size_bytes
+        self.user_message = user_message or too_large_message(max_bytes, size_bytes)
+        super().__init__(self.user_message)
+
+
+def snapshot_file_sizes(directory: Path) -> dict[Path, int]:
+    """اندازه‌ی فایل‌های فعلی یه پوشه (برای نگهبان حجم yt-dlp)."""
+    sizes: dict[Path, int] = {}
+    try:
+        for path in directory.rglob("*"):
+            try:
+                if path.is_file():
+                    sizes[path] = path.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return sizes
+
+
+def download_dir_exceeds(
+    directory: Path, baseline: dict[Path, int], max_bytes: int
+) -> bool:
+    """آیا دانلود جاری تو این پوشه از سقف حجم رد شده؟
+
+    --max-filesize یت-دی‌ال‌پی سقف رو برای هر استریم جدا اعمال می‌کنه؛
+    ویدیو+صدای جدا (bv+ba) هر کدوم زیر سقف می‌تونن مجموعاً از سقف رد بشن
+    و تازه بعد از ادغام رد بشن. این نگهبان مجموع فایل‌های .part در حال
+    دانلود و هر فایل تکیِ در حال رشد (خروجی ادغام/تبدیل) رو چک می‌کنه.
+    فایل‌های قبلیِ پوشه (تلاش قبلیِ همون job) با baseline حساب نمی‌شن و
+    یه حاشیه‌ی کوچیک (۱٪) برای سربار کانتینر ادغام در نظر گرفته می‌شه تا
+    فایل نهاییِ دقیقاً هم‌اندازه‌ی سقف اشتباهی کشته نشه.
+    """
+    threshold = max_bytes + max(256 * 1024, max_bytes // 100)
+    part_growth = 0
+    for path, size in snapshot_file_sizes(directory).items():
+        base = baseline.get(path, 0)
+        if size > threshold and size > base:
+            return True
+        if ".part" in path.name:
+            part_growth += max(0, size - base)
+    return part_growth > threshold
+
+
+def ytdlp_max_filesize_args(max_size_mb: Optional[int]) -> list[str]:
+    """آرگومان --max-filesize برای yt-dlp از سقف مگابایتی تنظیم‌شده.
+
+    None یعنی سقفی تعیین نشده (بدون آرگومان). صفر هم سقفه (ادمین با
+    /maxsize 0 عملاً همه‌چیز رو رد کرده؛ رفتار قبلیِ چک بعد از دانلود هم
+    همین بود) پس آرگومانش ساخته می‌شه.
+    """
+    if max_size_mb is None:
+        return []
+    return ["--max-filesize", f"{int(max_size_mb)}M"]
 
 
 class _RangeUnsupported(RuntimeError):
@@ -151,10 +236,15 @@ async def fetch_to_file(
     max_hops: int = 10,
     refresh_url: Optional[RefreshCb] = None,
     progress_interval: float = 1.0,
+    max_bytes: Optional[int] = None,
 ) -> DownloadResult:
     """
     url رو (با دنبال‌کردن دستیِ ریدایرکت‌ها) دانلود می‌کنه تو dest_dir. client باید
     follow_redirects=False باشه. در صورت ناقص‌بودن IncompleteDownload می‌ندازه.
+    اگه max_bytes داده بشه و فایل ازش بزرگ‌تر باشه، FileTooLarge می‌ندازه:
+    حجم اعلام‌شده قبل از شروع نوشتن و حجم واقعی حین استریم چک می‌شه و فایل
+    ناقصی که خودمون ساختیم پاک می‌شه. فایل دقیقاً هم‌اندازه‌ی سقف مجازه
+    (مثل چک بعد از دانلود که فقط «بزرگ‌تر از سقف» رو رد می‌کرد).
     """
     t0 = time.monotonic()
     current = url
@@ -186,40 +276,68 @@ async def fetch_to_file(
         file_path = dest_dir / filename
 
         cr = parse_content_range(resp.headers.get("content-range")) if resp.status_code == 206 else None
+        cl = resp.headers.get("content-length")
+        content_length = int(cl) if (cl and cl.isdigit()) else None
         if cr and cr[0] == 0 and cr[2]:
             total: Optional[int] = cr[2]
             range_ok = True
         else:
             range_ok = False
-            cl = resp.headers.get("content-length")
-            total = int(cl) if (cl and cl.isdigit() and resp.status_code == 200) else None
+            total = content_length if resp.status_code == 200 else None
             if resp.status_code == 206 and not cr:
                 total = None
 
-        use_parallel = range_ok and connections > 1 and total and total >= min_parallel_bytes
-        if use_parallel:
-            await resp.aclose()
-            try:
-                await _parallel(
-                    client, final_url, file_path, total, connections, chunk_bytes,
-                    progress, progress_interval, refresh_url,
-                )
-                return DownloadResult(
-                    file_path, file_path.stat().st_size, total, content_type, final_url,
-                    True, connections, time.monotonic() - t0, fsrc,
-                )
-            except _RangeUnsupported:
-                # برگرد به استریم تکی
-                resp = await client.send(client.build_request("GET", final_url), stream=True)
-                resp.raise_for_status()
-                range_ok = False
+        # سقف حجم قبل از نوشتن حتی یه بایت: هر حجم اعلام‌شده‌ای (Content-Range
+        # یا Content-Length) که از سقف رد بشه همون‌جا رد می‌شه؛ فایل موازی با
+        # ftruncate از قبل به اندازه‌ی total ساخته می‌شد و دیسک رو پر می‌کرد.
+        # اگه سرور حجم رو اعلام نکرده/دروغ گفته، شمارش بایت حین استریم (_single)
+        # و محدود بودن تکه‌های موازی به total جلوش رو می‌گیره.
+        if max_bytes is not None:
+            declared = max(total or 0, content_length or 0)
+            if declared > max_bytes:
+                raise FileTooLarge(max_bytes, declared)
 
-        size = await _single(
-            client, resp, final_url, file_path, total, range_ok, progress, progress_interval,
-        )
-        return DownloadResult(
-            file_path, size, total, content_type, final_url, False, 1, time.monotonic() - t0, fsrc,
-        )
+        # فقط فایلی رو موقع abort پاک می‌کنیم که خودمون تو همین فراخوانی
+        # ساختیم/بریدیم؛ رد شدنِ upfront نباید فایل قبلیِ هم‌نام (مثلاً آیتم
+        # قبلی کاروسل) رو پاک کنه.
+        started = False
+        try:
+            use_parallel = range_ok and connections > 1 and total and total >= min_parallel_bytes
+            if use_parallel:
+                await resp.aclose()
+                try:
+                    started = True
+                    await _parallel(
+                        client, final_url, file_path, total, connections, chunk_bytes,
+                        progress, progress_interval, refresh_url, max_bytes,
+                    )
+                    return DownloadResult(
+                        file_path, file_path.stat().st_size, total, content_type, final_url,
+                        True, connections, time.monotonic() - t0, fsrc,
+                    )
+                except _RangeUnsupported:
+                    # برگرد به استریم تکی
+                    resp = await client.send(client.build_request("GET", final_url), stream=True)
+                    resp.raise_for_status()
+                    range_ok = False
+                    # پاسخ جدید ممکنه حجم بزرگ‌تری اعلام کنه
+                    cl2 = resp.headers.get("content-length")
+                    if max_bytes is not None and cl2 and cl2.isdigit() and int(cl2) > max_bytes:
+                        raise FileTooLarge(max_bytes, int(cl2))
+
+            started = True
+            size = await _single(
+                client, resp, final_url, file_path, total, range_ok, progress,
+                progress_interval, max_bytes,
+            )
+            return DownloadResult(
+                file_path, size, total, content_type, final_url, False, 1,
+                time.monotonic() - t0, fsrc,
+            )
+        except FileTooLarge:
+            if started:
+                file_path.unlink(missing_ok=True)
+            raise
     finally:
         await resp.aclose()
 
@@ -249,6 +367,7 @@ class _Progress:
 
 async def _single(
     client, resp, url, file_path: Path, total, range_ok, progress, interval,
+    max_bytes: Optional[int] = None,
 ) -> int:
     prog = _Progress(total, progress, interval)
     written = 0
@@ -257,6 +376,11 @@ async def _single(
         while True:
             try:
                 async for chunk in resp.aiter_bytes(256 * 1024):
+                    # قبل از نوشتن چک کن: چانکی که از سقف رد می‌کنه اصلاً
+                    # رو دیسک نمی‌ره (سرور ممکنه حجم رو اعلام نکرده باشه
+                    # یا کمتر از واقعیت گفته باشه).
+                    if max_bytes is not None and written + len(chunk) > max_bytes:
+                        raise FileTooLarge(max_bytes, written + len(chunk))
                     f.write(chunk)
                     written += len(chunk)
                     await prog.add(len(chunk))
@@ -278,6 +402,9 @@ async def _single(
             if resp.status_code != 206 or not cr or cr[0] != written:
                 await resp.aclose()
                 break
+            if max_bytes is not None and cr[2] and cr[2] > max_bytes:
+                await resp.aclose()
+                raise FileTooLarge(max_bytes, cr[2])
         await resp.aclose()
     await prog.add(0, force=True)
     if total and written != total:
@@ -289,8 +416,13 @@ async def _single(
 
 async def _parallel(
     client, url, file_path: Path, total: int, connections: int, chunk_bytes: int,
-    progress, interval, refresh_url,
+    progress, interval, refresh_url, max_bytes: Optional[int] = None,
 ):
+    # caller حجم اعلام‌شده رو قبلاً چک کرده؛ این نگهبان دومه تا ftruncate
+    # هیچ‌وقت فایلی بزرگ‌تر از سقف نسازه، حتی اگه مستقیم صدا زده بشیم.
+    # تکه‌ها هم به بازه‌های total محدودن و اضافه‌ی سرور بریده می‌شه.
+    if max_bytes is not None and total > max_bytes:
+        raise FileTooLarge(max_bytes, total)
     chunks = [(a, min(a + chunk_bytes, total) - 1) for a in range(0, total, chunk_bytes)]
     queue: asyncio.Queue = asyncio.Queue()
     for c in chunks:

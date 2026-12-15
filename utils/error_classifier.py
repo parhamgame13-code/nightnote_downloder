@@ -26,6 +26,13 @@ def classify_download_error(err: Union[Exception, str]) -> Optional[str]:
     یه دلیل دقیق و مشخص برمی‌گردونه. اگه هیچ الگویی تشخیص داده نشه، None
     برمی‌گردونه تا caller از پیام پیش‌فرض خودش استفاده کنه.
     """
+    # --- رد شدن از سقف حجم (حین دانلود متوقف شده) ---
+    # FileTooLarge و مشابهش پیام فارسیِ آماده دارن؛ همونو برگردون تا
+    # caller با پیام کلیِ «لینک منقضی شده» جاش رو نگیره.
+    user_message = getattr(err, "user_message", None)
+    if user_message:
+        return str(user_message)
+
     # --- خطاهای HTTP از httpx (دانلود مستقیم فایل) ---
     if isinstance(err, httpx.HTTPStatusError):
         status = err.response.status_code
@@ -80,6 +87,23 @@ def classify_download_error(err: Union[Exception, str]) -> Optional[str]:
     )
     low = re.sub(r"please report this issue.*$", "", low, flags=re.DOTALL)
     low = re.sub(r"confirm you are on the latest version.*$", "", low, flags=re.DOTALL)
+
+    # yt-dlp با --max-filesize: «File is larger than max-filesize ... Aborting»
+    # و پیام‌های فارسیِ سقف حجم خودمون که به‌صورت متن برگشتن.
+    if (
+        "max-filesize" in low
+        or "larger than max" in low
+        or "file is larger" in low
+        or "سقف مجاز" in text
+    ):
+        if text.strip().startswith("📦") and "سقف مجاز" in text:
+            # پیام خودمونه و سقف توش هست؛ همونو نشون بده (متن ترکیبیِ
+            # yt-dlp + فال‌بک رو کامل برنمی‌گردونیم، پیام تمیز زیر کافیه)
+            return text.strip()
+        return (
+            "📦 حجم فایل از سقف مجاز بیشتر است و دانلود متوقف شد. "
+            "می‌تونی کیفیت پایین‌تری رو امتحان کنی."
+        )
 
     if "sign in to confirm" in low or "confirm you're not a bot" in low:
         return "🤖 سایت درخواست تایید هویت/لاگین کرده (احتمالاً محدودیت ضدربات)."

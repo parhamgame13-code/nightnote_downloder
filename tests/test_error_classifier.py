@@ -115,3 +115,33 @@ def test_unrecognized_text_returns_none_so_caller_falls_back():
 
 def test_case_insensitive_matching():
     assert classify_download_error("VIDEO UNAVAILABLE") is not None
+
+
+# ---------------------------------------------------------------------------
+# سقف حجم: stderr یت-دی‌ال‌پی و FileTooLarge باید پیام واضح بدن
+# ---------------------------------------------------------------------------
+
+def test_ytdlp_max_filesize_stderr_is_clear_too_large():
+    msg = classify_download_error(
+        "ERROR: File is larger than max-filesize (3145728000 bytes > 2097152000 bytes). Aborting."
+    )
+    assert msg is not None and "سقف مجاز" in msg
+
+
+def test_file_too_large_user_message_preserved():
+    from utils.fast_download import FileTooLarge
+
+    err = FileTooLarge(2000 * 1024 * 1024, 3000 * 1024 * 1024)
+    msg = classify_download_error(err)
+    assert msg == err.user_message
+    assert "2000" in msg and "سقف مجاز" in msg
+    # به‌صورت متن خام هم سقفش حفظ می‌شه
+    assert classify_download_error(str(err)) == str(err)
+
+
+def test_composite_too_large_text_gets_clean_message():
+    msg = classify_download_error(
+        "yt-dlp: ERROR something\ntikwm.com: 📦 حجم فایل (3000 مگابایت) از سقف مجاز "
+        "(2000 مگابایت) بیشتر است و دانلود متوقف شد."
+    )
+    assert msg is not None and "سقف مجاز" in msg and "yt-dlp" not in msg

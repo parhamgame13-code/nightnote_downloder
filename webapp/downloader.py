@@ -41,6 +41,10 @@ from db.models import DownloadStatus, FileType
 from db.session import async_session_maker
 from utils.cache_key import get_cache_hash
 from utils.error_classifier import classify_download_error
+from utils.fast_download import (
+    FileTooLarge, download_dir_exceeds, snapshot_file_sizes,
+    ytdlp_max_filesize_args,
+)
 from utils.filename import sanitize_remote_filename
 from utils.link_detector import SiteType
 from utils.url_safety import url_is_safe_to_fetch
@@ -224,19 +228,38 @@ async def probe_remote_size_mb(url: str) -> Optional[float]:
     return None
 
 
+def _file_too_large(max_size_mb: int, max_bytes: int, size_bytes: int) -> FileTooLarge:
+    """خطای سقف حجم؛ تو دانلود چندفایلی سقفِ هر فایل بودجه‌ی باقی‌مانده‌ست،
+    پس پیام باید از مجموع فایل‌ها بگه نه حجم همین یه فایل."""
+    full_cap = max_size_mb * 1024 * 1024
+    if max_bytes < full_cap:
+        return FileTooLarge(
+            max_bytes, size_bytes,
+            user_message=(
+                f"📦 مجموع حجم فایل‌ها از سقف مجاز ({max_size_mb} مگابایت) "
+                "بیشتر شد و دانلود متوقف شد."
+            ),
+        )
+    return FileTooLarge(full_cap, size_bytes)
+
+
 async def _download_generic_file(
     url: str, temp_dir: Path, job_id: int, max_size_mb: int,
-    extra_headers: Optional[dict] = None,
+    extra_headers: Optional[dict] = None, max_bytes: Optional[int] = None,
 ) -> Path:
     """
     دانلود استریمی فایل مستقیم با httpx (الگو: worker/tasks.py).
     ریدایرکت‌ها دستی دنبال و هر hop SSRF-check می‌شه؛ اگه حجم از سقف رد بشه
-    وسط دانلود متوقف می‌شه.
+    وسط دانلود متوقف می‌شه: حجم اعلام‌شده (Content-Length) قبل از نوشتن و
+    بایت‌های واقعی قبل از نوشتن هر چانک چک می‌شن و فایل ناقص پاک می‌شه.
+    max_bytes برای بودجه‌ی باقی‌مانده‌ی دانلودهای چندفایلی (ZIP) هست؛
+    پیش‌فرضش سقف کامل max_size_mb ـه.
     """
     headers = {"User-Agent": _USER_AGENT, "Accept": "*/*"}
     if extra_headers:
         headers.update(extra_headers)
-    max_bytes = max_size_mb * 1024 * 1024
+    if max_bytes is None:
+        max_bytes = max_size_mb * 1024 * 1024
 
     async with httpx.AsyncClient(follow_redirects=False, timeout=60.0, headers=headers) as client:
         current_url = url
@@ -263,41 +286,58 @@ async def _download_generic_file(
                 filename = sanitize_remote_filename(filename) or "downloaded_file"
 
                 file_path = temp_dir / filename
-                total = int(response.headers.get("content-length") or 0)
+                cl = response.headers.get("content-length")
+                total = int(cl) if (cl and cl.isdigit()) else 0
                 if total and total > max_bytes:
-                    raise RuntimeError(
-                        f"حجم فایل ({total / (1024 * 1024):.0f} مگابایت) از سقف مجاز "
-                        f"({max_size_mb} مگابایت) بیشتر است."
-                    )
+                    # قبل از ساختن فایل رد می‌شه؛ فایل قبلیِ هم‌نام دست نمی‌خوره
+                    raise _file_too_large(max_size_mb, max_bytes, total)
                 downloaded = 0
-                with open(file_path, "wb") as f:
-                    async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if downloaded > max_bytes:
-                            raise RuntimeError(
-                                f"حجم فایل از سقف مجاز ({max_size_mb} مگابایت) بیشتر شد."
-                            )
-                        if total:
-                            set_progress(job_id, "downloading", downloaded / total * 100)
-                        else:
-                            set_progress(
-                                job_id, "downloading", None,
-                                f"{downloaded / (1024 * 1024):.1f} مگابایت دانلود شد...",
-                            )
+                try:
+                    with open(file_path, "wb") as f:
+                        async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
+                            if downloaded + len(chunk) > max_bytes:
+                                raise _file_too_large(
+                                    max_size_mb, max_bytes, downloaded + len(chunk)
+                                )
+                            f.write(chunk)
+                            downloaded += len(chunk)
+                            if total:
+                                set_progress(job_id, "downloading", downloaded / total * 100)
+                            else:
+                                set_progress(
+                                    job_id, "downloading", None,
+                                    f"{downloaded / (1024 * 1024):.1f} مگابایت دانلود شد...",
+                                )
+                except FileTooLarge:
+                    file_path.unlink(missing_ok=True)
+                    raise
                 return file_path
     raise RuntimeError("لینک بین بیش از ۱۰ ریدایرکت حرکت کرد (حلقه‌ی ریدایرکت).")
 
 
-async def _download_hls_with_ffmpeg(hls_url: str, temp_dir: Path, filename: str = "video.mp4") -> Optional[Path]:
-    """استریم HLS (.m3u8) رو با ffmpeg به mp4 تبدیل می‌کنه (مثل worker/tasks.py)."""
+async def _download_hls_with_ffmpeg(
+    hls_url: str, temp_dir: Path, filename: str = "video.mp4",
+    max_size_mb: Optional[int] = None,
+) -> Optional[Path]:
+    """استریم HLS (.m3u8) رو با ffmpeg به mp4 تبدیل می‌کنه (مثل worker/tasks.py).
+
+    سقف حجم با -fs خود ffmpeg اعمال می‌شه (یه بایت بیشتر از سقف تا فایل
+    دقیقاً هم‌اندازه‌ی سقف با فایل بریده‌شده اشتباه نشه)؛ اگه خروجی از سقف
+    رد شد فایل ناقص پاک و FileTooLarge پرت می‌شه، نه این‌که ویدیوی
+    بریده‌شده به‌عنوان موفق تحویل داده بشه.
+    """
     if not await url_is_safe_to_fetch(hls_url):
         raise RuntimeError("لینک HLS به یه آدرس داخلی اشاره می‌کنه و رد شد.")
     output_path = temp_dir / filename
+    if max_size_mb is None:
+        max_size_mb = settings.MAX_FILE_SIZE_MB
+    max_bytes = max_size_mb * 1024 * 1024
+    fs_args = ["-fs", str(max_bytes + 1)]
 
     def _run():
         return subprocess.run(
-            ["ffmpeg", "-y", "-i", hls_url, "-c", "copy", "-bsf:a", "aac_adtstoasc", str(output_path)],
+            ["ffmpeg", "-y", "-i", hls_url, "-c", "copy", "-bsf:a", "aac_adtstoasc",
+             *fs_args, str(output_path)],
             capture_output=True, timeout=180,
         )
 
@@ -306,19 +346,38 @@ async def _download_hls_with_ffmpeg(hls_url: str, temp_dir: Path, filename: str 
     except Exception as e:
         logger.error(f"خطا در دانلود HLS با ffmpeg: {e}")
         return None
+    if output_path.exists() and output_path.stat().st_size > max_bytes:
+        size = output_path.stat().st_size
+        output_path.unlink(missing_ok=True)
+        raise FileTooLarge(max_bytes, size)
     if result.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0:
         return output_path
     logger.error(f"دانلود HLS با ffmpeg ناموفق بود: {result.stderr.decode(errors='ignore')[:500]}")
     return None
 
 
-async def _run_ytdlp(cmd: list[str], job_id: int, timeout: int) -> tuple[int, str]:
+async def _run_ytdlp(
+    cmd: list[str], job_id: int, timeout: int, max_size_mb: Optional[int] = None,
+    watch_dir: Optional[Path] = None,
+) -> tuple[int, str]:
     """
     اجرای async yt-dlp با پارس درصد پیشرفت از stdout (الگو:
     worker/tasks.py::_run_ytdlp_with_progress، بدون پیام تلگرام).
     برمی‌گردونه: (returncode, stderr).
+
+    سقف حجم این‌جا متمرکز با --max-filesize به همه‌ی مسیرهای yt-dlp
+    (عمومی، اسپاتیفای، ری‌تلاش‌ها) اضافه می‌شه تا هیچ فراخوانی‌ای جا نمونه؛
+    yt-dlp خودش قبل/حین دانلود متوقف می‌شه و stderrش با error_classifier
+    به پیام واضح «حجم فایل از سقف مجاز بیشتر است» تبدیل می‌شه. نگهبان حجم
+    پوشه‌ی موقت (watch_dir) هم مجموع .partهای ویدیو+صدای ادغامی رو که
+    --max-filesize جدا جدا چک می‌کنه، حین دانلود زیر نظر می‌گیره.
     """
-    full_cmd = [*cmd, "--newline"]
+    if max_size_mb is None:
+        max_size_mb = settings.MAX_FILE_SIZE_MB
+    max_bytes = max_size_mb * 1024 * 1024
+    baseline = snapshot_file_sizes(watch_dir) if watch_dir else {}
+    too_large = {"hit": False}
+    full_cmd = [*cmd, *ytdlp_max_filesize_args(max_size_mb), "--newline"]
     if _STDBUF_PATH:
         full_cmd = [_STDBUF_PATH, "-oL", "-eL", *full_cmd]
     env = {**__import__("os").environ, "PYTHONUNBUFFERED": "1"}
@@ -348,6 +407,18 @@ async def _run_ytdlp(cmd: list[str], job_id: int, timeout: int) -> tuple[int, st
         async for raw_line in proc.stderr:
             stderr_chunks.append(raw_line)
 
+    async def _size_watchdog():
+        while True:
+            await asyncio.sleep(1.0)
+            if watch_dir and download_dir_exceeds(watch_dir, baseline, max_bytes):
+                too_large["hit"] = True
+                logger.warning(
+                    f"job {job_id} (وب): دانلود yt-dlp از سقف حجم ({max_size_mb}MB) رد شد، متوقف شد"
+                )
+                proc.kill()
+                return
+
+    watchdog_task = asyncio.create_task(_size_watchdog())
     try:
         await asyncio.wait_for(
             asyncio.gather(_read_stdout(), _read_stderr(), proc.wait()), timeout=timeout
@@ -357,7 +428,14 @@ async def _run_ytdlp(cmd: list[str], job_id: int, timeout: int) -> tuple[int, st
         await proc.wait()
         stderr_text = b"".join(stderr_chunks).decode(errors="ignore")
         return 1, stderr_text + "\nخطا: دانلود بیش از حد مجاز طول کشید (timeout)"
-    return proc.returncode, b"".join(stderr_chunks).decode(errors="ignore")
+    finally:
+        watchdog_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await watchdog_task
+    stderr_text = b"".join(stderr_chunks).decode(errors="ignore")
+    if too_large["hit"]:
+        return 1, stderr_text + "\nERROR: File is larger than max-filesize. Aborting."
+    return proc.returncode, stderr_text
 
 
 async def _probe_soundcloud_playlist_tracks(url: str) -> Optional[list[str]]:
@@ -427,6 +505,17 @@ async def _prepare_video_note(video_path: Path, temp_dir: Path) -> Optional[Path
     return None
 
 
+def _remaining_bytes(max_size_mb: int, downloaded: list[tuple[str, Path]]) -> int:
+    """بودجه‌ی باقی‌مانده‌ی سقف برای فایل بعدیِ یه دانلود چندفایلی (ZIP).
+
+    خروجی نهایی یه فایل ZIP ـه که سقف روش اعمال می‌شه؛ اگه هر جزء جدا تا
+    سقف کامل دانلود بشه، مجموع می‌تونه چند برابر سقف رو دیسک بشینه و تازه
+    بعد از ZIP شدن رد بشه.
+    """
+    used = sum(p.stat().st_size for _, p in downloaded if p.exists())
+    return max(0, max_size_mb * 1024 * 1024 - used)
+
+
 def _zip_files(files: list[tuple[str, Path]], dest: Path) -> Path:
     """چند فایل رو تو یه ZIP می‌ذاره (کاروسل اینستاگرام، پوشه‌ی Gofile)."""
     with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_STORED) as zf:
@@ -464,7 +553,7 @@ async def _download_pinterest(job: JobSnapshot, temp_dir: Path, job_id: int, max
         raise RuntimeError("مدیایی برای این پین پیدا نشد")
     if pin_media.is_hls:
         set_progress(job_id, "downloading", None, "در حال دانلود ویدیوی Story Pin...")
-        file_path = await _download_hls_with_ffmpeg(pin_media.url, temp_dir)
+        file_path = await _download_hls_with_ffmpeg(pin_media.url, temp_dir, max_size_mb=max_size_mb)
         if not file_path:
             raise RuntimeError("دانلود ویدیوی HLS پینترست ناموفق بود")
     else:
@@ -490,7 +579,10 @@ async def _download_instagram_photo(job: JobSnapshot, temp_dir: Path, job_id: in
     downloaded: list[tuple[str, Path]] = []
     for idx, item in enumerate(ig_post.items[:10]):
         try:
-            sub_path = await _download_generic_file(item.url, temp_dir, job_id, max_size_mb)
+            sub_path = await _download_generic_file(
+                item.url, temp_dir, job_id, max_size_mb,
+                max_bytes=_remaining_bytes(max_size_mb, downloaded),
+            )
             if not sub_path.suffix:
                 ext = ".mp4" if item.type == "video" else ".jpg"
                 renamed = sub_path.with_name(f"{sub_path.stem}_{idx}{ext}")
@@ -503,7 +595,10 @@ async def _download_instagram_photo(job: JobSnapshot, temp_dir: Path, job_id: in
         raise RuntimeError("هیچ‌کدوم از آیتم‌های پست دانلود نشدن")
     if ig_post.music_url:
         try:
-            music_path = await _download_generic_file(ig_post.music_url, temp_dir, job_id, max_size_mb)
+            music_path = await _download_generic_file(
+                ig_post.music_url, temp_dir, job_id, max_size_mb,
+                max_bytes=_remaining_bytes(max_size_mb, downloaded),
+            )
             downloaded.append((f"music_{music_path.name}", music_path))
         except Exception as e:
             logger.warning(f"دانلود موزیک پس‌زمینه‌ی اینستاگرام (وب) ناموفق بود: {e}")
@@ -558,7 +653,9 @@ async def _download_document(job: JobSnapshot, temp_dir: Path, job_id: int, max_
             parts: list[tuple[str, Path]] = []
             for gf in gf_files:
                 part = await _download_generic_file(
-                    gf.download_url, temp_dir, job_id, max_size_mb, extra_headers=gf.extra_headers
+                    gf.download_url, temp_dir, job_id, max_size_mb,
+                    extra_headers=gf.extra_headers,
+                    max_bytes=_remaining_bytes(max_size_mb, parts),
                 )
                 parts.append((sanitize_remote_filename(gf.title) or part.name, part))
             zip_path = temp_dir / "gofile_files.zip"
@@ -586,7 +683,9 @@ async def _download_document(job: JobSnapshot, temp_dir: Path, job_id: int, max_
         extra_headers = download_headers(st_video)
     elif site == SiteType.MEGA.value:
         set_progress(job_id, "downloading", None, "در حال دانلود و رمزگشایی از MEGA...")
-        mega_info = await download_mega_file(job.url, str(temp_dir))
+        mega_info = await download_mega_file(
+            job.url, str(temp_dir), max_bytes=max_size_mb * 1024 * 1024
+        )
         if not mega_info:
             raise RuntimeError("دانلود از MEGA ناموفق بود (لینک نامعتبره یا mega.py نصب نیست)")
         file_path = Path(mega_info.download_url)
@@ -602,7 +701,8 @@ async def _download_document(job: JobSnapshot, temp_dir: Path, job_id: int, max_
 
 
 async def _youtube_403_retries(
-    cmd: list[str], job_id: int, stderr_text: str
+    cmd: list[str], job_id: int, stderr_text: str, max_size_mb: Optional[int] = None,
+    watch_dir: Optional[Path] = None,
 ) -> tuple[int, str]:
     """زنجیره‌ی player_client جایگزین بعد از 403 یوتیوب (مثل worker/tasks.py)."""
     returncode, stderr = 1, stderr_text
@@ -613,7 +713,9 @@ async def _youtube_403_retries(
         if settings.YOUTUBE_COOKIE_FILE:
             retry_args += ["--cookies", settings.YOUTUBE_COOKIE_FILE]
         retry_cmd = cmd[:-1] + retry_args + [cmd[-1]]
-        returncode, stderr = await _run_ytdlp(retry_cmd, job_id, settings.DOWNLOAD_TIMEOUT)
+        returncode, stderr = await _run_ytdlp(
+            retry_cmd, job_id, settings.DOWNLOAD_TIMEOUT, max_size_mb, watch_dir
+        )
         if returncode == 0:
             break
     return returncode, stderr
@@ -642,14 +744,14 @@ async def _download_spotify_track(
         "-x", "--audio-format", "mp3", "--audio-quality", "0",
         "-o", outtmpl, "--no-playlist",
     ]
-    returncode, stderr_text = await _run_ytdlp(cmd, job_id, settings.DOWNLOAD_TIMEOUT)
+    returncode, stderr_text = await _run_ytdlp(cmd, job_id, settings.DOWNLOAD_TIMEOUT, max_size_mb, temp_dir)
     if returncode != 0 and "403" in (stderr_text or ""):
-        returncode, stderr_text = await _youtube_403_retries(cmd, job_id, stderr_text)
+        returncode, stderr_text = await _youtube_403_retries(cmd, job_id, stderr_text, max_size_mb, temp_dir)
     if returncode != 0:
         logger.warning(f"job {job_id} (وب): جست‌وجوی یوتیوب ناموفق بود، تلاش با ساندکلاود...")
         set_progress(job_id, "retrying", 0, "یوتیوب جواب نداد، امتحان با ساندکلاود...")
         sc_cmd = [cmd[0], f"scsearch1:{search_query} audio"] + cmd[2:]
-        returncode, stderr_text = await _run_ytdlp(sc_cmd, job_id, settings.DOWNLOAD_TIMEOUT)
+        returncode, stderr_text = await _run_ytdlp(sc_cmd, job_id, settings.DOWNLOAD_TIMEOUT, max_size_mb, temp_dir)
 
     preview_suffix = None
     if returncode != 0 and track.preview_url:
@@ -749,7 +851,7 @@ async def _download_ytdlp_generic(
             *_impersonate_args(job.url), job.url,
         ]
 
-    returncode, stderr_text = await _run_ytdlp(cmd, job_id, settings.DOWNLOAD_TIMEOUT)
+    returncode, stderr_text = await _run_ytdlp(cmd, job_id, settings.DOWNLOAD_TIMEOUT, max_size_mb, temp_dir)
 
     # فال‌بک best وقتی فرمت انتخابی در دسترس نیست
     if (
@@ -767,7 +869,9 @@ async def _download_ytdlp_generic(
             "-o", outtmpl, "--no-playlist",
             *_impersonate_args(job.url), job.url,
         ]
-        returncode, stderr_text = await _run_ytdlp(fallback_cmd, job_id, settings.DOWNLOAD_TIMEOUT)
+        returncode, stderr_text = await _run_ytdlp(
+            fallback_cmd, job_id, settings.DOWNLOAD_TIMEOUT, max_size_mb, temp_dir
+        )
 
     # تلاش دوم با کوکی اینستاگرام (فقط وقتی علامت لاگین/ریت‌لیمیت هست)
     if (
@@ -784,11 +888,13 @@ async def _download_ytdlp_generic(
     ):
         logger.warning(f"job {job_id} (وب): yt-dlp بدون کوکی fail شد، تلاش با کوکی اینستاگرام")
         retry_cmd = cmd[:-1] + [*instagram_cookie_args, cmd[-1]]
-        returncode, stderr_text = await _run_ytdlp(retry_cmd, job_id, settings.DOWNLOAD_TIMEOUT)
+        returncode, stderr_text = await _run_ytdlp(
+            retry_cmd, job_id, settings.DOWNLOAD_TIMEOUT, max_size_mb, temp_dir
+        )
 
     # زنجیره‌ی player_client یوتیوب بعد از 403
     if returncode != 0 and _is_youtube_url(job.url) and "403" in (stderr_text or ""):
-        returncode, stderr_text = await _youtube_403_retries(cmd, job_id, stderr_text)
+        returncode, stderr_text = await _youtube_403_retries(cmd, job_id, stderr_text, max_size_mb, temp_dir)
 
     # فال‌بک تیک‌تاک از طریق tikwm.com وقتی اکسترکتور وب yt-dlp fail می‌شه
     if returncode != 0 and job.detected_site == SiteType.TIKTOK.value:
