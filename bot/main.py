@@ -1975,7 +1975,7 @@ def _premium_emoji_panel_content(active: bool, registered: dict, total: int = 0)
         "هر ایموجی که اینجا ثبت کنی، همه‌جای ربات (متن‌ها + دکمه‌ها) که همون "
         "کاراکتر توشه، خودکار پریمیوم می‌شه — نیازی به تغییر متن‌ها نیست.\n",
         "⚠️ فقط وقتی کار می‌کنه که خودِ اکانتی که ربات رو ساخته پریمیوم داشته باشه.\n",
-        f"📦 نگاشت پیش‌فرض داخل کد (Vector Icons + Pencil Emoji + News Emoji): {total} ایموجی. "
+        f"📦 نگاشت پیش‌فرض داخل کد (Vector Icons + Pencil Emoji + News Emoji + TG Mac Icons): {total} ایموجی. "
         "ثبت‌های دستی پایین روی پیش‌فرض‌ها override می‌شن.\n",
     ]
     rows = []

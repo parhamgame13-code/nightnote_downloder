@@ -15,10 +15,11 @@
 شود یا نه — پیش‌فرض روشن. وقتی خاموشه، همه‌جا دقیقاً همون کاراکتر
 یونیکدِ اصلی (fallback) نشون داده می‌شه.
 
-نگاشت پیش‌فرض از utils/premium_emoji_defaults.json میاد و فقط از سه
+نگاشت پیش‌فرض از utils/premium_emoji_defaults.json میاد و فقط از چهار
 پکیه که پرهام انتخاب کرده، به همین ترتیب اولویت: Vector Icons
 (t.me/addemoji/vector_icons_by_fStikBot)، Pencil Emoji
-(t.me/addemoji/PencilEmoji) و News Emoji (t.me/addemoji/NewsEmoji).
+(t.me/addemoji/PencilEmoji)، News Emoji (t.me/addemoji/NewsEmoji) و
+TG iOS & macOS Icons (t.me/addemoji/tgmacicons).
 کاراکترهایی که توی هیچ‌کدوم نیستن به نزدیک‌ترین ایموجی همون پک‌ها
 نگاشت شدن (مثلاً 🖼←🎥، 🔁←🔄). ثبت‌های پنل /emoji (دیتابیس) روی پیش‌فرض‌ها override می‌شن؛ قبلاً
 فقط همون ثبت‌های دستی بودن و چون عملاً فقط یه ایموجی ثبت شده بود، ربات
