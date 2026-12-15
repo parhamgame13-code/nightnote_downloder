@@ -2778,10 +2778,19 @@ def download_file(self, job_id: int, quality: str = "best"):
                         # --convert-thumbnail jpg چون بعضی سایت‌ها (از جمله خودِ
                         # یوتیوب) تامبنیل رو webp می‌دن که جاسازیش تو ID3 همیشه
                         # پشتیبانی نمی‌شه؛ jpg سازگاری کامل داره.
+                        # ساندکلاود/بندکمپ/میکس‌کلاد: خودِ استریم اصلی سایت بدون تبدیل
+                        # (AAC→m4a، MP3→mp3 فقط remux)؛ فقط فرمت‌های دیگه (opus/...) mp3
+                        # می‌شن. قبلاً AAC ۳۲ مگی یه میکس یه‌ساعته ۴ دقیقه re-encode
+                        # می‌شد و ۱۰۹ مگ mp3 تحویل می‌داد (کیفیت پایین‌تر از اصل).
+                        _src_direct = job.detected_site in (
+                            SiteType.SOUNDCLOUD.value, SiteType.BANDCAMP.value, SiteType.MIXCLOUD.value,
+                        )
+                        _afmt = (['-f', 'ba[ext=m4a]/ba[ext=mp3]/ba/b', '--audio-format', 'm4a>m4a/mp3>mp3/mp3']
+                                 if _src_direct else ['--audio-format', 'mp3'])
                         cmd = [
                             *YTDLP_CMD,
                             '-x',
-                            '--audio-format', 'mp3',
+                            *_afmt,
                             '--audio-quality', '0',
                             '--embed-thumbnail',
                             '--convert-thumbnail', 'jpg',
@@ -3140,46 +3149,55 @@ def download_file(self, job_id: int, quality: str = "best"):
                                     ),
                                     force=True,
                                 )
-                                title_cmd = [
-                                    *YTDLP_CMD, '--print', '%(title)s %(uploader)s',
-                                    '--skip-download', job.url,
-                                ]
-                                title_proc = await asyncio.create_subprocess_exec(
-                                    *title_cmd,
-                                    stdout=asyncio.subprocess.PIPE,
-                                    stderr=asyncio.subprocess.PIPE,
-                                )
-                                title_stdout, _ = await asyncio.wait_for(
-                                    title_proc.communicate(), timeout=30
-                                )
-                                search_query = (
-                                    title_stdout.decode(errors="ignore").strip().splitlines()[0]
-                                    if title_stdout else None
-                                )
+                                # متادیتا از oEmbed رسمی ساندکلاود (yt-dlp برای ترک DRM
+                                # حتی عنوان هم نمی‌ده)؛ DRM دور زده نمی‌شه، صدا از یوتیوب
+                                from utils import music_sources as _ms
+                                sc_info = await _ms.soundcloud_info(job.url)
+                                search_query = _ms.search_query(sc_info) if sc_info else None
 
                                 if search_query:
                                     outtmpl_sc = str(temp_dir / '%(title)s.%(ext)s')
-                                    sc_cmd = [
-                                        *YTDLP_CMD, f'ytsearch1:{search_query} audio',
-                                        '-x', '--audio-format', 'mp3', '--audio-quality', '0',
-                                        '-o', outtmpl_sc, '--no-playlist',
-                                    ]
-                                    sc_returncode, sc_stderr = await _run_ytdlp_with_progress(
-                                        sc_cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details, max_size_mb=max_size_mb,
-                                watch_dir=temp_dir
-                                    )
+                                    _bad_sc = [w for w in ("slow", "reverb", "sped", "speed", "8d", "nightcore",
+                                                           "remix", "cover", "karaoke", "instrumental")
+                                               if w not in sc_info.title.lower()]
+                                    _mf_sc = "title !~= '(?i)(" + "|".join(_bad_sc) + ")'"
+                                    sc_returncode, sc_stderr = 1, ""
+                                    for _args in (["--match-filter", _mf_sc], []):
+                                        sc_cmd = [
+                                            *YTDLP_CMD, f'ytsearch5:{search_query} audio', *_args,
+                                            '--max-downloads', '1',
+                                            '-x', '--audio-format', 'mp3', '--audio-quality', '0',
+                                            '-o', outtmpl_sc, '--no-playlist',
+                                        ]
+                                        sc_returncode, sc_stderr = await _run_ytdlp_with_progress(
+                                            sc_cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details,
+                                            max_size_mb=max_size_mb, watch_dir=temp_dir
+                                        )
+                                        if sc_returncode == 101:
+                                            sc_returncode = 0
+                                        if sc_returncode == 0 and any(temp_dir.glob("*.mp3")):
+                                            break
+                                        sc_returncode = sc_returncode or 1
                                     if sc_returncode == 0:
                                         mp3_candidates = sorted(
                                             temp_dir.glob("*.mp3"), key=lambda p: p.stat().st_mtime, reverse=True
                                         )
                                         if mp3_candidates:
                                             soundcloud_fallback_ok = True
-                                            download_method = "soundcloud-youtube-fallback"
-                                            if not job.title:
-                                                await DownloadJobCRUD.update_status(
-                                                    session, job_id, DownloadStatus.DOWNLOADING,
-                                                    title=search_query,
+                                            download_method = "soundcloud-drm-youtube-match"
+                                            try:
+                                                await _ms.tag_audio(
+                                                    mp3_candidates[0], sc_info.title, sc_info.artist,
+                                                    None, sc_info.cover_url,
                                                 )
+                                            except Exception as _te:
+                                                logger.warning(f"تگ فایل ساندکلاود job {job_id}: {_te}")
+                                            await DownloadJobCRUD.update_status(
+                                                session, job_id, DownloadStatus.DOWNLOADING,
+                                                title=sc_info.title, artist=sc_info.artist,
+                                                thumbnail_url=sc_info.cover_url,
+                                                duration=_audio_duration(mp3_candidates[0]),
+                                            )
                                         else:
                                             soundcloud_fallback_detail = "دانلود از یوتیوب تموم شد ولی فایلی پیدا نشد"
                                     else:

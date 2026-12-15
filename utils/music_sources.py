@@ -530,9 +530,36 @@ async def _anghami_list(url: str, steel_key: Optional[str]) -> list[str]:
 
 # ---------------------------------------------------------------- Castbox
 
+# صفحه‌ی کانال/شو: فقط چند قسمت آخر (هر قسمت پادکست ده‌ها مگه؛ کل آرشیو
+# چت رو پر می‌کرد). جدیدترین اول، همون ترتیب صفحه‌ی خودِ کست‌باکس.
+CASTBOX_CHANNEL_MAX_EPISODES = 5
+
+
+def _castbox_cid(url: str) -> Optional[str]:
+    """شناسه‌ی کانال از /va/<cid>، /ch/<cid> یا /channel/...-id<cid> (نه لینک قسمت)."""
+    u = unquote(url)
+    if re.search(r"-id\d+-id\d+", u) or re.search(r"/(?:vb|ep|episode)/", u):
+        return None
+    m = (re.search(r"/(?:va|ch)/(\d+)", u) or re.search(r"/channel/(?:[^/?#]*-)?id(\d+)", u)
+         or re.search(r"[?&]cid=(\d+)", u))
+    return m.group(1) if m else None
+
+
+async def _castbox_channel_list(url: str) -> list[str]:
+    cid = _castbox_cid(url)
+    if not cid:
+        return []
+    r = await _get(f"https://castbox.fm/channel/id{cid}")
+    if r is None or r.status_code != 200:
+        return []
+    eids = list(dict.fromkeys(re.findall(rf"id{cid}-id(\d+)", r.text)))
+    return [f"https://castbox.fm/vb/{e}" for e in eids[:CASTBOX_CHANNEL_MAX_EPISODES]]
+
+
 def _castbox_eid(url: str) -> Optional[str]:
     u = unquote(url)
-    m = re.search(r"-id\d+-id(\d+)", u) or re.search(r"/v[bc]?/(\d+)", u) or re.search(r"[?&]eid=(\d+)", u)
+    m = (re.search(r"-id\d+-id(\d+)", u) or re.search(r"/(?:vb|ep)/(\d+)", u)
+         or re.search(r"[?&]eid=(\d+)", u))
     if m:
         return m.group(1)
     return None
@@ -688,6 +715,29 @@ async def _rj_list(url: str) -> list[str]:
     return list(out)
 
 
+# ---------------------------------------------------------------- SoundCloud (DRM)
+# ترک‌های لیبل‌های بزرگ رو ساندکلاود فقط رمزگذاری‌شده (DRM) پخش می‌کنه؛ DRM دور زده
+# نمی‌شه - فقط متادیتا از oEmbed رسمی (که برای این ترک‌ها هم جواب می‌ده) و صدا با
+# جست‌وجوی یوتیوب. ترک‌های عادی همچنان مستقیم از خودِ ساندکلاود (yt-dlp) میان.
+
+async def soundcloud_info(url: str) -> Optional[AudioInfo]:
+    u = url
+    if parse_host(u) and host_matches_domain(parse_host(u), "on.soundcloud.com"):
+        r = await _get(u)
+        u = getattr(r, "final_url", u) if r is not None else u
+    u = u.split("?")[0].split("#")[0]
+    u = re.sub(r"^https?://api-v2\.soundcloud\.com/", "https://api.soundcloud.com/", u)
+    from urllib.parse import quote
+    d = await _get_json(f"https://soundcloud.com/oembed?format=json&url={quote(u, safe='')}")
+    if not d or not d.get("title"):
+        return None
+    title, artist = d["title"], d.get("author_name")
+    if artist and title.endswith(f" by {artist}"):
+        title = title[: -len(f" by {artist}")]
+    cover = d.get("thumbnail_url")
+    return AudioInfo(title=title.strip(), artist=artist, cover_url=cover, source_url=u)
+
+
 # ---------------------------------------------------------------- API عمومی
 
 async def canonicalize(site: str, url: str) -> str:
@@ -724,6 +774,8 @@ def is_collection(site: str, url: str) -> bool:
     if site == "radiojavan":
         ref = _rj_ref(url)
         return bool(ref and ref[0] in ("album", "playlist"))
+    if site == "castbox":
+        return _castbox_cid(url) is not None
     return False
 
 
@@ -742,6 +794,8 @@ async def list_collection(site: str, url: str, steel_key: Optional[str] = None) 
             return await _anghami_list(url, steel_key)
         if site == "radiojavan":
             return await _rj_list(url)
+        if site == "castbox":
+            return await _castbox_channel_list(url)
     except Exception as e:
         logger.warning(f"لیست ترک‌های {site} برای {url[:80]} ناموفق: {e}")
     return []

@@ -275,3 +275,38 @@ def test_audiomack_direct_stream(monkeypatch):
 def test_drm_sites_stay_catalog():
     for site in ("apple_music", "deezer", "tidal", "anghami"):
         assert site in ms.CATALOG_SITES and site not in ms.DIRECT_SITES
+
+
+def test_castbox_share_links_and_channel(monkeypatch):
+    assert ms._castbox_eid("https://castbox.fm/vb/1032791615") == "1032791615"
+    assert ms._castbox_cid("https://castbox.fm/va/2480138") == "2480138"
+    assert ms._castbox_cid("https://castbox.fm/channel/Foo-id2480138") == "2480138"
+    assert ms._castbox_cid("https://castbox.fm/vb/1032791615") is None
+    assert ms.is_collection("castbox", "https://castbox.fm/va/2480138")
+    assert not ms.is_collection("castbox", "https://castbox.fm/vb/1032791615")
+
+    class R:
+        status_code = 200
+        text = " ".join(f'href="/episode/x-id2480138-id{i}"' for i in (9, 9, 8, 7, 6, 5, 4, 3))
+
+    async def fake(url, **kw):
+        assert url == "https://castbox.fm/channel/id2480138"
+        return R()
+
+    monkeypatch.setattr(ms, "_get", fake)
+    urls = run(ms.list_collection("castbox", "https://castbox.fm/va/2480138"))
+    assert urls == [f"https://castbox.fm/vb/{i}" for i in (9, 8, 7, 6, 5)]  # جدیدترین ۵ تا
+
+
+def test_soundcloud_drm_metadata_from_oembed(monkeypatch):
+    seen = []
+
+    async def fake(url, **kw):
+        seen.append(url)
+        return {"title": "Some of Your Love by partyomo", "author_name": "partyomo",
+                "thumbnail_url": "https://i1.sndcdn.com/a-t500x500.jpg"}
+
+    monkeypatch.setattr(ms, "_get_json", fake)
+    i = run(ms.soundcloud_info("https://api-v2.soundcloud.com/tracks/2384598960"))
+    assert (i.title, i.artist) == ("Some of Your Love", "partyomo")
+    assert "api.soundcloud.com%2Ftracks%2F2384598960" in seen[0]
