@@ -35,7 +35,9 @@ from utils.adult_sites import ADULT_ENABLED_KEY, ADULT_SITE_NAMES, adult_gate, i
 from utils.force_join import (
     FORCE_JOIN_ENABLED_KEY, is_not_joined, is_private_invite, join_button_label, parse_channel_spec,
 )
-from utils.limits import DAILY_LIMIT_KEY, MAINTENANCE_KEY, get_daily_limit, is_over_daily_limit, parse_limit
+from utils.limits import (
+    DAILY_LIMIT_KEY, MAINTENANCE_KEY, RateLimiter, get_daily_limit, is_over_daily_limit, parse_limit,
+)
 from utils.button_style import ButtonStyleFallbackMiddleware
 from utils.telegram_html import truncate_html
 from utils.texts import EDITABLE_TEXTS, get_text
@@ -63,6 +65,102 @@ bot.session.middleware(PremiumEmojiRequestMiddleware())
 # دکمه‌های رنگی (style): اگه Bot API ردشون کرد، خودکار بدون رنگ دوباره فرستاده می‌شه
 bot.session.middleware(ButtonStyleFallbackMiddleware())
 dp = Dispatcher()
+
+# ---------------------------------------------------------------------------
+# حالت‌های انتظار (pending): هر state به (کاربر، چت) بسته‌ست و بعد از
+# _PENDING_TTL ثانیه منقضی می‌شه. قبلاً فقط به کاربر بسته بود و هیچ‌وقت
+# منقضی نمی‌شد: مثلاً دکمه‌ی پشتیبانی تو پیوی زده می‌شد و لینکی که ساعت‌ها
+# بعد تو یه گروه فرستاده می‌شد به‌عنوان پیام پشتیبانی می‌رفت برای ادمین‌ها.
+# ---------------------------------------------------------------------------
+_PENDING_TTL = 600.0  # ۱۰ دقیقه
+_PENDING_MISSING = object()
+
+
+class _PendingMap:
+    """نگهدارنده‌ی state انتظار: user_id -> (chat_id, expiry, value).
+
+    chat_id=None یعنی «هر چتی» (فقط برای سازگاری با تست‌ها که مستقیم
+    ``_pending_cookies[uid] = path`` می‌نویسن؛ کد تولیدی همیشه chat_id
+    واقعی می‌ده). پیام تو چت دیگه state رو مصرف نمی‌کنه و پاکش هم نمی‌کنه
+    (کاربر می‌تونه برگرده به همون چت)، ولی بعد از TTL خودبه‌خود می‌میره.
+    """
+
+    def __init__(self, ttl: float = _PENDING_TTL):
+        self._ttl = ttl
+        self._data: dict = {}
+
+    def set(self, user_id: int, chat_id, value=True):
+        import time as _time
+
+        now = _time.monotonic()
+        # هرس منقضی‌ها موقع نوشتن - دیکشنری‌ها کوچیکن، هزینه‌ای نداره
+        self._data = {k: v for k, v in self._data.items() if v[1] > now}
+        self._data[user_id] = (chat_id, now + self._ttl, value)
+        return value
+
+    def _entry(self, user_id: int):
+        import time as _time
+
+        entry = self._data.get(user_id)
+        if entry is None:
+            return None
+        if entry[1] <= _time.monotonic():
+            self._data.pop(user_id, None)
+            return None
+        return entry
+
+    def get(self, user_id: int, chat_id=None, default=None):
+        entry = self._entry(user_id)
+        if entry is None:
+            return default
+        if chat_id is not None and entry[0] is not None and entry[0] != chat_id:
+            return default
+        return entry[2]
+
+    def has(self, user_id: int, chat_id=None) -> bool:
+        return self.get(user_id, chat_id, _PENDING_MISSING) is not _PENDING_MISSING
+
+    def pop(self, user_id: int, chat_id=None, default=None):
+        value = self.get(user_id, chat_id, _PENDING_MISSING)
+        if value is _PENDING_MISSING:
+            return default
+        self._data.pop(user_id, None)
+        return value
+
+    def discard(self, user_id: int) -> None:
+        self._data.pop(user_id, None)
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def __contains__(self, user_id: int) -> bool:
+        return self._entry(user_id) is not None
+
+    def __setitem__(self, user_id: int, value) -> None:
+        self.set(user_id, None, value)
+
+    def __getitem__(self, user_id: int):
+        value = self.get(user_id, None, _PENDING_MISSING)
+        if value is _PENDING_MISSING:
+            raise KeyError(user_id)
+        return value
+
+    def __delitem__(self, user_id: int) -> None:
+        del self._data[user_id]
+
+
+# قفل سهمیه: چک سقف روزانه + ساخت ردیف job (رزرو) باید اتمیک باشه، وگرنه
+# چند لینک همزمان همه از چک رد می‌شن قبل از این‌که هیچ‌کدوم job بسازه.
+# فقط دور عملیات سریع دیتابیس گرفته می‌شه (نه استخراج metadata/ارسال).
+_quota_lock = asyncio.Lock()
+
+# throttle شروع دانلود/تلاش‌دوباره برای هر کاربر: ۵ تا در ۱۰ ثانیه
+_download_throttle = RateLimiter(max_events=5, window_seconds=10.0)
+
+# سقف تلاش‌دوباره‌ی دستی برای هر job: job ناموفق از شمارش روزانه حذف
+# می‌شه (بازپرداخت سهمیه)، پس بدون این سقف حلقه‌ی retry بی‌نهایت بود.
+_MAX_MANUAL_RETRIES = 3
+_retry_attempts: dict[int, int] = {}
 
 
 class _CallbackAnswerSafetyMiddleware(BaseMiddleware):
@@ -130,7 +228,17 @@ class _CommandReactionMiddleware(BaseMiddleware):
 dp.message.outer_middleware(_CommandReactionMiddleware())
 
 
-async def _find_unjoined_channels(user_id: int) -> list:
+# کش وضعیت عضویت: (channel_id, user_id) -> (expiry_monotonic, status|None)
+# None یعنی چک خطا داده (بات ادمین کانال نیست) و کانال کسی رو قفل نمی‌کنه.
+# کانفیگ (روشن/خاموش + لیست کانال‌ها) هر بار تازه از دیتابیس خونده می‌شه،
+# فقط فراخوانی get_chat_member تلگرام کش می‌شه - قبلاً برای *هر* پیام و
+# *هر* کلیک دکمه یه درخواست تلگرام زده می‌شد. دکمه‌ی «عضو شدم» با
+# force_refresh کش رو دور می‌زنه تا عضویت تازه بلافاصله دیده بشه.
+_member_status_cache: dict = {}
+_MEMBER_CACHE_TTL = 60.0
+
+
+async def _find_unjoined_channels(user_id: int, *, force_refresh: bool = False) -> list:
     """کانال‌های اجباری که کاربر هنوز عضوشون نیست رو برمی‌گردونه (خالی = همه‌جا عضوه)"""
     if _is_admin(user_id):
         return []  # ادمین‌ها هیچ‌وقت قفل نمی‌شن
@@ -143,16 +251,31 @@ async def _find_unjoined_channels(user_id: int) -> list:
     if not channels:
         return []
 
+    import time as _time
+
+    now = _time.monotonic()
+    if len(_member_status_cache) > 10000:
+        for key in [k for k, v in _member_status_cache.items() if v[0] <= now]:
+            _member_status_cache.pop(key, None)
+
     not_joined = []
     for ch in channels:
-        try:
-            member = await bot.get_chat_member(ch["id"], user_id)
-            if is_not_joined(member.status):
-                not_joined.append(ch)
-        except Exception as e:
-            # بات ادمین کانال نیست / کانال حذف شده: کاربرها رو بی‌دلیل قفل نمی‌کنیم
-            # (قبلاً به نفع سخت‌گیری «عضو نیست» می‌گرفت و کل بات برای همه قفل می‌شد)
-            logger.warning(f"چک عضویت کانال {ch.get('id')} ناموفق بود (شاید بات ادمین کانال نیست) - رد شد: {e}")
+        cache_key = (str(ch["id"]), user_id)
+        cached = _member_status_cache.get(cache_key)
+        if not force_refresh and cached and cached[0] > now:
+            status = cached[1]
+        else:
+            try:
+                member = await bot.get_chat_member(ch["id"], user_id)
+                status = member.status
+            except Exception as e:
+                # بات ادمین کانال نیست / کانال حذف شده: کاربرها رو بی‌دلیل قفل نمی‌کنیم
+                # (قبلاً به نفع سخت‌گیری «عضو نیست» می‌گرفت و کل بات برای همه قفل می‌شد)
+                logger.warning(f"چک عضویت کانال {ch.get('id')} ناموفق بود (شاید بات ادمین کانال نیست) - رد شد: {e}")
+                status = None
+            _member_status_cache[cache_key] = (now + _MEMBER_CACHE_TTL, status)
+        if status is not None and is_not_joined(status):
+            not_joined.append(ch)
     return not_joined
 
 
@@ -267,7 +390,8 @@ dp.callback_query.outer_middleware(_ForceJoinCallbackMiddleware())
 
 @dp.callback_query(F.data == "checkjoin")
 async def checkjoin_callback(callback: CallbackQuery):
-    not_joined = await _find_unjoined_channels(callback.from_user.id)
+    # کاربر تازه عضو شده؛ کش عضویت رو دور بزن وگرنه تا ۶۰ ثانیه «عضو نیستی» می‌بینه
+    not_joined = await _find_unjoined_channels(callback.from_user.id, force_refresh=True)
     if not_joined:
         await callback.answer("هنوز عضو همه‌ی کانال‌ها نشدی!", show_alert=True)
         return
@@ -285,7 +409,7 @@ async def checkjoin_callback(callback: CallbackQuery):
 @dp.message(Command("forcejoin"))
 async def forcejoin_panel_handler(message: types.Message):
     """پنل مدیریت عضویت اجباری - فقط ادمین"""
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
 
     text, keyboard = await _forcejoin_panel_content()
@@ -333,8 +457,7 @@ async def _forcejoin_panel_content() -> tuple[str, InlineKeyboardMarkup]:
 
 @dp.callback_query(F.data == "fj_toggle")
 async def fj_toggle_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
     from db.session import async_session_maker
     from db.crud import BotConfigCRUD
@@ -352,11 +475,10 @@ async def fj_toggle_callback(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "fj_add")
 async def fj_add_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
     await callback.answer()
-    _pending_forcejoin.add(callback.from_user.id)
+    _pending_forcejoin.set(callback.from_user.id, callback.message.chat.id)
     await callback.message.answer(
         "یه پیام از همون کانال رو <b>فوروارد کن</b> به اینجا (ساده‌ترین راه)، "
         "یا مستقیم @یوزرنیم کانال رو بفرست.\n\n"
@@ -367,8 +489,7 @@ async def fj_add_callback(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("fj_remove:"))
 async def fj_remove_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
     idx = int(callback.data.split(":", 1)[1])
     from db.session import async_session_maker
@@ -396,7 +517,7 @@ async def selfdestruct_panel_handler(message: types.Message):
     رو یوتیوب/اینستا/تیک‌تاک/آهنگ و بقیه‌ی سایت‌های عادی هیچ تاثیری نداره،
     چون فقط دامنه‌هایی که اینجا صریحاً اضافه بشن رو شامل می‌شه.
     """
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
 
     from db.session import async_session_maker
@@ -427,11 +548,10 @@ async def selfdestruct_panel_handler(message: types.Message):
 
 @dp.callback_query(F.data == "sd_add")
 async def sd_add_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
     await callback.answer()
-    _pending_selfdestruct[callback.from_user.id] = "await_domain"
+    _pending_selfdestruct.set(callback.from_user.id, callback.message.chat.id, "await_domain")
     await callback.message.answer(
         "دامنه رو بدون http/www بفرست (مثلاً <code>example.com</code>).\n"
         "زیردامنه‌هاش هم خودکار شامل می‌شن.\n\n"
@@ -441,11 +561,10 @@ async def sd_add_callback(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "sd_time")
 async def sd_time_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
     await callback.answer()
-    _pending_selfdestruct[callback.from_user.id] = "await_seconds"
+    _pending_selfdestruct.set(callback.from_user.id, callback.message.chat.id, "await_seconds")
     await callback.message.answer(
         "چند ثانیه بعد از ارسال، فایل پاک بشه؟ فقط عدد بفرست (مثلاً <code>90</code> برای ۱.۵ دقیقه).\n\n"
         "برای لغو: /cancel"
@@ -454,8 +573,7 @@ async def sd_time_callback(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("sd_remove:"))
 async def sd_remove_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
     idx = int(callback.data.split(":", 1)[1])
     from db.session import async_session_maker
@@ -477,20 +595,20 @@ async def sd_remove_callback(callback: CallbackQuery):
 
 
 # admin_telegram_id -> در حال ویرایش کدوم متنه (فقط تو حافظه، نیازی به پایداری نداره)
-_pending_text_edit: dict[int, str] = {}
+_pending_text_edit = _PendingMap()
 
 # کاربرهایی که روی دکمه‌ی «پشتیبانی» زدن و منتظریم پیامشون رو بفرستن
-_pending_support: set[int] = set()
+_pending_support = _PendingMap()
 
 # کاربرهایی که /set_thumb زدن (یا دکمه‌ش رو) و منتظریم عکس thumbnail رو بفرستن
-_pending_thumb: set[int] = set()
+_pending_thumb = _PendingMap()
 
 # کاربرهایی که منتظریم شهر/timezone خودشون رو تایپ کنن
-_pending_timezone: set[int] = set()
+_pending_timezone = _PendingMap()
 
 # ادمین‌هایی که /broadcast زدن و منتظریم متن پیام همگانی رو بفرستن
 # مقدار: {"html_text": ...} - بعد از دریافت متن، منتظر انتخاب target می‌مونیم
-_pending_broadcast: dict[int, dict] = {}
+_pending_broadcast = _PendingMap()
 
 
 def _broadcast_preview_text(html_text: str) -> str:
@@ -515,7 +633,7 @@ _support_replies: dict[tuple[int, int], int] = {}
 # ادمین در حال گرفتن (capture) ایموجی پرمیومه - فقط تو حافظه.
 # state["stage"] == "await_emoji" یعنی منتظر پیامی هستیم که ایموجی(های)
 # پرمیوم توشه؛ همون کاراکتر خودش کلید نگاشته می‌شه، نیاز به اسم دستی نیست.
-_pending_emoji: dict[int, dict] = {}
+_pending_emoji = _PendingMap()
 
 
 def _extract_custom_emoji_ids(message) -> list[tuple[str, str]]:
@@ -547,7 +665,7 @@ async def _save_force_join_channels(session, channels: list):
 
 
 # ادمین‌هایی که منتظریم برای عضویت اجباری یه کانال معرفی کنن (فوروارد یا @username)
-_pending_forcejoin: set[int] = set()
+_pending_forcejoin = _PendingMap()
 
 
 def _parse_channel_input(text: str) -> Optional[str]:
@@ -583,7 +701,7 @@ async def _get_self_destruct_seconds(session) -> int:
 
 # ادمین‌هایی که منتظریم یه دامنه/زمان برای خودتخریب فایل معرفی کنن.
 # مقدار: "await_domain" یا "await_seconds"
-_pending_selfdestruct: dict[int, str] = {}
+_pending_selfdestruct = _PendingMap()
 
 
 async def _main_menu_keyboard(session) -> InlineKeyboardMarkup:
@@ -819,7 +937,7 @@ async def menu_help_callback(callback: CallbackQuery):
 async def menu_support_callback(callback: CallbackQuery):
     from db.session import async_session_maker
     await callback.answer()
-    _pending_support.add(callback.from_user.id)
+    _pending_support.set(callback.from_user.id, callback.message.chat.id)
     async with async_session_maker() as session:
         text = await get_text(session, "text_support")
     await callback.message.answer(text)
@@ -1000,7 +1118,7 @@ async def thumb_delete_callback(callback: CallbackQuery):
 @dp.callback_query(F.data == "set_tz")
 async def set_tz_callback(callback: CallbackQuery):
     await callback.answer()
-    _pending_timezone.add(callback.from_user.id)
+    _pending_timezone.set(callback.from_user.id, callback.message.chat.id)
     await callback.message.answer(
         "⏰ اسم شهرت رو به فارسی یا انگلیسی بفرست (مثلاً «تهران» یا «Tehran»)، "
         "یا یه لوکیشن تلگرامی برام شیر کن."
@@ -1009,7 +1127,7 @@ async def set_tz_callback(callback: CallbackQuery):
 
 @dp.message(Command("set_thumb"))
 async def set_thumb_handler(message: types.Message):
-    _pending_thumb.add(message.from_user.id)
+    _pending_thumb.set(message.from_user.id, message.chat.id)
     await message.answer(
         "لطفاً عکسی که می‌خوای به‌عنوان thumbnail دلخواه ست بشه رو بفرست.\n\n"
         "لازم نیست هر بار این دستور رو بزنی، بعد از این هر عکسی که بفرستی همینو "
@@ -1034,7 +1152,7 @@ async def _handle_pending_settings_text(message: types.Message) -> bool:
     True برمی‌گردونه اگه پیام رو مصرف کرده باشه (پس دیگه نباید به‌عنوان لینک دانلود پردازش بشه)."""
     uid = message.from_user.id
 
-    if uid in _pending_timezone and message.text:
+    if _pending_timezone.has(uid, message.chat.id) and message.text:
         _pending_timezone.discard(uid)
         from db.session import async_session_maker
         key = message.text.strip().lower()
@@ -1056,7 +1174,7 @@ async def _handle_pending_settings_text(message: types.Message) -> bool:
 @dp.message(F.location)
 async def handle_location_for_timezone(message: types.Message):
     uid = message.from_user.id
-    if uid not in _pending_timezone:
+    if not _pending_timezone.has(uid, message.chat.id):
         # aiogram بعد از اولین هندلرِ match‌شده propagation رو متوقف می‌کنه
         # (return ساده کافیه تا آپدیت «مصرف‌شده» حساب بشه) - پس بی‌SkipHandler
         # همه‌ی لوکیشن‌ها همین‌جا گم می‌شدن.
@@ -1083,7 +1201,7 @@ async def handle_thumbnail_photo(message: types.Message):
     # thumbnail بشه» (مثل اسکرین‌شاتی که فرستادی) رو هم بخوای، به‌جاش این چک
     # رو بردار.
     uid = message.from_user.id
-    if uid not in _pending_thumb:
+    if not _pending_thumb.has(uid, message.chat.id):
         # ⚠️ بدون SkipHandler این هندلر *همه‌ی* عکس‌ها رو می‌بلعید و عکس هرگز
         # به handle_other (فیچر «فایل آپلودی ← لینک مستقیم») نمی‌رسید - aiogram
         # بعد از اولین هندلرِ match‌شده propagation رو متوقف می‌کنه، حتی اگه
@@ -1103,10 +1221,33 @@ def _is_admin(user_id: int) -> bool:
     return user_id in settings.ADMIN_IDS
 
 
+async def _admin_private_only(message: types.Message) -> bool:
+    """دستورهای ادمین/حساس فقط تو چت خصوصی: /support یا /userinfo تو گروه
+    اطلاعات کاربرها رو جلوی همه‌ی اعضای گروه می‌ذاشت. غیرادمین مثل قبل
+    هیچ جوابی نمی‌گیره؛ ادمین تو گروه یه راهنمایی کوتاه می‌گیره."""
+    if not _is_admin(message.from_user.id):
+        return False
+    if message.chat.type != "private":
+        await message.answer("🛠 این دستور فقط تو چت خصوصیِ بات کار می‌کنه.")
+        return False
+    return True
+
+
+async def _admin_callback_private_only(callback: CallbackQuery) -> bool:
+    """همون محدودیت برای دکمه‌های پنل ادمین (پنل قدیمیِ تو گروه نباید کار کنه)."""
+    if not _is_admin(callback.from_user.id):
+        await callback.answer()
+        return False
+    if not callback.message or callback.message.chat.type != "private":
+        await callback.answer("🛠 پنل ادمین فقط تو چت خصوصی کار می‌کنه.", show_alert=True)
+        return False
+    return True
+
+
 @dp.message(Command("stats"))
 async def stats_handler(message: types.Message):
     """آمار بات - فقط برای ادمین"""
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
 
     from db.session import async_session_maker
@@ -1144,12 +1285,11 @@ async def stats_handler(message: types.Message):
 
 @dp.callback_query(F.data.startswith("bcast_send:"))
 async def broadcast_send_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
 
     target = callback.data.split(":", 1)[1]
-    pending_b = _pending_broadcast.pop(callback.from_user.id, None)
+    pending_b = _pending_broadcast.pop(callback.from_user.id, callback.message.chat.id, None)
 
     if target == "cancel" or not pending_b or "html_text" not in pending_b:
         await callback.answer()
@@ -1242,9 +1382,9 @@ async def cancel_pending_handler(message: types.Message):
 @dp.message(Command("broadcast"))
 async def broadcast_handler(message: types.Message):
     """پیام همگانی به کاربرها - فقط برای ادمین"""
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
-    _pending_broadcast[message.from_user.id] = {"stage": "await_text"}
+    _pending_broadcast.set(message.from_user.id, message.chat.id, {"stage": "await_text"})
     await message.answer(
         "📢 متن پیام همگانی رو بفرست (می‌تونی از فرمت‌بندی تلگرام هم استفاده کنی - "
         "بولد، لینک و غیره).\n\nبرای انصراف: /cancel"
@@ -1256,7 +1396,7 @@ async def topsites_handler(message: types.Message):
     """پنل آماری پیشرفته‌تر - پرکاربردترین سایت‌ها (همه‌ی زمان‌ها) + دامنه‌هایی
     که detected_site براشون unknown شده (برای فهمیدن چی باید به LinkDetector
     اضافه بشه تا کمتر بگه unknown) - فقط برای ادمین"""
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
 
     from db.session import async_session_maker
@@ -1289,7 +1429,7 @@ async def userinfo_handler(message: types.Message):
     """اطلاعات و breakdown سایت‌های یه کاربر خاص - فقط برای ادمین.
     استفاده: یا ریپلای روی پیامِ فوروارد شده‌ی همون کاربر (مثل بخش پشتیبانی)،
     یا /userinfo <telegram_id>"""
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
 
     from db.session import async_session_maker
@@ -1353,7 +1493,7 @@ def _resolve_target_user_id(message: types.Message) -> tuple[Optional[int], Opti
 @dp.message(Command("ban"))
 async def ban_handler(message: types.Message):
     """بن کاربر - فقط ادمین. /ban <telegram_id> [دلیل] یا ریپلای روی فورواردشده"""
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
 
     target_id, reason = _resolve_target_user_id(message)
@@ -1389,7 +1529,7 @@ async def ban_handler(message: types.Message):
 @dp.message(Command("unban"))
 async def unban_handler(message: types.Message):
     """رفع بن - فقط ادمین"""
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
 
     target_id, _rest = _resolve_target_user_id(message)
@@ -1414,9 +1554,9 @@ async def unban_handler(message: types.Message):
 # ============================================================
 
 # ادمین‌هایی که منتظریم فایل cookies.txt بفرستن: telegram_id -> مسیر مقصد
-_pending_cookies: dict[int, str] = {}
+_pending_cookies = _PendingMap()
 # ادمین‌هایی که منتظریم عدد سقف روزانه رو بفرستن
-_pending_limit: set[int] = set()
+_pending_limit = _PendingMap()
 
 _SUPPORT_PAGE_SIZE = 10
 
@@ -1494,7 +1634,7 @@ async def _show_admin_panel(target: types.Message, edit: bool = False):
 
 @dp.message(Command("admin"))
 async def admin_panel_handler(message: types.Message):
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
     await _show_admin_panel(message)
 
@@ -1511,7 +1651,7 @@ async def _toggle_config_bool(key: str, default: bool, admin_id: int) -> bool:
 
 @dp.message(Command("maintenance"))
 async def maintenance_handler(message: types.Message):
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
     on = await _toggle_config_bool(MAINTENANCE_KEY, False, message.from_user.id)
     _maintenance_cache["at"] = 0.0
@@ -1523,7 +1663,7 @@ async def maintenance_handler(message: types.Message):
 
 @dp.message(Command("adult"))
 async def adult_toggle_handler(message: types.Message):
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
     on = await _toggle_config_bool(ADULT_ENABLED_KEY, False, message.from_user.id)
     await message.answer("🔞 بخش ۱۸+ <b>روشن</b> شد (فقط پیوی، با تأیید سن)." if on else "🔞 بخش ۱۸+ <b>خاموش</b> شد.")
@@ -1531,7 +1671,7 @@ async def adult_toggle_handler(message: types.Message):
 
 @dp.message(Command("setlimit"))
 async def setlimit_handler(message: types.Message):
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
     parts = (message.text or "").split(maxsplit=1)
     value = parse_limit(parts[1]) if len(parts) > 1 else None
@@ -1546,7 +1686,7 @@ async def setlimit_handler(message: types.Message):
 
 
 async def _set_premium_cmd(message: types.Message, value: bool):
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
     target_id, _rest = _resolve_target_user_id(message)
     cmd = "premium" if value else "unpremium"
@@ -1594,8 +1734,7 @@ def _user_admin_keyboard(target_id: int, user) -> InlineKeyboardMarkup:
 
 @dp.callback_query(F.data.startswith("adm_u:"))
 async def admin_user_action_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
     try:
         _, action, raw_id = callback.data.split(":", 2)
@@ -1630,14 +1769,19 @@ async def admin_user_action_callback(callback: CallbackQuery):
         pass
 
 
-async def _support_inbox_content() -> tuple[str, InlineKeyboardMarkup]:
+async def _support_inbox_content() -> tuple[str, InlineKeyboardMarkup, list[int]]:
+    """متن/کیبورد صندوق پشتیبانی + آی‌دی پیام‌های نشون‌داده‌شده.
+
+    ⚠️ این‌جا mark_seen نمی‌کنیم: قبلاً پیام‌ها قبل از ارسال به ادمین
+    «دیده‌شده» می‌شدن و اگه ارسال (answer/edit) شکست می‌خورد، پیام از
+    صندوق دیده‌نشده‌ها غیب می‌شد بدون این‌که کسی دیده باشدش. caller فقط
+    بعد از تحویل موفق _mark_support_seen رو صدا می‌زنه."""
     from db.session import async_session_maker
     from db.crud import SupportMessageCRUD
 
     async with async_session_maker() as session:
         items = await SupportMessageCRUD.list_unseen(session, limit=_SUPPORT_PAGE_SIZE)
-        await SupportMessageCRUD.mark_seen(session, [m.id for m in items])
-        remaining = await SupportMessageCRUD.count_unseen(session)
+        remaining = max(0, await SupportMessageCRUD.count_unseen(session) - len(items))
 
     rows = []
     if not items:
@@ -1659,21 +1803,32 @@ async def _support_inbox_content() -> tuple[str, InlineKeyboardMarkup]:
             text=f"➡️ {remaining} پیام دیگه", callback_data="adm:support", style="primary",
         )])
     rows.append([InlineKeyboardButton(text="⬅️ پنل ادمین", callback_data="adm:home", style="primary")])
-    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+    return text, InlineKeyboardMarkup(inline_keyboard=rows), [m.id for m in items]
+
+
+async def _mark_support_seen(ids: list[int]) -> None:
+    if not ids:
+        return
+    from db.session import async_session_maker
+    from db.crud import SupportMessageCRUD
+
+    async with async_session_maker() as session:
+        await SupportMessageCRUD.mark_seen(session, ids)
 
 
 @dp.message(Command("support"))
 async def support_inbox_handler(message: types.Message):
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
-    text, keyboard = await _support_inbox_content()
+    text, keyboard, shown_ids = await _support_inbox_content()
     await message.answer(text, reply_markup=keyboard)
+    # فقط بعد از تحویل موفق به ادمین دیده‌شده حساب می‌شن
+    await _mark_support_seen(shown_ids)
 
 
 @dp.callback_query(F.data.startswith("adm:"))
 async def admin_panel_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
     action = callback.data.split(":", 1)[1]
     uid = callback.from_user.id
@@ -1696,18 +1851,21 @@ async def admin_panel_callback(callback: CallbackQuery):
         await callback.message.answer(text, reply_markup=keyboard)
     elif action == "limit":
         await callback.answer()
-        _pending_limit.add(uid)
+        _pending_limit.set(uid, callback.message.chat.id)
         await callback.message.answer(
             "🔢 سقف دانلود روزانه‌ی هر کاربر رو بفرست (عدد؛ ۰ = بی‌سقف).\n"
             "کاربرهای پرمیوم و ادمین‌ها سقف ندارن.\n\nبرای لغو: /cancel"
         )
     elif action == "support":
         await callback.answer()
-        text, keyboard = await _support_inbox_content()
+        text, keyboard, shown_ids = await _support_inbox_content()
         try:
             await callback.message.edit_text(text, reply_markup=keyboard)
         except Exception:
             await callback.message.answer(text, reply_markup=keyboard)
+        # edit یا answer هرکدوم که موفق شد یعنی تحویل شده؛ اگه هر دو شکست
+        # بخورن استثنا بالا می‌ره و پیام‌ها دیده‌نشده می‌مونن
+        await _mark_support_seen(shown_ids)
     elif action == "cookies":
         await callback.answer()
         targets = _cookie_targets()
@@ -1729,8 +1887,7 @@ async def admin_panel_callback(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("ck:"))
 async def cookie_target_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
     code = callback.data.split(":", 1)[1]
     target = next((t for t in _cookie_targets() if t[0] == code), None)
@@ -1738,7 +1895,7 @@ async def cookie_target_callback(callback: CallbackQuery):
         await callback.answer("این مقصد تنظیم نشده.", show_alert=True)
         return
     await callback.answer()
-    _pending_cookies[callback.from_user.id] = target[2]
+    _pending_cookies.set(callback.from_user.id, callback.message.chat.id, target[2])
     await callback.message.answer(
         f"🍪 حالا فایل <code>cookies.txt</code> (فرمت Netscape) رو به‌صورت <b>فایل</b> بفرست - "
         f"برای {target[1]}.\n"
@@ -1750,12 +1907,12 @@ async def cookie_target_callback(callback: CallbackQuery):
 async def cookie_upload_handler(message: types.Message):
     """فقط وقتی ادمین منتظرِ آپلود کوکیه؛ وگرنه آپدیت به هندلر بعدی (لینک مستقیم) می‌ره."""
     uid = message.from_user.id if message.from_user else None
-    if uid is None or uid not in _pending_cookies or not _is_admin(uid):
+    if uid is None or not _pending_cookies.has(uid, message.chat.id) or not _is_admin(uid):
         raise SkipHandler()
     from io import BytesIO
     from utils.cookies_file import MAX_COOKIE_FILE_BYTES, save_cookies_atomic, validate_netscape_cookies
 
-    target_path = _pending_cookies[uid]
+    target_path = _pending_cookies.get(uid, message.chat.id)
     doc = message.document
     if doc.file_size and doc.file_size > MAX_COOKIE_FILE_BYTES:
         await message.answer("😕 فایل خیلی بزرگه - cookies.txt واقعی چند ده کیلوبایته. یه فایل دیگه بفرست یا /cancel.")
@@ -1868,6 +2025,8 @@ async def card_video_callback(callback: CallbackQuery):
         if job.status != DownloadStatus.PENDING:
             await callback.answer("این درخواست قبلاً پردازش شده.", show_alert=True)
             return
+    if not await _assert_callback_can_download(callback, job):
+        return
     await callback.answer()
     base = callback.message.html_text if callback.message and callback.message.text else ""
     try:
@@ -1933,7 +2092,7 @@ async def history_handler(message: types.Message):
 @dp.message(Command("toggle"))
 async def toggle_handler(message: types.Message):
     """روشن/خاموش کردن کل بات - فقط برای ادمین"""
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
 
     from db.session import async_session_maker
@@ -1953,7 +2112,7 @@ async def toggle_handler(message: types.Message):
 @dp.message(Command("maxsize"))
 async def maxsize_handler(message: types.Message):
     """تغییر سقف حجم فایل مجاز (مگابایت) - فقط برای ادمین"""
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
 
     from db.session import async_session_maker
@@ -1974,7 +2133,7 @@ async def maxsize_handler(message: types.Message):
 @dp.message(Command("texts"))
 async def texts_handler(message: types.Message):
     """لیست متن‌های قابل ویرایش - فقط برای ادمین"""
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
 
     rows = [
@@ -1990,8 +2149,7 @@ async def texts_handler(message: types.Message):
 
 @dp.callback_query(F.data.startswith("edittext:"))
 async def edittext_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
 
     key = callback.data.split(":", 1)[1]
@@ -2004,7 +2162,7 @@ async def edittext_callback(callback: CallbackQuery):
     async with async_session_maker() as session:
         current = await get_text(session, key)
 
-    _pending_text_edit[callback.from_user.id] = key
+    _pending_text_edit.set(callback.from_user.id, callback.message.chat.id, key)
     await callback.answer()
 
     hint = f"\n\n💡 {info['hint']}" if info.get("hint") else ""
@@ -2044,7 +2202,7 @@ def _premium_emoji_panel_content(active: bool, registered: dict, total: int = 0)
 @dp.message(Command("emoji"))
 async def emoji_panel_handler(message: types.Message):
     """پنل مدیریت ایموجی پرمیوم - فقط برای ادمین (نیاز به پرمیوم روی اکانت بات‌دار داره)"""
-    if not _is_admin(message.from_user.id):
+    if not await _admin_private_only(message):
         return
     active = await is_premium_active()
     registered = await get_registered_emojis()
@@ -2066,8 +2224,7 @@ async def _render_premium_emoji_panel(callback: CallbackQuery) -> None:
 
 @dp.callback_query(F.data == "emoji_toggle")
 async def emoji_toggle_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
     new_val = not await is_premium_active()
     await set_premium_active(new_val)
@@ -2080,11 +2237,10 @@ async def emoji_toggle_callback(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "emoji_add")
 async def emoji_add_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
     await callback.answer()
-    _pending_emoji[callback.from_user.id] = {"stage": "await_emoji"}
+    _pending_emoji.set(callback.from_user.id, callback.message.chat.id, {"stage": "await_emoji"})
     await callback.message.answer(
         "همون ایموجی پرمیوم موردنظرت رو مستقیم همین‌جا بفرست "
         "(باید خودِ ایموجی پرمیوم باشه، نه یه ایموجی معمولی؛ می‌تونی چندتا رو "
@@ -2095,8 +2251,7 @@ async def emoji_add_callback(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("delemoji:"))
 async def emoji_delete_callback(callback: CallbackQuery):
-    if not _is_admin(callback.from_user.id):
-        await callback.answer()
+    if not await _admin_callback_private_only(callback):
         return
     try:
         idx = int(callback.data.split(":", 1)[1])
@@ -2113,6 +2268,60 @@ async def emoji_delete_callback(callback: CallbackQuery):
     await callback.answer(f"{char} پاک شد.", show_alert=True)
     await _render_premium_emoji_panel(callback)
 
+
+
+async def _reserve_job(*, telegram_id: int, username, full_name, upload: bool = False, **job_kwargs):
+    """رزرو اتمیک سهمیه: چک سقف روزانه + ساخت ردیف job زیر یه قفل.
+
+    قبلاً چک سهمیه و ساخت job از هم جدا بودن (job بعد از استخراج metadata
+    ساخته می‌شد): چند لینک همزمان همه از چک رد می‌شدن و سقف دور زده می‌شد؛
+    ارسال از کش هم اصلاً job نمی‌ساخت و سهمیه نمی‌خورد. حالا ردیف job
+    همون اول ساخته می‌شه (PENDING = رزروشده و شمرده‌شده)، metadata بعداً
+    روش نوشته می‌شه و مسیر کش هم با DONE بستنش سهمیه می‌خوره.
+    برمی‌گردونه: (job, None) یا (None, متن سقف)."""
+    from db.session import async_session_maker
+    from db.crud import DownloadJobCRUD
+
+    async with _quota_lock:
+        async with async_session_maker() as session:
+            user = await UserCRUD.get_or_create(
+                session, telegram_id=telegram_id, username=username,
+                full_name=full_name or "کاربر",
+            )
+            if not _is_admin(telegram_id):
+                today_count = await DownloadJobCRUD.count_today_by_user(
+                    session, user.id, only_uploads=upload
+                )
+                if upload:
+                    # سقف آپلود مستقیم جدا از سقف دانلوده و پرمیوم معاف نیست
+                    # (رفتار قبلی)؛ فقط ادمین معافه
+                    limit = settings.MAX_DAILY_DIRECT_UPLOADS
+                    over = today_count >= limit
+                else:
+                    limit = await get_daily_limit(session)
+                    over = is_over_daily_limit(
+                        today_count, limit, is_premium=bool(user.is_premium)
+                    )
+                if over:
+                    return None, await get_text(session, "text_daily_limit", limit=limit)
+            job = await DownloadJobCRUD.create(session, user_id=user.id, **job_kwargs)
+            return job, None
+
+
+async def _fail_reserved_job(job_id: int) -> bool:
+    """رزرو سهمیه رو پس می‌ده: job هنوز شروع‌نشده (PENDING/DETECTING) رو
+    FAILED می‌کنه تا از شمارش روزانه حذف بشه (لینک خراب/مدیای پیدا‌نشده
+    نباید سهمیه‌ی کاربر رو بخوره). False یعنی job قبلاً شروع/تموم شده و
+    دست نخورده مونده."""
+    from db.session import async_session_maker
+    from db.crud import DownloadJobCRUD
+
+    async with async_session_maker() as session:
+        return await DownloadJobCRUD.claim_for_processing(
+            session, job_id,
+            from_statuses=(DownloadStatus.PENDING, DownloadStatus.DETECTING),
+            to_status=DownloadStatus.FAILED,
+        )
 
 
 @dp.message(F.text)
@@ -2159,12 +2368,12 @@ async def handle_message(message: types.Message):
     text = message.text.strip()
 
     # اگه کاربر منتظر تایپ کردن شهر/timezone بود (از منوی تنظیمات)
-    if message.from_user.id in _pending_timezone:
+    if _pending_timezone.has(message.from_user.id, message.chat.id):
         if await _handle_pending_settings_text(message):
             return
 
     # اگه ادمین از پنل «🔢 سقف روزانه» رو زده و منتظریم عدد رو بفرسته
-    if _is_admin(message.from_user.id) and message.from_user.id in _pending_limit:
+    if _is_admin(message.from_user.id) and _pending_limit.has(message.from_user.id, message.chat.id):
         value = parse_limit(text)
         if value is None:
             await message.answer("یه عدد بین ۰ تا ۱۰۰۰۰ بفرست (۰ = بی‌سقف)، یا /cancel.")
@@ -2177,13 +2386,13 @@ async def handle_message(message: types.Message):
         return
 
     # اگه ادمین /broadcast زده و منتظریم متن پیام همگانی رو بفرسته
-    if _is_admin(message.from_user.id) and message.from_user.id in _pending_broadcast:
-        pending_b = _pending_broadcast[message.from_user.id]
+    if _is_admin(message.from_user.id) and _pending_broadcast.has(message.from_user.id, message.chat.id):
+        pending_b = _pending_broadcast.get(message.from_user.id, message.chat.id)
         if pending_b.get("stage") == "await_text":
-            _pending_broadcast[message.from_user.id] = {
+            _pending_broadcast.set(message.from_user.id, message.chat.id, {
                 "stage": "confirm",
                 "html_text": message.html_text or message.text,
-            }
+            })
             preview_keyboard = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="📤 به همه بفرست", callback_data="bcast_send:all", style="primary")],
                 [InlineKeyboardButton(text="📤 فقط فعال‌های ۷ روز اخیر", callback_data="bcast_send:active7", style="primary")],
@@ -2212,11 +2421,11 @@ async def handle_message(message: types.Message):
             return
 
     # اگه ادمین در حال گرفتن (capture) یه ایموجی پرمیومه (از /emoji)
-    if _is_admin(message.from_user.id) and message.from_user.id in _pending_emoji:
-        state = _pending_emoji[message.from_user.id]
+    if _is_admin(message.from_user.id) and _pending_emoji.has(message.from_user.id, message.chat.id):
+        state = _pending_emoji.get(message.from_user.id, message.chat.id)
 
         if text == "/cancel":
-            del _pending_emoji[message.from_user.id]
+            _pending_emoji.discard(message.from_user.id)
             await message.answer("لغو شد.")
             return
 
@@ -2232,6 +2441,7 @@ async def handle_message(message: types.Message):
             for char, emoji_id in pairs:
                 await register_emoji(char, emoji_id)
                 saved.append(char)
+            _pending_emoji.set(message.from_user.id, message.chat.id, state)
             await message.answer(
                 f"✅ ثبت شد: {' '.join(saved)}\n"
                 "می‌تونی ایموجی بعدی رو هم بفرستی، یا /cancel برای پایان."
@@ -2239,7 +2449,7 @@ async def handle_message(message: types.Message):
             return
 
     # اگه ادمین در حال معرفی یه کانال جدید برای عضویت اجباریه
-    if _is_admin(message.from_user.id) and message.from_user.id in _pending_forcejoin:
+    if _is_admin(message.from_user.id) and _pending_forcejoin.has(message.from_user.id, message.chat.id):
         if text == "/cancel":
             _pending_forcejoin.discard(message.from_user.id)
             await message.answer("لغو شد.")
@@ -2305,11 +2515,11 @@ async def handle_message(message: types.Message):
         return
 
     # اگه ادمین در حال تنظیم «خودتخریب فایل»ه (دامنه یا زمان)
-    if _is_admin(message.from_user.id) and message.from_user.id in _pending_selfdestruct:
-        stage = _pending_selfdestruct[message.from_user.id]
+    if _is_admin(message.from_user.id) and _pending_selfdestruct.has(message.from_user.id, message.chat.id):
+        stage = _pending_selfdestruct.get(message.from_user.id, message.chat.id)
 
         if text == "/cancel":
-            del _pending_selfdestruct[message.from_user.id]
+            _pending_selfdestruct.discard(message.from_user.id)
             await message.answer("لغو شد.")
             return
 
@@ -2328,7 +2538,7 @@ async def handle_message(message: types.Message):
                 if domain not in domains:
                     domains.append(domain)
                     await BotConfigCRUD.set(session, "self_destruct_domains", json.dumps(domains))
-            del _pending_selfdestruct[message.from_user.id]
+            _pending_selfdestruct.discard(message.from_user.id)
             await message.answer(f"✅ دامنه‌ی <code>{html.escape(domain)}</code> اضافه شد به لیست خودتخریب.")
             return
 
@@ -2344,17 +2554,17 @@ async def handle_message(message: types.Message):
             from db.crud import BotConfigCRUD
             async with async_session_maker() as session:
                 await BotConfigCRUD.set(session, "self_destruct_seconds", str(seconds))
-            del _pending_selfdestruct[message.from_user.id]
+            _pending_selfdestruct.discard(message.from_user.id)
             await message.answer(f"✅ زمان خودتخریب رو {seconds} ثانیه گذاشتم.")
             return
 
     # اگه منتظریم کاربر یه اسم دلخواه (فارسی/انگلیسی) برای لینک مستقیمِ یه فایلِ
     # مستقیماً آپلودشده (نه لینک) بفرسته
-    if message.from_user.id in _pending_upload_direct_link_name:
-        pending = _pending_upload_direct_link_name[message.from_user.id]
+    if _pending_upload_direct_link_name.has(message.from_user.id, message.chat.id):
+        pending = _pending_upload_direct_link_name.get(message.from_user.id, message.chat.id)
 
         if text == "/cancel":
-            del _pending_upload_direct_link_name[message.from_user.id]
+            _pending_upload_direct_link_name.discard(message.from_user.id)
             await message.answer("لغو شد.")
             return
 
@@ -2367,16 +2577,16 @@ async def handle_message(message: types.Message):
             )
             return
 
-        del _pending_upload_direct_link_name[message.from_user.id]
+        _pending_upload_direct_link_name.discard(message.from_user.id)
         await _start_upload_direct_link_job(pending, direct_link_filename=clean_name)
         return
 
     # اگه منتظریم کاربر یه اسم دلخواه (فارسی/انگلیسی) برای لینک دانلود مستقیم بفرسته
-    if message.from_user.id in _pending_direct_link_name:
-        pending = _pending_direct_link_name[message.from_user.id]
+    if _pending_direct_link_name.has(message.from_user.id, message.chat.id):
+        pending = _pending_direct_link_name.get(message.from_user.id, message.chat.id)
 
         if text == "/cancel":
-            del _pending_direct_link_name[message.from_user.id]
+            _pending_direct_link_name.discard(message.from_user.id)
             await message.answer("لغو شد.")
             return
 
@@ -2389,7 +2599,7 @@ async def handle_message(message: types.Message):
             )
             return
 
-        del _pending_direct_link_name[message.from_user.id]
+        _pending_direct_link_name.discard(message.from_user.id)
         await _start_download_job(
             pending["status_chat_id"], pending["status_message_id"],
             pending["job_id"], pending["code"],
@@ -2398,7 +2608,7 @@ async def handle_message(message: types.Message):
         return
 
     # اگه کاربر روی دکمه‌ی «پشتیبانی» زده و منتظریم پیامش رو بفرسته
-    if message.from_user.id in _pending_support:
+    if _pending_support.has(message.from_user.id, message.chat.id):
         if text == "/cancel":
             _pending_support.discard(message.from_user.id)
             await message.answer("لغو شد.")
@@ -2458,19 +2668,19 @@ async def handle_message(message: types.Message):
         return
 
     # اگه ادمین در حال ویرایش یکی از متن‌هاست، این پیام رو به‌عنوان لینک تلقی نکن
-    if message.from_user.id in _pending_text_edit and _is_admin(message.from_user.id):
-        key = _pending_text_edit[message.from_user.id]
+    if _pending_text_edit.has(message.from_user.id, message.chat.id) and _is_admin(message.from_user.id):
+        key = _pending_text_edit.get(message.from_user.id, message.chat.id)
         from db.crud import BotConfigCRUD
 
         if text == "/cancel":
-            del _pending_text_edit[message.from_user.id]
+            _pending_text_edit.discard(message.from_user.id)
             await message.answer("لغو شد.")
             return
 
         if text == "/reset":
             async with async_session_maker() as session:
                 await BotConfigCRUD.delete(session, key)
-            del _pending_text_edit[message.from_user.id]
+            _pending_text_edit.discard(message.from_user.id)
             await message.answer("✅ به متن پیش‌فرض برگشت.")
             return
 
@@ -2479,7 +2689,7 @@ async def handle_message(message: types.Message):
             # که ادمین تو پیامش گذاشته (بولد/ایتالیک/ایموجی پرمیوم و...) دقیقاً
             # همون‌جوری که فرستاده حفظ بشه، بدون نیاز به تایپ دستی تگ HTML
             await BotConfigCRUD.set(session, key, message.html_text, updated_by=message.from_user.id)
-        del _pending_text_edit[message.from_user.id]
+        _pending_text_edit.discard(message.from_user.id)
         await message.answer("✅ متن جدید ذخیره شد.")
         return
 
@@ -2567,29 +2777,37 @@ async def handle_message(message: types.Message):
     else:
         file_type = FileType.VIDEO
 
+    # throttle: سیل لینک از یه کاربر (۵ شروع در ۱۰ ثانیه) - تو گروه سکوت
+    # می‌کنیم تا خودِ پیام هشدار اسپم نشه
+    if not _is_admin(message.from_user.id) and not _download_throttle.allow(message.from_user.id):
+        if message.chat.type == "private":
+            await message.reply("⏳ یکم آهسته‌تر! چند ثانیه صبر کن و دوباره بفرست.")
+        return
+
     from db.session import async_session_maker
     async with async_session_maker() as session:
         processing_text = await get_text(session, "text_processing", display_name=display_name)
     status_msg = await message.reply(processing_text)
 
-    # چک سقف روزانه *قبل* از هر کار سنگین (yt-dlp/اسکرپرهای توییتر/پینترست/
-    # اینستاگرام و چک کش) - قبلاً بعد از استخراج metadata بود، یعنی کاربری که
-    # سهمیه‌ش پر شده بود منابع CPU/شبکه‌ی سرور رو بابت پردازشی مصرف می‌کرد
-    # که هرگز به دانلود نمی‌رسید.
-    if not _is_admin(message.from_user.id):
-        async with async_session_maker() as session:
-            user = await UserCRUD.get_or_create(
-                session,
-                telegram_id=message.from_user.id,
-                username=message.from_user.username,
-                full_name=message.from_user.first_name or "کاربر"
-            )
-            today_count = await DownloadJobCRUD.count_today_by_user(session, user.id, only_uploads=False)
-            daily_limit = await get_daily_limit(session)
-            if is_over_daily_limit(today_count, daily_limit, is_premium=bool(user.is_premium)):
-                limit_text = await get_text(session, "text_daily_limit", limit=daily_limit)
-                await status_msg.edit_text(limit_text)
-                return
+    # رزرو اتمیک سهمیه *قبل* از هر کار سنگین (yt-dlp/اسکرپرها/چک کش):
+    # چک سقف + ساخت ردیف job زیر قفل، پس لینک‌های همزمان نمی‌تونن سقف رو
+    # دور بزنن و ارسال از کش هم (با DONE شدن همین job) سهمیه می‌خوره.
+    job, limit_text = await _reserve_job(
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.first_name or "کاربر",
+        chat_id=message.chat.id,
+        message_id=message.message_id,
+        status_message_id=status_msg.message_id,
+        url=text,
+        detected_site=site.value,
+        raw_domain=urlparse(text).netloc.lower(),
+        file_type=file_type,
+    )
+    if job is None:
+        await status_msg.edit_text(limit_text)
+        return
+    logger.info(f"کار دانلود ایجاد شد: {job.id}")
 
     try:
         # چک کش برای صوت، فایل مستقیم و توییتر معنی داره چون این‌ها مفهوم
@@ -2607,6 +2825,15 @@ async def handle_message(message: types.Message):
 
         if cached and cached.telegram_file_id:
             await _send_cached_file(message, cached)
+            # ارسال از کش هم سهمیه می‌خوره: job رزروشده DONE می‌شه و تو
+            # شمارش روزانه می‌مونه (قبلاً هیچ jobای ساخته نمی‌شد)
+            async with async_session_maker() as done_session:
+                await DownloadJobCRUD.update_status(
+                    done_session, job.id, DownloadStatus.DONE,
+                    selected_quality="best",
+                    title=cached.title, file_name=cached.file_name,
+                    telegram_file_id=cached.telegram_file_id,
+                )
             try:
                 await status_msg.delete()
             except Exception as e:
@@ -2628,6 +2855,7 @@ async def handle_message(message: types.Message):
                 streamtape_title = (await resolve_streamtape(text)).title
             except StreamtapeError as e:
                 if e.kind in ("no_id", "removed"):
+                    await _fail_reserved_job(job.id)
                     await status_msg.edit_text(e.user_message)
                     return
                 logger.warning(f"پیش‌بررسی Streamtape ناموفق بود (ادامه می‌دیم، worker دوباره تلاش می‌کنه): {e}")
@@ -2644,6 +2872,7 @@ async def handle_message(message: types.Message):
                 tweet_data = None
 
             if not tweet_data or not tweet_data.medias:
+                await _fail_reserved_job(job.id)
                 await status_msg.edit_text(
                     "❌ نتونستم مدیایی از این لینک توییتر/ایکس پیدا کنم.\n"
                     "ممکنه توییت فقط متنی باشه، حذف شده باشه، یا اکانتش خصوصی باشه."
@@ -2665,6 +2894,7 @@ async def handle_message(message: types.Message):
                 pinterest_media = None
 
             if not pinterest_media:
+                await _fail_reserved_job(job.id)
                 await status_msg.edit_text(
                     "❌ نتونستم این پین پینترست رو پیدا کنم.\n"
                     "ممکنه پین حذف شده باشه یا لینک اشتباه باشه."
@@ -2721,13 +2951,6 @@ async def handle_message(message: types.Message):
                 # که کاربرا می‌فرستن ویدیو/ریل هستن.
 
         async with async_session_maker() as session:
-            user = await UserCRUD.get_or_create(
-                session,
-                telegram_id=message.from_user.id,
-                username=message.from_user.username,
-                full_name=message.from_user.first_name or "کاربر"
-            )
-
             twitter_title = None
             twitter_description = None
             if site == SiteType.TWITTER and tweet_data:
@@ -2747,15 +2970,10 @@ async def handle_message(message: types.Message):
             # می‌مونه ولی قبلاً هیچ‌وقت به description منتقل نمی‌شد.
             instagram_description = instagram_post.caption if instagram_post else None
 
-            job = await DownloadJobCRUD.create(
+            # job از قبل (رزرو سهمیه) ساخته شده؛ فقط metadata روش نوشته می‌شه
+            await DownloadJobCRUD.update_fields(
                 session,
-                user_id=user.id,
-                chat_id=message.chat.id,
-                message_id=message.message_id,
-                status_message_id=status_msg.message_id,
-                url=text,
-                detected_site=site.value,
-                raw_domain=urlparse(text).netloc.lower(),
+                job.id,
                 file_type=file_type,
                 title=twitter_title or streamtape_title or (metadata.title if metadata else None),
                 # description کپشن کامل رو نگه می‌داره (title فقط خلاصه‌ست)؛ قبلاً این
@@ -2771,8 +2989,6 @@ async def handle_message(message: types.Message):
                 duration=metadata.duration if metadata else None,
                 thumbnail_url=metadata.thumbnail_url if metadata else None,
             )
-
-            logger.info(f"کار دانلود ایجاد شد: {job.id}")
 
         msg_text = "✅ <b>اطلاعات:</b>\n\n"
         if site == SiteType.TWITTER and tweet_data:
@@ -2840,8 +3056,10 @@ async def handle_message(message: types.Message):
         logger.error(f"خطا: {e}", exc_info=True)
 
         retry_keyboard = None
-        job = locals().get("job")
-        if job:
+        # job رزروشده‌ی هنوز شروع‌نشده FAILED می‌شه (سهمیه پس داده می‌شه) و
+        # فقط اون‌وقت دکمه‌ی تلاش‌دوباره معنی داره؛ اگه دانلود قبلاً dispatch
+        # شده باشه (خطا بعد از شروع) job دست‌نخورده می‌مونه
+        if await _fail_reserved_job(job.id):
             retry_keyboard = InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="🔁 تلاش دوباره", callback_data=f"retry_dl:{job.id}", style="primary")
             ]])
@@ -2908,6 +3126,19 @@ async def _kickoff_direct_download(chat_id: int, status_message_id: int, job_id:
     from db.session import async_session_maker
     from db.crud import DownloadJobCRUD
 
+    # گیت بن/خاموشی/۱۸+ در نقطه‌ی شروع (دکمه‌ی قدیمی/مسیر مستقیم)
+    async with async_session_maker() as session:
+        job = await DownloadJobCRUD.get_by_id(session, job_id)
+    if not job:
+        return False
+    reason = await _job_download_block_reason(job)
+    if reason:
+        try:
+            await bot.edit_message_text(reason, chat_id=chat_id, message_id=status_message_id)
+        except Exception:
+            pass
+        return False
+
     # ادعای اتمیک قبل از هر ادیت پیامی - اگه شکست بخوره هیچ چیز تغییر نکنه
     async with async_session_maker() as session:
         claimed = await DownloadJobCRUD.claim_for_processing(
@@ -2956,6 +3187,8 @@ async def confirm_large_dl_callback(callback: CallbackQuery):
             return
         if not await _assert_job_owner(session, job, callback):
             return
+    if not await _assert_callback_can_download(callback, job):
+        return
 
     ok = await _kickoff_direct_download(
         callback.message.chat.id, callback.message.message_id, job_id,
@@ -2966,6 +3199,71 @@ async def confirm_large_dl_callback(callback: CallbackQuery):
     else:
         # ادعای اتمیک شکست خورده (دابل‌کلیک یا لغو همزمان) - dispatch نشده
         await callback.answer("این درخواست قبلاً پردازش شده.", show_alert=True)
+
+
+async def _download_block_reason(telegram_id: int, chat_type: str, job_url: str | None = None) -> str | None:
+    """چک لحظه‌ی شروع دانلود: بن + خاموش‌بودن بات (+ گیت ۱۸+ برای job بزرگسال).
+
+    قبلاً این چک‌ها فقط موقع فرستادن لینک انجام می‌شدن؛ کاربر بن‌شده (یا
+    بعد از خاموش‌شدن بات/بخش ۱۸+) با دکمه‌های قدیمی کیفیت/تلاش‌دوباره
+    همچنان می‌تونست دانلود شروع کنه. ادمین از بن/خاموشی معافه (مثل مسیر
+    پیام)، ولی خاموش‌بودن بخش ۱۸+ برای ادمین هم اعمال می‌شه (adult_gate).
+    None یعنی مجازه."""
+    from db.session import async_session_maker
+    from db.crud import BotConfigCRUD
+
+    is_admin = _is_admin(telegram_id)
+    adult = bool(job_url) and is_adult_url(job_url)
+    async with async_session_maker() as session:
+        user = await UserCRUD.get_by_id(session, telegram_id)
+        bot_enabled = await BotConfigCRUD.get_bool(session, "bot_enabled", True)
+        adult_enabled = (
+            await BotConfigCRUD.get_bool(session, ADULT_ENABLED_KEY, False) if adult else False
+        )
+    if not is_admin and user and user.is_banned:
+        return "⛔️ دسترسی‌ات به این بات محدود شده."
+    if not is_admin and not bot_enabled:
+        return "🔴 بات فعلاً خاموشه، بعداً دوباره امتحان کن."
+    if adult:
+        decision = adult_gate(
+            chat_type=chat_type,
+            enabled=adult_enabled,
+            confirmed=bool(user and user.adult_confirmed),
+            is_admin=is_admin,
+        )
+        if decision == "disabled":
+            return "🔞 این بخش فعلاً غیرفعاله."
+        if decision == "confirm":
+            return "🔞 اول باید تأیید سن رو انجام بدی؛ لینک رو دوباره بفرست."
+        if decision == "ignore":
+            return "🔞 این بخش فقط تو چت خصوصی کار می‌کنه."
+    return None
+
+
+async def _assert_callback_can_download(callback: CallbackQuery, job=None) -> bool:
+    """گیت بن/خاموشی/۱۸+ برای دکمه‌های شروع‌کننده‌ی دانلود (کیفیت/تلاش‌دوباره/…)"""
+    chat_type = callback.message.chat.type if callback.message else "private"
+    reason = await _download_block_reason(
+        callback.from_user.id, chat_type, getattr(job, "url", None)
+    )
+    if reason:
+        await callback.answer(reason, show_alert=True)
+        return False
+    return True
+
+
+async def _job_download_block_reason(job) -> str | None:
+    """همون گیت برای نقطه‌های شروع داخلی (_start_download_job و…) که
+    callback ندارن؛ صاحب job از دیتابیس خونده می‌شه. چت خصوصی یعنی
+    chat_id == telegram_id صاحب job."""
+    from db.session import async_session_maker
+
+    async with async_session_maker() as session:
+        owner = await UserCRUD.get_by_pk(session, job.user_id)
+    if not owner:
+        return "این درخواست پیدا نشد."
+    chat_type = "private" if job.chat_id == owner.telegram_id else "group"
+    return await _download_block_reason(owner.telegram_id, chat_type, job.url)
 
 
 async def _assert_job_owner(session, job, callback: CallbackQuery) -> bool:
@@ -3060,29 +3358,70 @@ async def retry_download_callback(callback: CallbackQuery):
             return
         if not await _assert_job_owner(session, job, callback):
             return
+    if not await _assert_callback_can_download(callback, job):
+        return
 
-        # ادعای اتمیک (FAILED/PENDING/DETECTING → DOWNLOADING): دابل‌کلیک روی
-        # «تلاش دوباره» قبلاً دوبار dispatch می‌کرد (هر دو بار status=PENDING
-        # می‌شد و چکی جلوش نبود). ریست error_msg/finished_at و جایگزینی
-        # status_message_id هم در همون UPDATE اتمیک انجام می‌شه - وگرنه بعدش
-        # پیام قدیمی (که خودش قبلاً پاک شده) هدف حذف قرار می‌گرفت و پیام
-        # «در حال پردازش دوباره» برای همیشه تو چت می‌موند.
-        claimed = await DownloadJobCRUD.claim_for_processing(
-            session, job_id,
-            from_statuses=(
-                DownloadStatus.PENDING, DownloadStatus.DETECTING, DownloadStatus.FAILED,
-            ),
-            to_status=DownloadStatus.DOWNLOADING,
-            # started_at هم ریست شه: تا وقتی تسک واقعاً شروع نشده جاب
-            # «تو صف» حساب می‌شه و stale-check نباید با زمان تلاش قبلی
-            # FAILED‌ش کنه؛ ورکر موقع شروع واقعی دوباره ست می‌کنه
-            error_msg=None, finished_at=None, started_at=None,
-            status_message_id=callback.message.message_id,
+    # throttle + سقف تلاش‌دوباره‌ی دستی برای هر job
+    if not _is_admin(callback.from_user.id) and not _download_throttle.allow(callback.from_user.id):
+        await callback.answer("⏳ یکم آهسته‌تر! چند ثانیه صبر کن.", show_alert=True)
+        return
+    if _retry_attempts.get(job_id, 0) >= _MAX_MANUAL_RETRIES:
+        await callback.answer(
+            "🔁 تلاش دوباره برای این دانلود به سقف رسید؛ لینک رو دوباره بفرست.",
+            show_alert=True,
         )
-        if not claimed:
-            await callback.answer("این دانلود قبلاً شروع شده.", show_alert=True)
-            return
-        result = download_file.delay(job.id, job.selected_quality or "best")
+        return
+
+    # چک سهمیه + ادعای job زیر قفل سهمیه: retry هم سهمیه می‌خوره (قبلاً
+    # هیچ سقفی نداشت). job ناموفق از شمارش روزانه حذف شده، پس شمارش فعلی
+    # بدون این job ملاکه؛ اگه job از قبل شمرده می‌شه (PENDING امروز) یکی
+    # از شمارش کم می‌کنیم تا دوباره حساب نشه. created_at هم موقع ادعا
+    # «امروز» می‌شه تا retry job دیروزی هم سهمیه‌ی امروز رو بخوره.
+    from datetime import datetime as _dt
+
+    async with _quota_lock:
+        async with async_session_maker() as session:
+            job = await DownloadJobCRUD.get_by_id(session, job_id)
+            if not job:
+                await callback.answer("این دانلود پیدا نشد.", show_alert=True)
+                return
+            if not _is_admin(callback.from_user.id):
+                owner = await UserCRUD.get_by_pk(session, job.user_id)
+                upload_job = job.detected_site == "telegram_upload"
+                today_count = await DownloadJobCRUD.count_today_by_user(
+                    session, job.user_id, only_uploads=upload_job
+                )
+                today_start = _dt.combine(_dt.utcnow().date(), _dt.min.time())
+                already_counted = (
+                    job.created_at is not None
+                    and job.created_at >= today_start
+                    and job.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED)
+                )
+                effective = today_count - (1 if already_counted else 0)
+                if upload_job:
+                    limit = settings.MAX_DAILY_DIRECT_UPLOADS
+                    over = effective >= limit
+                else:
+                    limit = await get_daily_limit(session)
+                    over = is_over_daily_limit(
+                        effective, limit,
+                        is_premium=bool(owner and owner.is_premium),
+                    )
+                if over:
+                    limit_text = await get_text(session, "text_daily_limit", limit=limit)
+                    # alert تلگرام HTML رندر نمی‌کنه؛ تگ‌های متن قابل‌ویرایش رو بردار
+                    await callback.answer(re.sub(r"<[^>]+>", "", limit_text), show_alert=True)
+                    return
+            claimed = await _claim_retry(session, job_id, callback)
+            if not claimed:
+                await callback.answer("این دانلود قبلاً شروع شده.", show_alert=True)
+                return
+            selected_quality = job.selected_quality
+    if len(_retry_attempts) > 5000:
+        _retry_attempts.clear()
+    _retry_attempts[job_id] = _retry_attempts.get(job_id, 0) + 1
+    result = download_file.delay(job_id, selected_quality or "best")
+    async with async_session_maker() as session:
         await DownloadJobCRUD.set_celery_task_id(session, job_id, result.id)
 
     await callback.answer("در حال تلاش مجدد...")
@@ -3092,6 +3431,28 @@ async def retry_download_callback(callback: CallbackQuery):
     await callback.message.edit_text(
         "🔄 درحال پردازش دوباره...\n\n⏳ لطفا صبر کنید...",
         reply_markup=cancel_keyboard
+    )
+
+
+async def _claim_retry(session, job_id: int, callback: CallbackQuery) -> bool:
+    """ادعای اتمیک job برای تلاش‌دوباره (FAILED/PENDING/DETECTING → DOWNLOADING).
+
+    دابل‌کلیک روی «تلاش دوباره» قبلاً دوبار dispatch می‌کرد. ریست
+    error_msg/finished_at/started_at و جایگزینی status_message_id در همون
+    UPDATE اتمیکه؛ created_at هم «امروز» می‌شه تا retry سهمیه‌ی امروز رو
+    بخوره (job دیروزی وگرنه از شمارش امروز بیرون می‌موند)."""
+    from db.crud import DownloadJobCRUD
+    from datetime import datetime as _dt
+
+    return await DownloadJobCRUD.claim_for_processing(
+        session, job_id,
+        from_statuses=(
+            DownloadStatus.PENDING, DownloadStatus.DETECTING, DownloadStatus.FAILED,
+        ),
+        to_status=DownloadStatus.DOWNLOADING,
+        error_msg=None, finished_at=None, started_at=None,
+        created_at=_dt.utcnow(),
+        status_message_id=callback.message.message_id,
     )
 
 
@@ -3111,7 +3472,11 @@ async def quality_callback(callback: CallbackQuery):
             return
         if not await _assert_job_owner(session, job, callback):
             return
+    if not await _assert_callback_can_download(callback, job):
+        return
 
+    async with async_session_maker() as session:
+        job = await DownloadJobCRUD.get_by_id(session, job_id)
         if code in ("audio", "mp3v"):
             new_file_type = FileType.AUDIO
         elif code == "video_note":
@@ -3251,6 +3616,8 @@ async def rename_ask_callback(callback: CallbackQuery):
             return
         if not await _assert_job_owner(session, job, callback):
             return
+    if not await _assert_callback_can_download(callback, job):
+        return
 
     await callback.answer()
     if not _set_pending_rename(callback.from_user.id, {
@@ -3290,8 +3657,10 @@ async def rename_skip_callback(callback: CallbackQuery):
             return
         if not await _assert_job_owner(session, job, callback):
             return
+    if not await _assert_callback_can_download(callback, job):
+        return
 
-    _pending_direct_link_name.pop(callback.from_user.id, None)
+    _pending_direct_link_name.pop(callback.from_user.id, callback.message.chat.id, None)
     await callback.answer()
     await _start_download_job(
         callback.message.chat.id, callback.message.message_id, job_id, code,
@@ -3301,11 +3670,11 @@ async def rename_skip_callback(callback: CallbackQuery):
 
 # کاربرهایی که منتظریم یه اسم دلخواه (فارسی/انگلیسی) برای لینک مستقیم بفرستن.
 # مقدار: {"job_id": ..., "code": ..., "status_chat_id": ..., "status_message_id": ...}
-_pending_direct_link_name: dict[int, dict] = {}
+_pending_direct_link_name = _PendingMap()
 
 # مثل بالا، ولی مخصوص فایل‌هایی که کاربر خودش مستقیم به بات فرستاده (نه لینک).
 # مقدار: {"job_id": ...}
-_pending_upload_direct_link_name: dict[int, dict] = {}
+_pending_upload_direct_link_name = _PendingMap()
 
 
 def _set_pending_rename(user_id: int, pending: dict) -> bool:
@@ -3317,7 +3686,7 @@ def _set_pending_rename(user_id: int, pending: dict) -> bool:
     existing = _pending_direct_link_name.get(user_id)
     if existing and existing.get("job_id") != pending.get("job_id"):
         return False
-    _pending_direct_link_name[user_id] = pending
+    _pending_direct_link_name.set(user_id, pending.get("status_chat_id"), pending)
     return True
 
 
@@ -3340,6 +3709,8 @@ async def direct_link_choice_callback(callback: CallbackQuery):
         if job.status not in (DownloadStatus.PENDING, DownloadStatus.DETECTING):
             await callback.answer("این درخواست قبلاً پردازش شده.", show_alert=True)
             return
+    if not await _assert_callback_can_download(callback, job):
+        return
 
     await callback.answer()
 
@@ -3395,6 +3766,8 @@ async def direct_link_cached_choice_callback(callback: CallbackQuery):
             return
         if job.status not in (DownloadStatus.PENDING, DownloadStatus.DETECTING):
             await callback.answer("این درخواست قبلاً پردازش شده.", show_alert=True)
+            return
+        if not await _assert_callback_can_download(callback, job):
             return
 
         if not want_direct_link:
@@ -3459,7 +3832,9 @@ async def direct_link_skip_name_callback(callback: CallbackQuery):
             return
         if not await _assert_job_owner(session, job, callback):
             return
-    _pending_direct_link_name.pop(callback.from_user.id, None)
+    if not await _assert_callback_can_download(callback, job):
+        return
+    _pending_direct_link_name.pop(callback.from_user.id, callback.message.chat.id, None)
     await callback.answer()
     await _start_download_job(callback.message.chat.id, callback.message.message_id, job_id, code, want_direct_link=True, direct_link_filename=None)
 
@@ -3469,7 +3844,9 @@ async def upload_direct_link_skip_callback(callback: CallbackQuery):
     """کاربر روی «رد کن، اسم پیش‌فرض باشه» زد - مخصوص فایل‌های مستقیم آپلودشده."""
     _, job_id_str = callback.data.split(":", 1)
     job_id = int(job_id_str)
-    pending = _pending_upload_direct_link_name.pop(callback.from_user.id, None)
+    if not await _assert_callback_can_download(callback):
+        return
+    pending = _pending_upload_direct_link_name.pop(callback.from_user.id, callback.message.chat.id, None)
     await callback.answer()
 
     if not pending or pending.get("job_id") != job_id:
@@ -3647,40 +4024,30 @@ async def _prompt_upload_direct_link(message: types.Message, media, file_type: F
     file_name = getattr(media, "file_name", None) or f"upload_{file_unique_id}{default_ext}"
 
     async with async_session_maker() as session:
-        user = await UserCRUD.get_or_create(
-            session,
-            telegram_id=message.from_user.id,
-            username=message.from_user.username,
-            full_name=message.from_user.first_name or "کاربر"
-        )
-
-        if not _is_admin(message.from_user.id):
-            today_count = await DownloadJobCRUD.count_today_by_user(session, user.id, only_uploads=True)
-            if today_count >= settings.MAX_DAILY_DIRECT_UPLOADS:
-                limit_text = await get_text(
-                    session, "text_daily_limit", limit=settings.MAX_DAILY_DIRECT_UPLOADS
-                )
-                await message.reply(limit_text)
-                return
-
         max_size = await BotConfigCRUD.get_int(session, "max_file_size_mb", settings.MAX_FILE_SIZE_MB)
-        if file_size and (file_size / (1024 * 1024)) > max_size:
-            await message.reply(
-                f"📦 حجم این فایل بیشتر از سقف مجاز (<b>{max_size} مگابایت</b>) هست."
-            )
-            return
-
-        job = await DownloadJobCRUD.create(
-            session,
-            user_id=user.id,
-            chat_id=message.chat.id,
-            message_id=message.message_id,
-            url=f"telegram-upload://{file_unique_id}",
-            detected_site="telegram_upload",
-            file_type=file_type,
-            title=file_name,
-            file_size_mb=(file_size / (1024 * 1024)) if file_size else None,
+    if file_size and (file_size / (1024 * 1024)) > max_size:
+        await message.reply(
+            f"📦 حجم این فایل بیشتر از سقف مجاز (<b>{max_size} مگابایت</b>) هست."
         )
+        return
+
+    # رزرو اتمیک سقف آپلود روزانه (چک + ساخت job زیر قفل سهمیه)
+    job, limit_text = await _reserve_job(
+        telegram_id=message.from_user.id,
+        username=message.from_user.username,
+        full_name=message.from_user.first_name or "کاربر",
+        upload=True,
+        chat_id=message.chat.id,
+        message_id=message.message_id,
+        url=f"telegram-upload://{file_unique_id}",
+        detected_site="telegram_upload",
+        file_type=file_type,
+        title=file_name,
+        file_size_mb=(file_size / (1024 * 1024)) if file_size else None,
+    )
+    if job is None:
+        await message.reply(limit_text)
+        return
 
     status_msg = await message.reply(
         "✍️ اسم دلخواه فایل رو بفرست (فارسی یا انگلیسی؛ پسوند خودکار اضافه می‌شه).\n\n"
@@ -3698,12 +4065,12 @@ async def _prompt_upload_direct_link(message: types.Message, media, file_type: F
             status_message_id=status_msg.message_id,
         )
 
-    _pending_upload_direct_link_name[message.from_user.id] = {
+    _pending_upload_direct_link_name.set(message.from_user.id, message.chat.id, {
         "job_id": job.id,
         "file_id": file_id,
         "status_chat_id": message.chat.id,
         "status_message_id": status_msg.message_id,
-    }
+    })
 
 
 async def _start_upload_direct_link_job(pending: dict, direct_link_filename: str | None):
@@ -3716,6 +4083,18 @@ async def _start_upload_direct_link_job(pending: dict, direct_link_filename: str
     file_id = pending["file_id"]
     chat_id = pending["status_chat_id"]
     status_message_id = pending["status_message_id"]
+
+    async with async_session_maker() as session:
+        job = await DownloadJobCRUD.get_by_id(session, job_id)
+    if not job:
+        return
+    reason = await _job_download_block_reason(job)
+    if reason:
+        try:
+            await bot.edit_message_text(reason, chat_id=chat_id, message_id=status_message_id)
+        except Exception:
+            pass
+        return
 
     cancel_keyboard = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="❌ لغو", callback_data=f"cancel_dl:{job_id}", style="danger")
@@ -3757,6 +4136,20 @@ async def _start_download_job(
     رو جدا می‌گیریم تا هم از callback.message هم از پیام متنی صدا زده بشه."""
     from db.session import async_session_maker
     from db.crud import DownloadJobCRUD
+
+    # گیت بن/خاموشی/۱۸+ در نقطه‌ی شروع: همه‌ی مسیرها (کیفیت/اسم دلخواه/
+    # رد کردن اسم) از این‌جا رد می‌شن، پس دکمه‌ی قدیمی هم نمی‌تونه دورش بزنه
+    async with async_session_maker() as session:
+        job = await DownloadJobCRUD.get_by_id(session, job_id)
+    if not job:
+        return False
+    reason = await _job_download_block_reason(job)
+    if reason:
+        try:
+            await bot.edit_message_text(reason, chat_id=chat_id, message_id=status_message_id)
+        except Exception:
+            pass
+        return False
 
     # ادعای اتمیک اول - اگه شکست بخوره (دابل‌کلیک/لغو همزمان)، پیام وضعیت هم
     # نباید ادیت بشه چون dispatch‌ای در کار نیست.

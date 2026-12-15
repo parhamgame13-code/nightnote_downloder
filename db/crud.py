@@ -186,6 +186,23 @@ class DownloadJobCRUD:
         return result.scalars().first()
 
     @staticmethod
+    async def update_fields(session: AsyncSession, job_id: int, **kwargs) -> bool:
+        """به‌روزرسانی فیلدهای job بدون دست‌زدن به status.
+
+        برای رزرو سهمیه: ردیف job قبل از استخراج metadata ساخته می‌شه
+        (تا سهمیه اتمیک رزرو بشه) و عنوان/توضیحات/… بعداً با این پر می‌شن."""
+        columns = DownloadJob.__table__.columns
+        values = {k: v for k, v in kwargs.items() if k in columns}
+        if not values:
+            return False
+        result = await session.execute(
+            update(DownloadJob).where(DownloadJob.id == job_id).values(**values)
+            .execution_options(synchronize_session=False)
+        )
+        await session.commit()
+        return bool(result.rowcount)
+
+    @staticmethod
     async def count_today_by_user(
         session: AsyncSession, user_id: int, only_uploads: bool | None = None
     ) -> int:
