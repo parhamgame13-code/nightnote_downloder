@@ -58,7 +58,7 @@ DIRECT_DOWNLOAD_SITES = (
     SiteType.GITHUB, SiteType.DIRECT_FILE, SiteType.DIRECT_AUDIO,
     SiteType.DIRECT_VIDEO, SiteType.APKPURE, SiteType.PIXELDRAIN,
     SiteType.GOFILE, SiteType.DROPBOX, SiteType.FILELU, SiteType.MEDIAFIRE,
-    SiteType.GOOGLE_DRIVE, SiteType.MEGA,
+    SiteType.GOOGLE_DRIVE, SiteType.MEGA, SiteType.STREAMTAPE,
 )
 AUDIO_SITES = (
     SiteType.SPOTIFY, SiteType.YOUTUBE_MUSIC,

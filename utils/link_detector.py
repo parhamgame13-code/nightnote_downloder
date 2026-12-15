@@ -6,6 +6,8 @@ from enum import Enum
 from typing import Optional
 from urllib.parse import urlparse
 
+from utils.streamtape import URL_PATTERN as _STREAMTAPE_URL_PATTERN, is_streamtape_url
+
 
 class SiteType(str, Enum):
     """نوع سایت پشتیبان"""
@@ -40,6 +42,7 @@ class SiteType(str, Enum):
     MEDIAFIRE = "mediafire"
     GOOGLE_DRIVE = "google_drive"
     MEGA = "mega"
+    STREAMTAPE = "streamtape"
 
     DIRECT_AUDIO = "direct_audio"
     DIRECT_VIDEO = "direct_video"
@@ -143,6 +146,7 @@ class LinkDetector:
         SiteType.MEGA: [
             r'(?:https?://)?mega\.(?:nz|co\.nz)',
         ],
+        SiteType.STREAMTAPE: [_STREAMTAPE_URL_PATTERN],
     }
 
     # دامنه‌هایی که خودشون host فایل با share-link هستن (نه لینک مستقیم فایل).
@@ -166,6 +170,11 @@ class LinkDetector:
     def detect_site(url: str) -> SiteType:
         """تشخیص سایت از لینک"""
         url_lower = url.lower().strip()
+
+        # Streamtape و آینه‌هاش (yt-dlp اکسترکتور نداره؛ utils/streamtape.py) - با
+        # hostname چک می‌شه تا لینک‌های /v/<id>/name.mp4 اشتباهی DIRECT_VIDEO نشن.
+        if is_streamtape_url(url_lower):
+            return SiteType.STREAMTAPE
 
         # اول دامنه‌های cloud-host (بالاترین اولویت - قبل از چک پسوند)
         for site_type, patterns in LinkDetector._CLOUD_HOST_PATTERNS.items():
@@ -293,7 +302,7 @@ class LinkDetector:
         if site_type in (SiteType.YOUTUBE, SiteType.YOUTUBE_SHORTS,
                          SiteType.INSTAGRAM, SiteType.INSTAGRAM_REEL,
                          SiteType.TIKTOK, SiteType.APARAT, SiteType.VIMEO,
-                         SiteType.DIRECT_VIDEO):
+                         SiteType.DIRECT_VIDEO, SiteType.STREAMTAPE):
             return ContentType.VIDEO
 
         if site_type in (SiteType.GITHUB, SiteType.DIRECT_FILE, SiteType.APKPURE,
@@ -328,6 +337,7 @@ class LinkDetector:
         SiteType.MEDIAFIRE: ("🔥", "MediaFire"),
         SiteType.GOOGLE_DRIVE: ("🇬", "Google Drive"),
         SiteType.MEGA: ("☁️", "MEGA"),
+        SiteType.STREAMTAPE: ("📼", "Streamtape"),
         SiteType.DIRECT_AUDIO: ("🎼", "فایل صوتی مستقیم"),
         SiteType.DIRECT_VIDEO: ("🎞", "فایل ویدیویی مستقیم"),
         SiteType.DIRECT_FILE: ("📦", "فایل مستقیم (APK/EXE/ZIP/...)"),

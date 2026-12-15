@@ -2490,6 +2490,7 @@ async def handle_message(message: types.Message):
         SiteType.MEDIAFIRE,
         SiteType.GOOGLE_DRIVE,
         SiteType.MEGA,
+        SiteType.STREAMTAPE,
     )
     AUDIO_SITES = (
         SiteType.SPOTIFY, SiteType.YOUTUBE_MUSIC,
@@ -2562,7 +2563,22 @@ async def handle_message(message: types.Message):
         tweet_data = None
         pinterest_media = None
         instagram_post = None
-        if site in DIRECT_DOWNLOAD_SITES:
+        streamtape_title = None
+        if site == SiteType.STREAMTAPE:
+            # yt-dlp اکسترکتور Streamtape نداره (قبلاً «Unsupported URL» می‌داد).
+            # این‌جا فقط چک می‌کنیم لینک یه ویدیوی واقعی و موجوده (نه صفحه‌ی اصلی یا
+            # ویدیوی حذف‌شده) و عنوانش رو می‌گیریم؛ لینک دانلودِ IP-bound رو worker
+            # درست قبل از دانلود دوباره می‌سازه.
+            from utils.streamtape import StreamtapeError, resolve_streamtape
+            try:
+                streamtape_title = (await resolve_streamtape(text)).title
+            except StreamtapeError as e:
+                if e.kind in ("no_id", "removed"):
+                    await status_msg.edit_text(e.user_message)
+                    return
+                logger.warning(f"پیش‌بررسی Streamtape ناموفق بود (ادامه می‌دیم، worker دوباره تلاش می‌کنه): {e}")
+            metadata = None
+        elif site in DIRECT_DOWNLOAD_SITES:
             metadata = None
         elif site == SiteType.TWITTER:
             # مسیر جدا برای توییتر/ایکس: بدون yt-dlp، مستقیم از API خودِ توییتر
@@ -2687,7 +2703,7 @@ async def handle_message(message: types.Message):
                 detected_site=site.value,
                 raw_domain=urlparse(text).netloc.lower(),
                 file_type=file_type,
-                title=twitter_title or (metadata.title if metadata else None),
+                title=twitter_title or streamtape_title or (metadata.title if metadata else None),
                 # description کپشن کامل رو نگه می‌داره (title فقط خلاصه‌ست)؛ قبلاً این
                 # فیلد اصلاً ذخیره نمی‌شد و کپشن کامل پست هیچ‌وقت به فایل تحویلی نمی‌رسید
                 description=(
@@ -2736,7 +2752,7 @@ async def handle_message(message: types.Message):
         RENAME_ELIGIBLE_SITES = (
             SiteType.DIRECT_VIDEO, SiteType.PIXELDRAIN, SiteType.GOFILE,
             SiteType.DROPBOX, SiteType.FILELU, SiteType.MEDIAFIRE,
-            SiteType.GOOGLE_DRIVE, SiteType.MEGA,
+            SiteType.GOOGLE_DRIVE, SiteType.MEGA, SiteType.STREAMTAPE,
         )
         if site in RENAME_ELIGIBLE_SITES:
             async with async_session_maker() as rename_check_session:
@@ -2751,7 +2767,7 @@ async def handle_message(message: types.Message):
         # لینک‌های فایل مستقیم می‌تونن چند گیگ باشن بدون این‌که از قبل بدونیم -
         # قبل از این‌که پهنای باند سرور رو بابتش خرج کنیم، با یه HEAD سبک حجمش
         # رو می‌پرسیم؛ اگه بزرگ بود، به‌جای دانلود خودکار از کاربر تاییدیه می‌گیریم.
-        if site in DIRECT_DOWNLOAD_SITES:
+        if site in DIRECT_DOWNLOAD_SITES and site != SiteType.STREAMTAPE:
             size_mb = await _probe_remote_size_mb(text)
             if size_mb and size_mb > settings.MAX_WARN_SIZE_MB:
                 confirm_keyboard = InlineKeyboardMarkup(inline_keyboard=[

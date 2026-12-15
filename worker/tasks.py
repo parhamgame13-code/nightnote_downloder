@@ -1578,6 +1578,20 @@ def download_file(self, job_id: int, quality: str = "best"):
                             download_url = gd_info.download_url
                             apk_title = gd_info.title
 
+                        elif job.detected_site == SiteType.STREAMTAPE.value:
+                            # yt-dlp اکسترکتور Streamtape نداره. توکن get_video به IP
+                            # گره خورده، پس همین‌جا (روی همون ماشینی که دانلود می‌کنه)
+                            # صفحه رو می‌گیریم و بلافاصله دانلود می‌کنیم.
+                            from utils.streamtape import download_headers, resolve_streamtape
+                            await status.update(
+                                _status_text("🔍", "در حال گرفتن لینک دانلود از Streamtape...", details=_details),
+                                force=True,
+                            )
+                            st_video = await resolve_streamtape(job.url)
+                            download_url = st_video.download_url
+                            apk_title = st_video.title
+                            extra_headers = download_headers(st_video)
+
                         elif job.detected_site == SiteType.MEGA.value:
                             # MEGA فرق داره: چون فایل رمزنگاری‌شده‌ست، خودِ mega.py هم‌زمان
                             # دانلود و رمزگشایی می‌کنه و مستقیم فایل رو تو temp_dir می‌ذاره
@@ -1612,7 +1626,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                         )
                         logger.exception(f"خطا در دانلود فایل مستقیم (job {job_id}, url={job.url}): {e}")
                         await DownloadStatsCRUD.increment_today(session, successful=False, site=job.detected_site)
-                        _reason = _classify_download_error(e) or (
+                        _reason = getattr(e, "user_message", None) or _classify_download_error(e) or (
                             "نتونستم لینک رو دانلود کنم. ممکنه لینک منقضی شده یا از دسترس خارج شده باشه."
                         )
                         await _notify_failure(

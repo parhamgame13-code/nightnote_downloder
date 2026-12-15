@@ -579,6 +579,12 @@ async def _download_document(job: JobSnapshot, temp_dir: Path, job_id: int, max_
         if not gd_info:
             raise RuntimeError("لینک Google Drive قابل پردازش نبود (شاید private باشه)")
         download_url = gd_info.download_url
+    elif site == SiteType.STREAMTAPE.value:
+        # توکن Streamtape به IP گره خورده: درست قبل از دانلود، روی همین ماشین resolve می‌کنیم
+        from utils.streamtape import download_headers, resolve_streamtape
+        st_video = await resolve_streamtape(job.url)
+        download_url = st_video.download_url
+        extra_headers = download_headers(st_video)
     elif site == SiteType.MEGA.value:
         set_progress(job_id, "downloading", None, "در حال دانلود و رمزگشایی از MEGA...")
         mega_info = await download_mega_file(job.url, str(temp_dir))
