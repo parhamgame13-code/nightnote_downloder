@@ -27,7 +27,6 @@ git pull + relaunch) سرور رو نکشه؛ اجرای بعدی می‌بین�
 """
 from __future__ import annotations
 
-import gzip
 import io
 import json
 import os
