@@ -3100,8 +3100,12 @@ def download_file(self, job_id: int, quality: str = "best"):
                                              percent=100, details=_details),
                                 force=True,
                             )
-                        file_path, _vinfo = await asyncio.to_thread(prepare_for_telegram, file_path)
-                        if _vinfo and _vinfo.duration and not job.duration:
+                        file_path, _vinfo = await asyncio.to_thread(
+                            prepare_for_telegram, file_path, None,
+                            float(getattr(settings, "VIDEO_REGOP_BUDGET_SECONDS", 0) or 0),
+                        )
+                        # مدت واقعی فایل (نه metadata سایت) تا نوار seek تلگرام درست باشه
+                        if _vinfo and _vinfo.duration and _vinfo.duration != job.duration:
                             job.duration = _vinfo.duration
                             await DownloadJobCRUD.update_status(
                                 session, job_id, DownloadStatus.DOWNLOADING, duration=_vinfo.duration
@@ -3888,7 +3892,7 @@ def send_to_telegram(self, job_id: int, file_path: str):
                         user_thumb_file_id if user_thumb_file_id
                         else (FSInputFile(thumb_path) if thumb_path.exists() else None)
                     )
-                    _v_duration = job.duration or (_vinfo.duration if _vinfo else None) or None
+                    _v_duration = (_vinfo.duration if _vinfo else None) or job.duration or None
                     _v_width = (_vinfo.width if _vinfo else None) or None
                     _v_height = (_vinfo.height if _vinfo else None) or None
                     message = await _send_with_local_fallback(
