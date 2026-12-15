@@ -23,8 +23,11 @@
     RUN_BOT=0 RUN_WORKER=0 RUN_BEAT=0 python run_all.py # فقط وب (سرویس web تو compose)
     PORT=8000 python run_all.py                         # وب روی پورت مشخص
 
-توجه: وب‌سرور جدا‌ی لینک مستقیم (webserver/direct_link_server.py) این‌جا
-بالا نمیاد، چون خودِ وب‌اپ مسیر /dl/ رو روی همون پورت وب سرو می‌کنه.
+توجه: وب‌سرور جدا‌ی لینک مستقیم (webserver/direct_link_server.py) فقط
+وقتی بالا میاد که DIRECT_LINK_ENABLED فعال باشه و وب‌اپ خاموش باشه
+(RUN_WEB=0)؛ وقتی وب‌اپ روشنه خودش مسیر /dl/ رو روی پورت وب سرو می‌کنه
+و سرور جدا لازم نیست. روی هاستی مثل Smol که فقط بات ران می‌شه و پورت
+۸۰۹۰ جداگانه منتشر شده، همین سرور جدا لینک‌ها رو سرو می‌کنه.
 
 مثل run.py، خروجی هر پردازش تو logs/run_<name>.log می‌ره و اگه هر کدوم
 (مخصوصاً وب) بمیره، بقیه هم بسته می‌شن تا orchestrator (Render/Docker)
@@ -48,6 +51,18 @@ def _flag(name: str, default: bool = True) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _direct_link_enabled() -> bool:
+    """DIRECT_LINK_ENABLED از env؛ اگه نبود از .env (Settings)."""
+    if "DIRECT_LINK_ENABLED" in os.environ:
+        return _flag("DIRECT_LINK_ENABLED", False)
+    try:
+        from bot.config import settings
+
+        return bool(settings.DIRECT_LINK_ENABLED)
+    except Exception:
+        return False
 
 
 def _redis_target() -> tuple[str, int]:
@@ -124,6 +139,13 @@ def _build_process_list() -> list[tuple[str, list[str]]]:
 
     if _flag("RUN_WEB", True):
         processes.append(("web", [sys.executable, "-m", "webapp.server"]))
+    elif _direct_link_enabled():
+        # وب‌اپ خاموشه ولی لینک مستقیم فعاله: سرور جدا روی DIRECT_LINK_PORT
+        # (پیش‌فرض ۸۰۹۰) مسیر /dl/ رو سرو می‌کنه.
+        processes.append((
+            "directlink",
+            [sys.executable, "-m", "webserver.direct_link_server"],
+        ))
 
     if _flag("RUN_BOT", True):
         bot_token = os.environ.get("BOT_TOKEN", "")
