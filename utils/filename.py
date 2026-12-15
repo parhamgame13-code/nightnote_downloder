@@ -51,7 +51,8 @@ def sanitize_remote_filename(name: str) -> str:
     name = (name or "").replace("\\", "/").split("/")[-1]
     name = name.split("?")[0].split("#")[0].replace("\x00", "").strip()
     name = name.lstrip(".")  # ".." و "." و فایل‌های مخفی رو هم خنثی می‌کنه
-    return name[:200]
+    # برش بایتی با حفظ پسوند (نه [:200] کاراکتری که «.mp4» رو می‌برید)
+    return truncate_filename(name, 200) if name else name
 
 
 def safe_upload_filename(raw: str) -> str:
@@ -81,3 +82,141 @@ def content_disposition(disposition: str, filename: str) -> str:
     if ascii_fallback != name:
         header += f"; filename*=UTF-8''{quote(name, safe='')}"
     return header
+
+
+# ---------------------------------------------------------------------------
+# اسم‌های یونیکد (فارسی) + دیکد URL + حفظ پسوند
+# ---------------------------------------------------------------------------
+# کاراکترهایی که تو مسیر فایل (لینوکس/ویندوز) یا هدرها مشکل‌سازن. بقیه (حروف فارسی،
+# عربی، ایموجی و ...) مجازن.
+_PATH_UNSAFE_RE = re.compile(r'[/\\:*?"<>|\x00-\x1f\x7f]')
+_PCT_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+# پسوند «واقعی»: نقطه + ۱ تا ۵ حرف/عدد ASCII (نه «.%D8» یا «.1080p_سایت»)
+_REAL_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,5}$")
+_CT_EXT = {
+    "video/mp4": ".mp4",
+    "video/x-matroska": ".mkv",
+    "video/matroska": ".mkv",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/x-msvideo": ".avi",
+    "video/mp2t": ".ts",
+    "video/3gpp": ".3gp",
+    "video/x-flv": ".flv",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/ogg": ".ogg",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "application/pdf": ".pdf",
+    "application/zip": ".zip",
+    "application/vnd.android.package-archive": ".apk",
+}
+
+
+def decode_name(name: Optional[str]) -> str:
+    """
+    اسم/عنوانِ URL-encode شده (مثل «138237_1080p+%D8%B3%D8%A7...») رو به متن
+    خوانا برمی‌گردونه. فقط وقتی %XX داره دیکد می‌کنه (اون موقع «+» هم یعنی فاصله)؛
+    اسم معمولی مثل «C++ notes.pdf» دست‌نخورده می‌مونه.
+    """
+    from urllib.parse import unquote, unquote_plus
+
+    s = (name or "").strip()
+    if not s or not _PCT_RE.search(s):
+        return s
+    try:
+        # یه بار و اگه هنوز encode بود (دوبار encode شده) یه بار دیگه
+        for _ in range(2):
+            if not _PCT_RE.search(s):
+                break
+            s = unquote_plus(s) if "+" in s and " " not in s else unquote(s)
+    except Exception:
+        return (name or "").strip()
+    return s.strip()
+
+
+def has_real_extension(name: str) -> bool:
+    return bool(_REAL_EXT_RE.search(name or ""))
+
+
+def ext_for_content_type(content_type: Optional[str]) -> str:
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct in _CT_EXT:
+        return _CT_EXT[ct]
+    if ct and ct not in ("application/octet-stream", "binary/octet-stream"):
+        import mimetypes
+
+        guess = mimetypes.guess_extension(ct) or ""
+        if guess and _REAL_EXT_RE.fullmatch(guess):
+            return guess
+    return ""
+
+
+def ensure_extension(name: str, content_type: Optional[str] = None, fallback_ext: str = "") -> str:
+    """اگه اسم پسوند واقعی نداره، از روی Content-Type (یا fallback_ext) بهش اضافه می‌کنه."""
+    name = name or ""
+    if has_real_extension(name):
+        return name
+    ext = ext_for_content_type(content_type) or fallback_ext or ""
+    if ext and not ext.startswith("."):
+        ext = "." + ext
+    return f"{name}{ext}"
+
+
+def truncate_filename(name: str, max_bytes: int = 200) -> str:
+    """
+    اسم رو به حداکثر max_bytes بایت UTF-8 کوتاه می‌کنه ولی پسوند رو نگه می‌داره.
+    (قبلاً [:200] کاراکتری بود: اسمِ URL-encode شده‌ی فارسی بیش از ۲۰۰ کاراکتر
+    می‌شد و «.mp4» از تهش بریده می‌شد → تلگرام ویدیو رو سند می‌دید.)
+    """
+    if len(name.encode("utf-8")) <= max_bytes:
+        return name
+    m = _REAL_EXT_RE.search(name)
+    ext = m.group(0) if m else ""
+    stem = name[: len(name) - len(ext)] if ext else name
+    budget = max_bytes - len(ext.encode("utf-8"))
+    out = stem.encode("utf-8")[:max(budget, 1)].decode("utf-8", errors="ignore").rstrip(" ._-")
+    return (out or "file") + ext
+
+
+def safe_local_filename(name: Optional[str], max_bytes: int = 200) -> str:
+    """
+    اسم امن روی دیسک که حروف فارسی/یونیکد رو نگه می‌داره: دیکد URL، حذف مسیر
+    (path traversal)، جایگزینی فقط کاراکترهای مسیر-ناامن با «_»، و برش بایتی با
+    حفظ پسوند. تهی برمی‌گرده اگه چیزی نموند.
+    """
+    s = decode_name(name).replace("\\", "/").split("/")[-1]
+    s = s.replace("\x00", "")
+    s = _PATH_UNSAFE_RE.sub("_", s)
+    s = re.sub(r"\s+", " ", s).strip().lstrip(".").strip()
+    if not s:
+        return ""
+    return truncate_filename(s, max_bytes)
+
+
+def sanitize_unicode_filename(raw: Optional[str], max_chars: int = 100) -> Optional[str]:
+    """
+    اسم دلخواه کاربر (پرامپت «تغییر نام»): فارسی/یونیکد مجازه؛ فقط کاراکترهای
+    مسیر-ناامن (/ \\ : * ? " < > | و کنترلی) حذف می‌شن. None اگه چیزی نموند.
+    """
+    s = (raw or "").strip()
+    if not s:
+        return None
+    s = _PATH_UNSAFE_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip().strip(".").strip()
+    if not s:
+        return None
+    s = s[:max_chars].strip()
+    return s or None
+
+
+def apply_custom_name(custom: str, real_ext: str) -> str:
+    """اسم دلخواه + پسوند واقعیِ فایل (اگه کاربر خودش همون پسوند رو ننوشته باشه)."""
+    custom = (custom or "").strip()
+    if real_ext and not real_ext.startswith("."):
+        real_ext = "." + real_ext
+    if not real_ext or custom.lower().endswith(real_ext.lower()):
+        return custom
+    return f"{custom}{real_ext}"

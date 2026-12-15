@@ -392,3 +392,20 @@ async def resolve_streamtape(url: str, client: Optional[httpx.AsyncClient] = Non
 def download_headers(video: StreamtapeVideo) -> dict:
     """هدرهای لازم موقع GET زدن به لینک get_video."""
     return {"Referer": video.page_url or "https://streamtape.com/", "User-Agent": USER_AGENT}
+
+
+async def resolve_final_url(url: str) -> Optional[str]:
+    """
+    دوباره resolve می‌کنه (توکن تازه) و لینک get_video رو تا آدرس نهایی tapecontent
+    دنبال می‌کنه (فقط هدر؛ با Range 0-0 بدنه خونده نمی‌شه). برای وقتی وسط دانلود
+    موازی لینک منقضی (403/410) بشه.
+    """
+    try:
+        video = await resolve_streamtape(url)
+        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True, headers=download_headers(video)) as c:
+            async with c.stream("GET", video.download_url, headers={"Range": "bytes=0-0"}) as r:
+                if r.status_code in (200, 206):
+                    return str(r.url)
+    except Exception:
+        return None
+    return None

@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     # فایل‌ها
     TEMP_DIR: str = "/tmp/downloader_bot"
     MAX_FILE_SIZE_MB: int = 2000  # سقف Local Bot API Server (تا ۲ گیگ)
+    # تعداد اتصال‌های هم‌زمان HTTP Range برای دانلود فایل‌های مستقیم (Streamtape و ...)
+    DIRECT_DOWNLOAD_CONNECTIONS: int = 8
+    # با Local Bot API (--local) فایل با مسیر file:// فرستاده بشه (بدون multipart)
+    LOCAL_FILE_UPLOAD: bool = True
     MAX_WARN_SIZE_MB: int = 700  # بالاتر از این حجم برای لینک‌های فایل مستقیم، قبل از دانلود از کاربر تاییدیه می‌گیریم
     USE_LOCAL_BOT_API_SERVER: bool = True
     LOCAL_BOT_API_URL: str = "http://localhost:8081"

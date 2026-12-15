@@ -2294,7 +2294,7 @@ async def handle_message(message: types.Message):
             await message.answer(f"✅ زمان خودتخریب رو {seconds} ثانیه گذاشتم.")
             return
 
-    # اگه منتظریم کاربر یه اسم انگلیسی دلخواه برای لینک مستقیمِ یه فایلِ
+    # اگه منتظریم کاربر یه اسم دلخواه (فارسی/انگلیسی) برای لینک مستقیمِ یه فایلِ
     # مستقیماً آپلودشده (نه لینک) بفرسته
     if message.from_user.id in _pending_upload_direct_link_name:
         pending = _pending_upload_direct_link_name[message.from_user.id]
@@ -2304,12 +2304,12 @@ async def handle_message(message: types.Message):
             await message.answer("لغو شد.")
             return
 
-        from utils.direct_links import sanitize_ascii_filename
-        clean_name = sanitize_ascii_filename(text)
+        from utils.filename import sanitize_unicode_filename
+        clean_name = sanitize_unicode_filename(text)
         if not clean_name:
             await message.answer(
-                "این اسم قابل‌استفاده نیست. فقط حروف/عدد انگلیسی، فاصله، خط‌تیره یا "
-                "زیرخط بفرست (بدون فارسی/عربی و بدون کاراکتر خاص)، یا /cancel برای لغو."
+                "این اسم قابل‌استفاده نیست (خالیه یا فقط کاراکترهای غیرمجاز مثل / \\ : * ? \" < > | داره). "
+                "یه اسم دیگه بفرست، یا /cancel برای لغو."
             )
             return
 
@@ -2317,7 +2317,7 @@ async def handle_message(message: types.Message):
         await _start_upload_direct_link_job(pending, direct_link_filename=clean_name)
         return
 
-    # اگه منتظریم کاربر یه اسم انگلیسی دلخواه برای لینک دانلود مستقیم بفرسته
+    # اگه منتظریم کاربر یه اسم دلخواه (فارسی/انگلیسی) برای لینک دانلود مستقیم بفرسته
     if message.from_user.id in _pending_direct_link_name:
         pending = _pending_direct_link_name[message.from_user.id]
 
@@ -2326,12 +2326,12 @@ async def handle_message(message: types.Message):
             await message.answer("لغو شد.")
             return
 
-        from utils.direct_links import sanitize_ascii_filename
-        clean_name = sanitize_ascii_filename(text)
+        from utils.filename import sanitize_unicode_filename
+        clean_name = sanitize_unicode_filename(text)
         if not clean_name:
             await message.answer(
-                "این اسم قابل‌استفاده نیست. فقط حروف/عدد انگلیسی، فاصله، خط‌تیره یا "
-                "زیرخط بفرست (بدون فارسی/عربی و بدون کاراکتر خاص)، یا /cancel برای لغو."
+                "این اسم قابل‌استفاده نیست (خالیه یا فقط کاراکترهای غیرمجاز مثل / \\ : * ? \" < > | داره). "
+                "یه اسم دیگه بفرست، یا /cancel برای لغو."
             )
             return
 
@@ -3185,9 +3185,8 @@ async def rename_ask_callback(callback: CallbackQuery):
         [InlineKeyboardButton(text="❌ لغو", callback_data=f"cancel_dl:{job_id}", style="danger")],
     ])
     await callback.message.edit_text(
-        "✍️ یه اسم انگلیسی کوتاه برای فایل بفرست (فقط حروف/عدد انگلیسی، فاصله، "
-        "خط‌تیره یا زیرخط - بدون فارسی).\n\n"
-        "مثلاً: <code>my_video</code>\n\n"
+        "✍️ اسم دلخواه فایل رو بفرست (فارسی یا انگلیسی؛ پسوند مثل .mp4 خودکار اضافه می‌شه).\n\n"
+        "مثلاً: <code>فیلم من</code> یا <code>my_video</code>\n\n"
         "یا دکمه‌ی «رد کن» رو بزن تا با یه اسم پیش‌فرض بسازمش.",
         reply_markup=skip_keyboard
     )
@@ -3218,7 +3217,7 @@ async def rename_skip_callback(callback: CallbackQuery):
     )
 
 
-# کاربرهایی که منتظریم یه اسم انگلیسی دلخواه برای لینک مستقیم بفرستن.
+# کاربرهایی که منتظریم یه اسم دلخواه (فارسی/انگلیسی) برای لینک مستقیم بفرستن.
 # مقدار: {"job_id": ..., "code": ..., "status_chat_id": ..., "status_message_id": ...}
 _pending_direct_link_name: dict[int, dict] = {}
 
@@ -3282,9 +3281,8 @@ async def direct_link_choice_callback(callback: CallbackQuery):
         [InlineKeyboardButton(text="❌ لغو", callback_data=f"cancel_dl:{job_id}", style="danger")],
     ])
     await callback.message.edit_text(
-        "✍️ یه اسم انگلیسی کوتاه برای فایل بفرست (فقط حروف/عدد انگلیسی، فاصله، "
-        "خط‌تیره یا زیرخط - بدون فارسی).\n\n"
-        "مثلاً: <code>my_video</code>\n\n"
+        "✍️ اسم دلخواه فایل رو بفرست (فارسی یا انگلیسی؛ پسوند مثل .mp4 خودکار اضافه می‌شه).\n\n"
+        "مثلاً: <code>فیلم من</code> یا <code>my_video</code>\n\n"
         "یا دکمه‌ی «رد کن» رو بزن تا با یه اسم پیش‌فرض بسازمش.",
         reply_markup=skip_keyboard
     )
@@ -3354,9 +3352,8 @@ async def direct_link_cached_choice_callback(callback: CallbackQuery):
         [InlineKeyboardButton(text="❌ لغو", callback_data=f"cancel_dl:{job_id}", style="danger")],
     ])
     await callback.message.edit_text(
-        "✍️ یه اسم انگلیسی کوتاه برای فایل بفرست (فقط حروف/عدد انگلیسی، فاصله، "
-        "خط‌تیره یا زیرخط - بدون فارسی).\n\n"
-        "مثلاً: <code>my_video</code>\n\n"
+        "✍️ اسم دلخواه فایل رو بفرست (فارسی یا انگلیسی؛ پسوند مثل .mp4 خودکار اضافه می‌شه).\n\n"
+        "مثلاً: <code>فیلم من</code> یا <code>my_video</code>\n\n"
         "یا دکمه‌ی «رد کن» رو بزن تا با یه اسم پیش‌فرض بسازمش.",
         reply_markup=skip_keyboard
     )
@@ -3602,9 +3599,8 @@ async def _prompt_upload_direct_link(message: types.Message, media, file_type: F
         )
 
     status_msg = await message.reply(
-        "✍️ یه اسم انگلیسی کوتاه برای فایل بفرست (فقط حروف/عدد انگلیسی، فاصله، "
-        "خط‌تیره یا زیرخط - بدون فارسی).\n\n"
-        "مثلاً: <code>my_file</code>\n\n"
+        "✍️ اسم دلخواه فایل رو بفرست (فارسی یا انگلیسی؛ پسوند خودکار اضافه می‌شه).\n\n"
+        "مثلاً: <code>فایل من</code> یا <code>my_file</code>\n\n"
         "یا دکمه‌ی «رد کن» رو بزن تا با یه اسم پیش‌فرض بسازمش.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="⏭ رد کن، اسم پیش‌فرض باشه", callback_data=f"updlink_skip:{job.id}", style="primary")],

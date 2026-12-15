@@ -59,7 +59,7 @@ from db.models import DownloadStatus, FileType
 from utils.link_detector import SiteType
 from utils.error_classifier import classify_download_error
 from utils.url_safety import url_is_safe_to_fetch
-from utils.filename import sanitize_remote_filename, safe_upload_filename
+from utils.filename import safe_upload_filename
 from utils.cache_key import get_cache_hash
 from utils.apk_downloader import resolve_apkpure_download
 from utils.cloud_downloader import (
@@ -164,7 +164,9 @@ def _build_caption_header_and_body(job) -> tuple[str, str]:
     «مشکل کپشن» که تو تیک‌تاک و پینترست دیده می‌شد. حالا هدر رو کوتاه
     می‌کنیم و مطمئن می‌شیم متنِ کامل (چه از description بیاد چه خودِ title
     طولانی باشه) جایی تو بدنه از دست نره."""
-    raw_title = (job.title or "بدون عنوان").strip()
+    from utils.filename import decode_name
+    # عنوان/اسمِ URL-encode شده (%D8%B3...) هیچ‌وقت خام تو کپشن نمی‌ره
+    raw_title = (decode_name(job.title) or "بدون عنوان").strip()
     if len(raw_title) > _CAPTION_TITLE_MAX_CHARS:
         short_title = raw_title[:_CAPTION_TITLE_MAX_CHARS].rstrip() + "…"
     else:
@@ -911,22 +913,23 @@ def run_async(coro):
 
 async def _download_generic_file(
     url: str, temp_dir: Path, status: Optional["_StatusUpdater"] = None, details: Optional[str] = None,
-    extra_headers: Optional[dict] = None,
+    extra_headers: Optional[dict] = None, name_hint: Optional[str] = None, refresh_url=None,
 ) -> Optional[Path]:
     """
-    دانلود مستقیم فایل (برای لینک‌هایی مثل گیت‌هاب که ویدیو/صوت نیستن و
-    yt-dlp پشتیبانیشون نمی‌کنه). با httpx استریم می‌کنه تا کل فایل حجیم
-    یک‌جا توی حافظه لود نشه. اگه status داده بشه، پیام وضعیت با درصد
-    (یا حجم دانلودشده وقتی سرور Content-Length نمی‌ده) زنده آپدیت می‌شه.
+    دانلود مستقیم فایل (Streamtape، هاست‌های فایل، لینک مستقیم ویدیو، گیت‌هاب و ...).
+
+    حالا با utils/fast_download: اگه سرور Range قبول کنه، فایل‌های بزرگ با چند اتصال
+    هم‌زمان (DIRECT_DOWNLOAD_CONNECTIONS، پیش‌فرض ۸) و resume تکه‌ای دانلود می‌شن؛
+    وگرنه یه استریم تکی. حجم نهایی دقیقاً با Content-Length چک می‌شه (فایل ناقص =
+    خطا). اسم فایل URL-دیکد می‌شه، حروف فارسی حفظ می‌شن و پسوند (.mp4 و ...) هیچ‌وقت
+    بریده نمی‌شه. name_hint (مثلاً عنوان صفحه‌ی Streamtape) به اسم URL ترجیح داره.
 
     ریدایرکت‌ها دستی دنبال می‌شن و مقصد هر hop قبل از درخواست دوباره
-    SSRF-check می‌شه (url_is_safe_to_fetch: شامل resolve DNS هم هست) -
-    follow_redirects=True یعنی یه لینک عمومی که 302 به 169.254.169.254 یا
-    127.0.0.1 می‌داد، بدون هیچ چکی توسط سرور fetch می‌شد.
+    SSRF-check می‌شه (url_is_safe_to_fetch: شامل resolve DNS هم هست).
     """
-    # خیلی از CDNها (مخصوصاً اون‌هایی که لینک‌شون توکن‌دار/سایمن‌ده - s=/e=/node=)
-    # درخواست‌های بدون User-Agent مرورگر رو 403 می‌کنن. بدون این هدر،
-    # raise_for_status پایین اکسپشن می‌ندازه و کل دانلود fail می‌شه.
+    from utils.fast_download import fetch_to_file
+
+    # خیلی از CDNها درخواست‌های بدون User-Agent مرورگر رو 403 می‌کنن.
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -937,65 +940,35 @@ async def _download_generic_file(
     if extra_headers:
         headers.update(extra_headers)
 
-    filename = None
-    file_path: Optional[Path] = None
-    async with httpx.AsyncClient(follow_redirects=False, timeout=60.0, headers=headers) as client:
-        current_url = url
-        for _hop in range(10):
-            if not await url_is_safe_to_fetch(current_url):
-                raise RuntimeError(
-                    "لینک به یه آدرس داخلی/خصوصی سرور اشاره می‌کنه و دانلودش رد شد."
-                )
-            async with client.stream("GET", current_url) as response:
-                if response.is_redirect:
-                    location = response.headers.get("location")
-                    if not location:
-                        raise RuntimeError("سرور ریدایرکت بدون مقصد برگردوند.")
-                    current_url = str(response.url.join(location))
-                    continue
-
-                response.raise_for_status()
-
-                # تلاش برای گرفتن اسم فایل از هدر Content-Disposition
-                content_disposition = response.headers.get("content-disposition", "")
-                match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', content_disposition)
-                if match:
-                    filename = match.group(1).strip()
-
-                if not filename:
-                    # از روی مسیر URL نهایی (بعد از ریدایرکت‌ها) اسم بساز
-                    final_path = str(response.url).split("?")[0]
-                    candidate = final_path.rsplit("/", 1)[-1]
-                    filename = candidate or "downloaded_file"
-                filename = sanitize_remote_filename(filename) or "downloaded_file"
-
-                file_path = temp_dir / filename
-                total = int(response.headers.get("content-length") or 0)
-                downloaded = 0
-
-                with open(file_path, "wb") as f:
-                    async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if status:
-                            if total:
-                                percent = downloaded / total * 100
-                                await status.update(
-                                    _status_text("⬇️", "در حال دانلود", percent=percent, details=details)
-                                )
-                            else:
-                                mb = downloaded / (1024 * 1024)
-                                await status.update(
-                                    _status_text(
-                                        "⬇️", "در حال دانلود", note=f"{mb:.1f} مگابایت دانلود شد...", details=details
-                                    )
-                                )
-                break
+    async def _progress(done: int, total: int, bps: float):
+        if not status:
+            return
+        speed = f"{bps / (1024 * 1024):.1f} MB/s"
+        if total:
+            note = f"{done / 1048576:.1f} / {total / 1048576:.1f} مگابایت · ⚡ {speed}"
+            await status.update(_status_text("⬇️", "در حال دانلود", percent=done / total * 100,
+                                             note=note, details=details))
         else:
-            # ۱۰ hop پشت‌سرهم ریدایرکت بدون رسیدن به محتوای واقعی
-            raise RuntimeError("لینک بین بیش از ۱۰ ریدایرکت حرکت کرد (حلقه‌ی ریدایرکت).")
+            note = f"{done / 1048576:.1f} مگابایت دانلود شد · ⚡ {speed}"
+            await status.update(_status_text("⬇️", "در حال دانلود", note=note, details=details))
 
-    return file_path
+    connections = max(1, int(getattr(settings, "DIRECT_DOWNLOAD_CONNECTIONS", 8) or 1))
+    limits = httpx.Limits(max_connections=connections + 4, max_keepalive_connections=connections + 4)
+    timeout = httpx.Timeout(60.0, connect=20.0)
+    async with httpx.AsyncClient(follow_redirects=False, timeout=timeout, headers=headers, limits=limits) as client:
+        res = await fetch_to_file(
+            client, url, temp_dir,
+            safety_check=url_is_safe_to_fetch,
+            progress=_progress,
+            name_hint=name_hint,
+            connections=connections,
+            refresh_url=refresh_url,
+        )
+    logger.info(
+        f"دانلود مستقیم: {res.path.name} {res.size} بایت (انتظار {res.expected}) در {res.seconds:.1f}s "
+        f"= {res.mb_per_s:.2f} MB/s، {'موازی ×' + str(res.connections) if res.parallel else 'تکی'}"
+    )
+    return res.path
 
 
 async def _download_hls_with_ffmpeg(hls_url: str, temp_dir: Path, filename: str = "video.mp4") -> Optional[Path]:
@@ -1494,6 +1467,8 @@ def download_file(self, job_id: int, quality: str = "best"):
                         download_url = job.url
                         apk_title = None
                         extra_headers = None
+                        name_hint = None
+                        refresh_url = None
                         if job.detected_site == SiteType.APKPURE.value:
                             # این یکی لینک صفحه‌ی اپه، نه خودِ فایل؛ اول باید لینک
                             # مستقیم دانلود رو از تو HTML صفحه پیدا کنیم.
@@ -1589,8 +1564,14 @@ def download_file(self, job_id: int, quality: str = "best"):
                             )
                             st_video = await resolve_streamtape(job.url)
                             download_url = st_video.download_url
-                            apk_title = st_video.title
+                            from utils.filename import decode_name
+                            apk_title = decode_name(st_video.title)
                             extra_headers = download_headers(st_video)
+                            name_hint = apk_title
+
+                            async def refresh_url(_u=job.url):
+                                from utils.streamtape import resolve_final_url
+                                return await resolve_final_url(_u)
 
                         elif job.detected_site == SiteType.MEGA.value:
                             # MEGA فرق داره: چون فایل رمزنگاری‌شده‌ست، خودِ mega.py هم‌زمان
@@ -1611,6 +1592,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                         if download_url is not None:
                             file_path = await _download_generic_file(
                                 download_url, temp_dir, status=status, details=_details, extra_headers=extra_headers,
+                                name_hint=name_hint, refresh_url=refresh_url,
                             )
                         # اگه download_url خالی مونده (فقط برای MEGA اتفاق می‌افته)، یعنی
                         # file_path از قبل (تو branch مربوط به MEGA بالا) مستقیم ست شده.
@@ -2618,6 +2600,27 @@ def download_file(self, job_id: int, quality: str = "best"):
                         return None
                     file_path = note_path
 
+                # ویدیوی مستقیم (Streamtape/هاست فایل) یا ویدیوی yt-dlp: پسوند گم‌شده رو
+                # برمی‌گردونیم، moov رو جلو می‌بریم (faststart) و mkv/avi سازگار رو با
+                # -c copy به mp4 تبدیل می‌کنیم تا تلگرام پلیرِ قابل‌استریم نشون بده.
+                if job.file_type in (FileType.VIDEO, FileType.DOCUMENT) and _should_probe_video(file_path):
+                    try:
+                        from utils.video_prep import prepare_for_telegram
+                        if job.file_type == FileType.DOCUMENT:
+                            await status.update(
+                                _status_text("🎞", "در حال آماده‌سازی ویدیو برای پخش در تلگرام...",
+                                             percent=100, details=_details),
+                                force=True,
+                            )
+                        file_path, _vinfo = await asyncio.to_thread(prepare_for_telegram, file_path)
+                        if _vinfo and _vinfo.duration and not job.duration:
+                            job.duration = _vinfo.duration
+                            await DownloadJobCRUD.update_status(
+                                session, job_id, DownloadStatus.DOWNLOADING, duration=_vinfo.duration
+                            )
+                    except Exception as e:
+                        logger.warning(f"آماده‌سازی ویدیو برای job {job_id} ناموفق بود (همون فایل می‌ره): {e}")
+
                 file_size_mb = file_path.stat().st_size / (1024 * 1024)
                 
                 # بررسی سایز
@@ -2658,7 +2661,7 @@ def download_file(self, job_id: int, quality: str = "best"):
 
                 if job.file_type == FileType.VIDEO or (job.file_type == FileType.DOCUMENT and _is_video_file(file_path)):
                     # تامبنیل بسازیم تا تلگرام صفحه‌ی سیاه نشون نده
-                    _generate_thumbnail(file_path, temp_dir)
+                    await asyncio.to_thread(_generate_thumbnail, file_path, temp_dir)
 
                 logger.info(
                     f"دانلود موفق: {file_path.name} ({file_size_mb:.2f} MB) - "
@@ -2918,6 +2921,12 @@ def _is_image_file(file_path: str) -> bool:
     return str(file_path).lower().endswith(image_ext)
 
 
+def _should_probe_video(file_path) -> bool:
+    """فایل‌هایی که ارزش ffprobe دارن: پسوند ویدیویی، یا بدون پسوندِ واقعی."""
+    from utils.filename import has_real_extension
+    return _is_video_file(file_path) or not has_real_extension(Path(file_path).name)
+
+
 def _is_video_file(file_path) -> bool:
     """
     آیا فایلِ دانلودشده (از یه لینک مستقیم/cloud-host مثل dropbox/gofile/
@@ -2925,8 +2934,50 @@ def _is_video_file(file_path) -> bool:
     اگه آره، به‌جای send_document باید با send_video بره تا تو تلگرام پلیر
     این‌لاین/thumbnail داشته باشه، نه یه کارت دانلود خام.
     """
-    video_ext = ('.mp4', '.mkv', '.mov', '.webm', '.avi', '.m4v', '.3gp', '.ts')
-    return str(file_path).lower().endswith(video_ext)
+    from utils.video_prep import VIDEO_EXTS
+    return str(file_path).lower().endswith(VIDEO_EXTS)
+
+
+def _local_file_ref(file_path, custom_name: Optional[str] = None):
+    """
+    اگه بات به Local Bot API Server روی همین ماشین (--local) وصله، ("file://...", مسیر)
+    برمی‌گردونه تا فایل بدون multipart فرستاده بشه؛ وگرنه None. اگه custom_name داده
+    بشه، فایل روی دیسک به همون اسم (تو همون پوشه) تغییر نام می‌گیره چون تلگرام اسم
+    فایل رو از مسیر برمی‌داره.
+    """
+    try:
+        if not (settings.USE_LOCAL_BOT_API_SERVER and getattr(settings, "LOCAL_FILE_UPLOAD", True)):
+            return None
+        from urllib.parse import quote, urlparse
+        from utils.bot_api_server import is_local_host
+        if not is_local_host(urlparse(settings.LOCAL_BOT_API_URL).hostname or ""):
+            return None
+        p = Path(file_path).resolve()
+        if custom_name and custom_name != p.name:
+            target = p.with_name(custom_name)
+            if not target.exists():
+                p.rename(target)
+                p = target
+        return "file://" + quote(str(p)), str(p)
+    except Exception as e:
+        logger.warning(f"آپلود محلی file:// ممکن نشد، multipart استفاده می‌شه: {e}")
+        return None
+
+
+async def _send_with_local_fallback(send_media, local_ref, file_obj, make_call, job_id):
+    """اول با file:// (Local Bot API)؛ اگه سرور قبول نکرد، همون multipart قبلی."""
+    if local_ref:
+        try:
+            return await send_media(lambda **kw: make_call(local_ref[0], **kw))
+        except TelegramRetryAfter:
+            raise
+        except Exception as e:
+            logger.warning(f"ارسال file:// برای job {job_id} رد شد، با multipart دوباره: {e}")
+            if not os.path.exists(local_ref[1]):
+                raise
+            file_obj = _ProgressFSInputFile(local_ref[1], on_progress=getattr(file_obj, "_on_progress", None),
+                                            filename=getattr(file_obj, "filename", None))
+    return await send_media(lambda **kw: make_call(file_obj, **kw))
 
 
 @celery_app.task(bind=True, queue='upload')
@@ -3003,12 +3054,19 @@ def send_to_telegram(self, job_id: int, file_path: str):
                 # فایل رو حفظ می‌کنیم تا تلگرام نوع فایل رو درست تشخیص بده.
                 custom_upload_filename = None
                 if getattr(job, "direct_link_filename", None):
+                    from utils.filename import apply_custom_name, safe_local_filename
                     real_ext = Path(file_path).suffix
-                    custom_upload_filename = f"{job.direct_link_filename}{real_ext}"
+                    custom_upload_filename = safe_local_filename(
+                        apply_custom_name(job.direct_link_filename, real_ext)
+                    ) or None
 
                 file_obj = _ProgressFSInputFile(
                     file_path, on_progress=_report_upload_progress, filename=custom_upload_filename
                 )
+                # Local Bot API (--local): به‌جای ساختن بدنه‌ی multipart (کپی کامل فایل از
+                # پایتون به سرور)، مسیر فایل رو با file:// می‌دیم و خودِ سرور مستقیم از دیسک
+                # می‌خونه. اسم نمایشی = اسم فایل روی دیسک، پس اسم دلخواه رو روی دیسک ست می‌کنیم.
+                # (فقط برای سند/ویدیو؛ پایین‌تر تو همون شاخه‌ها ساخته می‌شه)
 
                 # ارسال بر اساس نوع فایل
                 caption = None
@@ -3050,7 +3108,8 @@ def send_to_telegram(self, job_id: int, file_path: str):
                         caption += f"⏱ {td}\n"
                 elif job.file_type == FileType.DOCUMENT and not is_direct_video_file:
                     # ساخت caption برای فایل مستقیم (گیت‌هاب و مشابه)
-                    caption = f"<b>📦 {html.escape(job.file_name or job.title or 'فایل')}</b>\n"
+                    from utils.filename import decode_name as _dn
+                    caption = f"<b>📦 {html.escape(_dn(job.title or job.file_name) or 'فایل')}</b>\n"
                     caption += caption_body
                     if job.detected_site:
                         caption += f"🔗 {job.detected_site}\n"
@@ -3198,15 +3257,18 @@ def send_to_telegram(self, job_id: int, file_path: str):
                         user_thumb_file_id if user_thumb_file_id
                         else (FSInputFile(thumb_path) if thumb_path.exists() else None)
                     )
-                    message = await _send_media(
-                        lambda **kw: bot.send_document(
+                    local_ref = _local_file_ref(file_path, custom_upload_filename)
+                    message = await _send_with_local_fallback(
+                        _send_media, local_ref, file_obj,
+                        lambda media, **kw: bot.send_document(
                             job.chat_id,
-                            file_obj,
+                            media,
                             caption=caption,
                             parse_mode="HTML",
                             thumbnail=doc_thumbnail,
                             **kw,
-                        )
+                        ),
+                        job_id,
                     )
                 elif job.file_type == FileType.VIDEO_NOTE:
                     message = await _send_media(
@@ -3223,22 +3285,42 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     # thumbnail دلخواه کاربر (اگه ست کرده باشه) اولویت داره، وگرنه
                     # همون thumb.jpg که موقع دانلود استخراج شده.
                     thumb_path = Path(file_path).parent / "thumb.jpg"
+                    # مدت/ابعاد واقعی از ffprobe تا تلگرام پلیر درست (نه مربع/۰:۰۰) نشون بده
+                    local_ref = _local_file_ref(file_path, custom_upload_filename)
+                    cur_path = local_ref[1] if local_ref else file_path
+                    _vinfo = None
+                    try:
+                        from utils.video_prep import make_thumbnail, probe as _probe_video
+                        _vinfo = await asyncio.to_thread(_probe_video, cur_path)
+                        if not thumb_path.exists() and not user_thumb_file_id:
+                            await asyncio.to_thread(
+                                make_thumbnail, cur_path, thumb_path, (_vinfo.duration if _vinfo else None)
+                            )
+                    except Exception as e:
+                        logger.warning(f"ffprobe/thumbnail برای job {job_id} ناموفق بود: {e}")
                     thumbnail = (
                         user_thumb_file_id if user_thumb_file_id
                         else (FSInputFile(thumb_path) if thumb_path.exists() else None)
                     )
-                    message = await _send_media(
-                        lambda **kw: bot.send_video(
+                    _v_duration = job.duration or (_vinfo.duration if _vinfo else None) or None
+                    _v_width = (_vinfo.width if _vinfo else None) or None
+                    _v_height = (_vinfo.height if _vinfo else None) or None
+                    message = await _send_with_local_fallback(
+                        _send_media, local_ref, file_obj,
+                        lambda media, **kw: bot.send_video(
                             job.chat_id,
-                            file_obj,
+                            media,
                             caption=caption,
                             parse_mode="HTML",
                             supports_streaming=True,
                             thumbnail=thumbnail,
-                            duration=job.duration or None,
+                            duration=_v_duration,
+                            width=_v_width,
+                            height=_v_height,
                             has_spoiler=user_spoiler,
                             **kw,
-                        )
+                        ),
+                        job_id,
                     )
 
                     # 📸 اسکرین‌شات پیش‌نمایش: علاوه بر خودِ ویدیو، همون فریمی که
