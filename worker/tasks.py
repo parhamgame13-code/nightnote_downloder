@@ -1151,14 +1151,14 @@ async def _run_ytdlp_with_progress(
     return proc.returncode, stderr_text
 
 
-# سایت‌های «کاتالوگ» (DRM؛ متادیتا از سایت، صدا از یوتیوب) و «مستقیم» (فایل صوتی
-# آزاد از API خودِ سایت) - utils/music_sources
+# سایت‌های «کاتالوگ» (DRM؛ متادیتا از سایت، صدا از یوتیوب - DRM دور زده نمی‌شه) و
+# «مستقیم» (فایل صوتی اصلی بدون DRM از API خودِ سایت) - utils/music_sources
 _CATALOG_AUDIO_SITES = frozenset({
     SiteType.SPOTIFY.value, SiteType.APPLE_MUSIC.value, SiteType.DEEZER.value,
-    SiteType.TIDAL.value, SiteType.ANGHAMI.value, SiteType.AUDIOMACK.value,
+    SiteType.TIDAL.value, SiteType.ANGHAMI.value,
 })
 _DIRECT_AUDIO_SITES = frozenset({
-    SiteType.CASTBOX.value, SiteType.APPLE_PODCASTS.value, SiteType.RADIOJAVAN.value,
+    SiteType.AUDIOMACK.value, SiteType.CASTBOX.value, SiteType.APPLE_PODCASTS.value, SiteType.RADIOJAVAN.value,
 })
 
 
@@ -1272,7 +1272,9 @@ async def _download_direct_audio_source(session, job, job_id: int, temp_dir: Pat
             _remove_job_dir(job_id)
             return None
 
-        info = await ms.fetch_info(site, job.url, getattr(settings, "STEEL_API_KEY", None))
+        info = await ms.fetch_info(
+            site, job.url, getattr(settings, "STEEL_API_KEY", None), proxy=getattr(settings, "GEO_PROXY", None)
+        )
         if not info or not info.audio_url:
             return await _fail(
                 f"نتونستم فایل صوتی این لینک رو از {fa} پیدا کنم. ممکنه لینک اشتباه/حذف‌شده باشه "
@@ -2216,7 +2218,7 @@ def download_file(self, job_id: int, quality: str = "best"):
 
                 elif job.detected_site in _CATALOG_AUDIO_SITES:
                     # همین مسیر برای سایت‌های «کاتالوگ» دیگه هم هست (اپل‌موزیک،
-                    # دیزر، تایدال، انغامی، آدیومک - utils/music_sources): همه DRM
+                    # دیزر، تایدال، انغامی - utils/music_sources): همه DRM
                     # دارن، متادیتا از خودِ سایت و صدا از یوتیوب/ساندکلاود.
                     # اسپاتیفای DRM داره - نمی‌شه مستقیم ازش صدا گرفت. متادیتای
                     # واقعی (اسم/خواننده/کاور) رو از تگ‌های meta خودِ صفحه
@@ -2619,7 +2621,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                         return None
 
                 elif job.detected_site in _DIRECT_AUDIO_SITES:
-                    # کست‌باکس / اپل‌پادکست / رادیوجوان: فایل صوتی واقعی از API
+                    # آدیومک / کست‌باکس / اپل‌پادکست / رادیوجوان: فایل صوتی اصلی از API
                     # عمومی خودشون (utils/music_sources)، نه yt-dlp
                     file_path = await _download_direct_audio_source(
                         session, job, job_id, temp_dir, status, _details, max_size_mb

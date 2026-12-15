@@ -4,20 +4,22 @@
 دو دسته:
 
 ۱) «کاتالوگ» (DRM دارن، فایل اصلی قابل دانلود نیست): اپل‌موزیک، دیزر، تایدال،
-   انغامی، آدیومک. فقط متادیتای واقعی (اسم/خواننده/آلبوم/کاور/مدت) از خودِ
+   انغامی (و اسپاتیفای تو spotify_downloader). DRM دور زده نمی‌شه؛ فقط متادیتای واقعی (اسم/خواننده/آلبوم/کاور/مدت) از خودِ
    سایت گرفته می‌شه و صدا مثل اسپاتیفای با جست‌وجو تو یوتیوب (و فال‌بک
    ساندکلاود) دانلود و با همون متادیتا تگ می‌شه. SiteTypeهای این دسته
    همون مسیر اسپاتیفای worker رو می‌رن.
 
-۲) «مستقیم» (فایل صوتی واقعی آزاد روی CDN خودشون): کست‌باکس، اپل‌پادکست،
-   رادیوجوان. لینک واقعی فایل از API/صفحه‌ی عمومی‌شون درمیاد و مستقیم
+۲) «مستقیم» (فایل صوتی واقعی بدون DRM روی CDN خودشون): آدیومک، کست‌باکس،
+   اپل‌پادکست، رادیوجوان. (ساندکلاود/بندکمپ/میکس‌کلاد هم مستقیم از خودِ سایت‌ان
+   ولی با yt-dlp.) لینک واقعی فایل از API/صفحه‌ی عمومی‌شون درمیاد و مستقیم
    دانلود می‌شه.
 
 همه‌ی تست‌های این ماژول با جواب واقعی همین APIها روی سرور مستر (آیووا) انجام
 شد (2026-12-16):
 - Apple: itunes.apple.com/lookup (رایگان، بدون کلید)
 - Deezer: api.deezer.com (رایگان، بدون کلید)
-- Tidal / Audiomack: تگ‌های og صفحه (با UA ربات پیش‌نمایش لینک)
+- Tidal: تگ‌های og صفحه (با UA ربات پیش‌نمایش لینک)
+- Audiomack: api.audiomack.com/v1 (music/song + music/play → signedUrl)
 - Anghami: صفحه پشت «Client Challenge»ـه (curl و Steel scrape ردش نمی‌کنن)؛
   فقط سشن واقعی مرورگر Steel (STEEL_API_KEY) عنوان رو می‌گیره
 - Castbox: everest.castbox.fm/data/episode/v4?eid=
@@ -70,9 +72,9 @@ CATALOG_HOSTS = {
     "deezer": ("deezer.com", "deezer.page.link", "link.deezer.com", "dzr.page.link"),
     "tidal": ("tidal.com",),
     "anghami": ("anghami.com", "anghami.app.link"),
-    "audiomack": ("audiomack.com",),
 }
 DIRECT_HOSTS = {
+    "audiomack": ("audiomack.com",),
     "castbox": ("castbox.fm",),
     "apple_podcasts": ("podcasts.apple.com",),
     "radiojavan": ("radiojavan.com", "rj.app"),
@@ -107,7 +109,7 @@ def site_for_url(url: str) -> Optional[str]:
 # ---------------------------------------------------------------- HTTP
 
 def _get_sync(url: str, *, ua: Optional[str] = None, impersonate: Optional[str] = "chrome",
-              headers: Optional[dict] = None, follow: bool = True):
+              headers: Optional[dict] = None, follow: bool = True, proxy: Optional[str] = None):
     """GET با curl_cffi و ریدایرکت دستی؛ هر hop قبل از درخواست SSRF-چک می‌شه."""
     from curl_cffi import requests as curl_requests
 
@@ -122,6 +124,7 @@ def _get_sync(url: str, *, ua: Optional[str] = None, impersonate: Optional[str] 
         resp = curl_requests.get(
             current, headers=h or None, impersonate=impersonate if not ua else None,
             timeout=_TIMEOUT, allow_redirects=False,
+            proxies={"http": proxy, "https": proxy} if proxy else None,
         )
         if not follow or resp.status_code not in (301, 302, 303, 307, 308):
             break
@@ -353,35 +356,69 @@ async def _tidal_list(url: str) -> list[str]:
 
 
 # ---------------------------------------------------------------- Audiomack
+# صدا بدون DRM از CDN خودِ آدیومک (m4a/mp3 با URL امضاشده) میاد. همون API عمومی
+# که پلیر وب‌سایتشون صدا می‌زنه: OAuth1 دوپایه (بدون توکن کاربر) با consumer
+# key/secret عمومیِ اپ وب که تو JS خودِ audiomack.com هست (کلید عمومی اپه، نه
+# اکانت کسی). yt-dlp هنوز اندپوینت قدیمی رو می‌زنه و HTML می‌گیره.
 
 _AUDIOMACK_RE = re.compile(r"audiomack\.com/([\w.-]+)/(song|album|playlist)/([\w.-]+)", re.I)
+_AM_API = "https://api.audiomack.com/v1"
+_AM_KEY, _AM_SECRET = "audiomack-web", "bd8a07e9f23fbe9d808646b730f89b8e"
 
 
-async def _audiomack_track(url: str) -> Optional[AudioInfo]:
+def _am_signed(url: str, params: Optional[dict] = None) -> str:
+    import base64
+    import hashlib
+    import hmac
+    import secrets
+    import time
+    from urllib.parse import quote, urlencode
+
+    q = lambda v: quote(str(v), safe="~")  # noqa: E731
+    allp = {k: str(v) for k, v in (params or {}).items()}
+    allp.update({
+        "oauth_consumer_key": _AM_KEY, "oauth_signature_method": "HMAC-SHA1",
+        "oauth_timestamp": str(int(time.time())), "oauth_nonce": secrets.token_hex(16),
+        "oauth_version": "1.0",
+    })
+    base = "&".join(["GET", q(url), q("&".join(f"{q(k)}={q(v)}" for k, v in sorted(allp.items())))])
+    sig = hmac.new((q(_AM_SECRET) + "&").encode(), base.encode(), hashlib.sha1).digest()
+    allp["oauth_signature"] = base64.b64encode(sig).decode()
+    return url + "?" + urlencode(allp, quote_via=quote)
+
+
+async def _am_api(path: str, params: Optional[dict] = None, proxy: Optional[str] = None):
+    # امضا شامل timestamp/nonceـه، پس برای هر تلاش از نو ساخته می‌شه
+    return await _get_json(_am_signed(f"{_AM_API}/{path}", params), proxy=proxy)
+
+
+async def _audiomack_track(url: str, proxy: Optional[str] = None) -> Optional[AudioInfo]:
     m = _AUDIOMACK_RE.search(url)
     if not m or m.group(2).lower() != "song":
         return None
-    page = f"https://audiomack.com/{m.group(1)}/song/{m.group(3)}"
-    r = await _get(page, ua=_BOT_UA)
-    if r is None or r.status_code != 200:
+    artist_slug, slug = m.group(1), m.group(3)
+    d = await _am_api(f"music/song/{artist_slug}/{slug}")
+    song = (d or {}).get("results") or {}
+    if not song.get("id"):
         return None
-    og = _meta(r.text, "og:title") or ""
-    # «Ojuelegba by Wizkid: Listen on Audiomack»
-    og = re.sub(r":\s*Listen on Audiomack\s*$", "", og).strip()
-    if not og:
-        return None
-    title, artist = og, None
-    if " by " in og:
-        title, artist = og.rsplit(" by ", 1)
-    album = None
-    am = re.search(r'Album:\s*</?[^>]*>\s*(?:<a[^>]*>)?([^<]{1,120})<', r.text)
-    if am:
-        album = am.group(1).strip() or None
+    play = await _am_api(f"music/play/{song['id']}", {"environment": "desktop-web", "hq": "true"})
+    audio = (play or {}).get("signedUrl")
+    if not audio and proxy:
+        # بعضی آهنگ‌ها فقط تو بعضی کشورها پخش می‌شن: یه بار از پراکسی منطقه‌ای
+        play = await _am_api(f"music/play/{song['id']}", {"environment": "desktop-web", "hq": "true"}, proxy=proxy)
+        audio = (play or {}).get("signedUrl")
+    feat = song.get("featuring")
+    artist = song.get("artist") or None
+    if artist and feat and feat.lower() not in artist.lower():
+        artist = f"{artist} feat. {feat}"
     return AudioInfo(
-        title=title.strip(), artist=(artist or "").strip() or None, album=album,
-        cover_url=_meta(r.text, "og:image"),
-        duration=_int(_meta(r.text, "music:duration")),
-        source_url=page,
+        title=song.get("title") or slug,
+        artist=artist,
+        album=song.get("album") or None,
+        cover_url=song.get("image") or song.get("image_base"),
+        duration=_int(song.get("duration")),
+        source_url=f"https://audiomack.com/{artist_slug}/song/{slug}",
+        audio_url=audio,
     )
 
 
@@ -389,27 +426,15 @@ async def _audiomack_list(url: str) -> list[str]:
     m = _AUDIOMACK_RE.search(url)
     if not m or m.group(2).lower() not in ("album", "playlist"):
         return []
-    r = await _get(f"https://audiomack.com/{m.group(1)}/{m.group(2).lower()}/{m.group(3)}", ua=_BOT_UA)
-    if r is None or r.status_code != 200:
-        return []
-    # فقط ترک‌های داخل لیست اصلی (JSON-LD MusicAlbum/MusicPlaylist)؛ لینک‌های
-    # «بیشتر از این خواننده» قاطی نمی‌شن
+    kind = m.group(2).lower()
+    path = f"music/album/{m.group(1)}/{m.group(3)}" if kind == "album" else f"playlist/{m.group(1)}/{m.group(3)}"
+    d = await _am_api(path)
+    tracks = ((d or {}).get("results") or {}).get("tracks") or []
     out: dict[str, None] = {}
-    for block in re.findall(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>', r.text, re.S):
-        try:
-            data = json.loads(block)
-        except Exception:
-            continue
-        for node in data if isinstance(data, list) else [data]:
-            tracks = (node or {}).get("track") or []
-            if isinstance(tracks, dict):
-                tracks = tracks.get("itemListElement") or [tracks]
-            for t in tracks:
-                t = t.get("item", t) if isinstance(t, dict) else {}
-                u = t.get("url") or t.get("@id") or ""
-                mm = _AUDIOMACK_RE.search(u)
-                if mm and mm.group(2).lower() == "song":
-                    out.setdefault(f"https://audiomack.com/{mm.group(1)}/song/{mm.group(3)}", None)
+    for t in tracks:
+        a, sl = t.get("uploader_url_slug") or m.group(1), t.get("url_slug")
+        if sl:
+            out.setdefault(f"https://audiomack.com/{a}/song/{sl}", None)
     return list(out)
 
 
@@ -722,7 +747,8 @@ async def list_collection(site: str, url: str, steel_key: Optional[str] = None) 
     return []
 
 
-async def fetch_info(site: str, url: str, steel_key: Optional[str] = None) -> Optional[AudioInfo]:
+async def fetch_info(site: str, url: str, steel_key: Optional[str] = None,
+                     proxy: Optional[str] = None) -> Optional[AudioInfo]:
     """متادیتای یه ترک/قسمت (برای «مستقیم»ها audio_url هم پر می‌شه)."""
     try:
         if site == "apple_music":
@@ -732,7 +758,7 @@ async def fetch_info(site: str, url: str, steel_key: Optional[str] = None) -> Op
         if site == "tidal":
             return await _tidal_track(url)
         if site == "audiomack":
-            return await _audiomack_track(url)
+            return await _audiomack_track(url, proxy)
         if site == "anghami":
             return await _anghami_track(url, steel_key)
         if site == "castbox":

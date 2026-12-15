@@ -181,7 +181,7 @@ def test_apple_music_and_deezer(monkeypatch):
     assert ms.search_query(d) == "Daft Punk Harder, Better, Faster, Stronger"
 
 
-def test_tidal_and_audiomack_og(monkeypatch):
+def test_tidal_og(monkeypatch):
     class R:
         def __init__(self, text):
             self.status_code, self.text = 200, text
@@ -189,7 +189,6 @@ def test_tidal_and_audiomack_og(monkeypatch):
     pages = {
         "tidal.com/browse/track/1781868": '<meta property="og:title" content="Indigo Girls - Galileo">'
                                            '<meta property="og:image" content="https://t/c.jpg">',
-        "audiomack.com/wizkid/song/ojuelegba": '<meta property="og:title" content="Ojuelegba by Wizkid: Listen on Audiomack">',
     }
 
     async def fake(url, **kw):
@@ -198,8 +197,6 @@ def test_tidal_and_audiomack_og(monkeypatch):
     monkeypatch.setattr(ms, "_get", fake)
     t = run(ms.fetch_info("tidal", "https://listen.tidal.com/track/1781868"))
     assert (t.title, t.artist, t.cover_url) == ("Galileo", "Indigo Girls", "https://t/c.jpg")
-    a = run(ms.fetch_info("audiomack", "https://audiomack.com/wizkid/song/ojuelegba"))
-    assert (a.title, a.artist) == ("Ojuelegba", "Wizkid")
 
 
 def test_anghami_without_steel_key_is_none():
@@ -247,3 +244,34 @@ def test_geo_proxy_covers_bandcamp_mixcloud():
     assert geo_proxy_args("https://artist.bandcamp.com/track/x", "socks5h://p:1", doms) == ["--proxy", "socks5h://p:1"]
     assert geo_proxy_args("https://www.mixcloud.com/a/b/", "socks5h://p:1", doms) == ["--proxy", "socks5h://p:1"]
     assert geo_proxy_args("https://soundcloud.com/a/b", "socks5h://p:1", doms) == []
+
+
+def test_audiomack_direct_stream(monkeypatch):
+    """آدیومک: متادیتا + لینک امضاشده‌ی خودِ CDN (نه یوتیوب)، با امضای OAuth1."""
+    calls = []
+
+    async def fake(url, proxy=None, **kw):
+        calls.append((url, proxy))
+        assert "oauth_signature=" in url and "oauth_consumer_key=audiomack-web" in url
+        if "/music/song/wizkid/ojuelegba" in url:
+            return {"results": {"id": 13896352, "title": "Ojuelegba", "artist": "Wizkid", "duration": "217",
+                                "image": "https://i.audiomack.com/c.webp"}}
+        if "/music/play/13896352" in url:
+            return {"signedUrl": "https://music.audiomack.com/albums/wizkid/ayo/hq/1.m4a?Expires=1"} if proxy else {}
+        if "/music/album/wizkid/ayo" in url:
+            return {"results": {"tracks": [{"uploader_url_slug": "wizkid", "url_slug": "jaiye-jaiye-1"},
+                                           {"uploader_url_slug": "wizkid", "url_slug": "ojuelegba"}]}}
+        return None
+
+    monkeypatch.setattr(ms, "_get_json", fake)
+    a = run(ms.fetch_info("audiomack", "https://audiomack.com/wizkid/song/ojuelegba", proxy="socks5h://p:1"))
+    assert (a.title, a.artist, a.duration) == ("Ojuelegba", "Wizkid", 217)
+    assert a.audio_url.startswith("https://music.audiomack.com/")  # بدون پراکسی خالی بود، با پراکسی گرفته شد
+    assert "audiomack" in ms.DIRECT_SITES and "audiomack" not in ms.CATALOG_SITES
+    urls = run(ms.list_collection("audiomack", "https://audiomack.com/wizkid/album/ayo"))
+    assert urls == ["https://audiomack.com/wizkid/song/jaiye-jaiye-1", "https://audiomack.com/wizkid/song/ojuelegba"]
+
+
+def test_drm_sites_stay_catalog():
+    for site in ("apple_music", "deezer", "tidal", "anghami"):
+        assert site in ms.CATALOG_SITES and site not in ms.DIRECT_SITES
