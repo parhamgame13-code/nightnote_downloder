@@ -50,10 +50,19 @@ _MARKUP_METHODS = (
 )
 
 
-def _safe_parse_mode(pm: Any) -> bool:
-    # None یا سنتینلِ حل‌نشده‌ی Default → یعنی پیش‌فرض بات (HTML) اعمال
-    # می‌شه؛ رشته‌ی صریح "HTML" هم قابل‌قبوله.
-    return pm is None or isinstance(pm, Default) or pm == "HTML"
+def _safe_parse_mode(pm: Any, bot: Any = None) -> bool:
+    # فقط وقتی پیام واقعاً با HTML رندر می‌شه تگ tg-emoji بذار؛ وگرنه تگ
+    # خام تو متن دیده می‌شه (باگ 2026-12-15: بات ورکر پیش‌فرض HTML نداره
+    # و پیام «تو صف دانلود» با تگ خام رفت تو گروه).
+    #   "HTML" صریح → امن
+    #   سنتینل Default → پیش‌فرض خودِ بات تصمیم می‌گیره
+    #   None صریح → متن ساده، ناامن
+    if pm == "HTML":
+        return True
+    if isinstance(pm, Default):
+        default_pm = getattr(getattr(bot, "default", None), "parse_mode", None)
+        return default_pm == "HTML"
+    return False
 
 
 class PremiumEmojiRequestMiddleware(BaseRequestMiddleware):
@@ -74,12 +83,12 @@ class PremiumEmojiRequestMiddleware(BaseRequestMiddleware):
             else:
                 pm = getattr(method, "parse_mode", None)
                 text = getattr(method, "text", None)
-                if _safe_parse_mode(pm) and text:
+                if _safe_parse_mode(pm, bot) and text:
                     method.text = await render_message_emoji(text)
         elif isinstance(method, _CAPTION_METHODS):
             pm = getattr(method, "parse_mode", None)
             caption = getattr(method, "caption", None)
-            if _safe_parse_mode(pm) and caption:
+            if _safe_parse_mode(pm, bot) and caption:
                 method.caption = await render_message_emoji(caption)
         elif isinstance(method, _RICH_METHODS):
             rich = getattr(method, "rich_message", None)
@@ -88,7 +97,7 @@ class PremiumEmojiRequestMiddleware(BaseRequestMiddleware):
         elif isinstance(method, SendMediaGroup):
             for item in method.media or []:
                 caption = getattr(item, "caption", None)
-                if caption and _safe_parse_mode(getattr(item, "parse_mode", None)):
+                if caption and _safe_parse_mode(getattr(item, "parse_mode", None), bot):
                     item.caption = await render_message_emoji(caption)
 
         if isinstance(method, _MARKUP_METHODS):

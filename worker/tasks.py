@@ -1692,6 +1692,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 try:
                                     sub_status_msg = await bot.send_message(
                                         job.chat_id, "⏳ تو صف دانلود...",
+                                        parse_mode="HTML",
                                         reply_to_message_id=job.message_id or None,
                                     )
                                     sub_job = await DownloadJobCRUD.create(
@@ -1999,6 +2000,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 try:
                                     sub_status_msg = await bot.send_message(
                                         job.chat_id, "⏳ تو صف دانلود...",
+                                        parse_mode="HTML",
                                         reply_to_message_id=job.message_id or None,
                                     )
                                     sub_job = await DownloadJobCRUD.create(

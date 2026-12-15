@@ -42,3 +42,28 @@ def test_render_button_emoji():
     clean, emoji_id = asyncio.run(pe.render_button_emoji("⚙️ تنظیمات"))
     assert clean == "تنظیمات"
     assert emoji_id and emoji_id.isdigit()
+
+
+def test_safe_parse_mode_effective():
+    from aiogram.client.default import Default
+    import importlib.util
+    import pathlib
+
+    spec = importlib.util.spec_from_file_location(
+        "premium_emoji_middleware",
+        pathlib.Path(__file__).parent.parent / "bot" / "premium_emoji_middleware.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _safe_parse_mode = mod._safe_parse_mode
+
+    class _Bot:
+        def __init__(self, pm):
+            self.default = type("D", (), {"parse_mode": pm})()
+
+    assert _safe_parse_mode("HTML")
+    assert not _safe_parse_mode(None)
+    assert not _safe_parse_mode("MarkdownV2")
+    assert _safe_parse_mode(Default("parse_mode"), _Bot("HTML"))
+    assert not _safe_parse_mode(Default("parse_mode"), _Bot(None))
+    assert not _safe_parse_mode(Default("parse_mode"), None)
