@@ -4,3 +4,8 @@ from pathlib import Path
 # ریشه‌ی پروژه رو به sys.path اضافه می‌کنیم تا import هایی مثل
 # `from utils.link_detector import ...` بدون نصب پکیج هم کار کنن.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# تست‌ها هیچ‌وقت Local Bot API Server واقعی دانلود/اجرا نکنن (build_bot_session)
+import os  # noqa: E402
+
+os.environ.setdefault("NN_BOT_API_ENSURED", "1")

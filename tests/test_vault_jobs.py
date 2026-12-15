@@ -19,7 +19,7 @@ def test_helpers():
 def test_build_cmd_and_parse(tmp_path):
     cmd = vj.build_cmd(["yt-dlp"], "https://www.youtube.com/watch?v=x", tmp_path, ["--foo"])
     assert cmd[:3] == ["yt-dlp", "--foo", "https://www.youtube.com/watch?v=x"]
-    assert "-x" in cmd and "--no-playlist" in cmd and f"{vj.MAX_AUDIO_MB}M" in cmd
+    assert "-x" in cmd and "--no-playlist" in cmd and f"{vj.max_audio_mb()}M" in cmd
     out = 'noise\n{"filepath": "/tmp/a.mp3", "duration": 245.0, "title": "T", "uploader": "U", "webpage_url": "u"}\n'
     assert vj.parse_print(out)["duration"] == 245.0
     assert vj.parse_print("nothing") is None

@@ -180,6 +180,15 @@ def main() -> int:
     except Exception:
         pass
 
+    # Local Bot API Server (آپلود تا ۲ گیگ): اگه روی LOCAL_BOT_API_URL چیزی نیست،
+    # خودکار دانلود/اجرا می‌شه؛ اگه نشد، env به ابری (۵۰ مگ) برمی‌گرده - هیچ‌وقت کرش نه
+    try:
+        from utils.bot_api_server import ensure_for_launcher
+
+        print(f"[run_all] Local Bot API: {ensure_for_launcher(ROOT)}", flush=True)
+    except Exception as e:
+        print(f"[run_all] چک Local Bot API ناموفق: {type(e).__name__}", flush=True)
+
     run_logs_dir = _writable_logs_dir()
     processes = _build_process_list()
     if not processes:

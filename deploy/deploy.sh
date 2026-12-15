@@ -646,6 +646,14 @@ if [ "$USE_LOCAL" = "1" ]; then
     else
         fail "Docker در دسترس نیست (مثلاً داخل کانتینر/OpenVZ)."
     fi
+    if [ "$LOCAL_READY" != "1" ] && [ "$DRY_RUN" != "1" ]; then
+        # بدون Docker: باینری آماده‌ی telegram-bot-api (بدون root) دانلود و اجرا می‌شه؛
+        # run.py هم موقع هر استارت همین کار رو می‌کنه و ناظرش اگه مرد بالا میارتش
+        info "اجرای Local Bot API بدون Docker (باینری آماده) ..."
+        if as_svc bash -c "cd '$INSTALL_DIR' && DATA_DIR='$DATA_DIR' LOCAL_BOT_API_URL='http://127.0.0.1:${BOT_API_PORT}' python3 -m utils.bot_api_server" 2>&1 | tail -n 3 | grep -qE "^(started|running)$"; then
+            LOCAL_READY=1; ok "Local Bot API Server (بدون Docker) بالاست."
+        fi
+    fi
     if [ "$LOCAL_READY" != "1" ]; then
         warn "Local Bot API کنار گذاشته شد — سقف آپلود ۵۰ مگ. بعد از رفع مشکل همین دستور رو دوباره بزن."
         USE_LOCAL=0

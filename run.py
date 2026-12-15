@@ -79,6 +79,14 @@ def main() -> int:
     log_files = []
     run_logs_dir = ROOT / "logs"
     run_logs_dir.mkdir(exist_ok=True)
+    # Local Bot API Server: اگه Docker/سرویس جدا روی پورت نیست، خودکار دانلود/اجرا؛
+    # وگرنه برگشت امن به ابری (۵۰ مگ) - نتیجه تو env پروسه‌های فرزند می‌ره
+    try:
+        from utils.bot_api_server import ensure_for_launcher
+
+        print(f"[run.py] Local Bot API: {ensure_for_launcher(ROOT)}", flush=True)
+    except Exception as e:
+        print(f"[run.py] چک Local Bot API ناموفق: {type(e).__name__}", flush=True)
     try:
         for name, cmd in _build_process_list():
             print(f"[run.py] در حال اجرای {name}: {' '.join(cmd)}")

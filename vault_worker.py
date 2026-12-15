@@ -26,7 +26,14 @@ async def main() -> None:
     from worker.vault_bot import LiteBot
 
     # بدون aiogram (~۱۵۰ مگ RAM کمتر)؛ LiteBot هیچ‌وقت getUpdates صدا نمی‌زنه → 409 نمی‌شه
-    bot = LiteBot(settings.BOT_TOKEN)
+    # Local Bot API Server (آپلود تا ۲ گیگ) اگه روشنه؛ اجرای مستقیم بدون لانچر هم خودش
+    # سرور رو بالا میاره یا به ابر (۵۰ مگ) برمی‌گرده
+    from bot.config import ensure_bot_api_once
+
+    ensure_bot_api_once()
+    base = settings.LOCAL_BOT_API_URL if settings.USE_LOCAL_BOT_API_SERVER else "https://api.telegram.org"
+    bot = LiteBot(settings.BOT_TOKEN, base=base)
+    logger.info(f"[vault-only] Bot API: {'local' if settings.USE_LOCAL_BOT_API_SERVER else 'cloud'}")
     try:
         task = vault_jobs.start(bot)
         if task is None:

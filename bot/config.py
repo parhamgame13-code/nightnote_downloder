@@ -193,6 +193,25 @@ class Settings(BaseSettings):
 settings = Settings()
 
 
+_bot_api_checked = False
+
+
+def ensure_bot_api_once() -> None:
+    """یک بار در هر پروسه: اگه Local Bot API روشنه ولی لانچر (run_all/run.py) چکش
+    نکرده، utils.bot_api_server سرور رو دانلود/اجرا می‌کنه یا settings رو به ابری
+    (۵۰ مگ) برمی‌گردونه. هیچ‌وقت exception نمی‌ده."""
+    global _bot_api_checked
+    if _bot_api_checked:
+        return
+    _bot_api_checked = True
+    try:
+        from utils.bot_api_server import apply_to_settings
+
+        apply_to_settings(settings)
+    except Exception:
+        pass
+
+
 def build_bot_session():
     """یه AiohttpSession می‌سازه با timeout بزرگ‌تر از پیش‌فرض ۶۰ ثانیه‌ی
     aiogram (که برای آپلود فایل‌های حجیم مثل ویدیوی ۱.۵ گیگ کافی نیست).
@@ -203,6 +222,9 @@ def build_bot_session():
     from aiogram.client.session.aiohttp import AiohttpSession
 
     kwargs = {"timeout": settings.BOT_SESSION_TIMEOUT}
+
+    # اجرای مستقیم (بدون run_all/run.py): خودش Local Bot API رو بالا میاره یا به ابر برمی‌گرده
+    ensure_bot_api_once()
 
     if not settings.USE_LOCAL_BOT_API_SERVER:
         proxy = (

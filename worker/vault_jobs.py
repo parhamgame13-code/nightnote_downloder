@@ -44,6 +44,17 @@ LOCK_TTL = 900
 LOCK_POLL = 15
 LOCK_WAIT_MAX = 8 * 60
 MAX_AUDIO_MB = 49  # Bot API ابری: سقف آپلود ۵۰ مگ
+LOCAL_MAX_AUDIO_MB = 1990  # Local Bot API Server: تا ۲ گیگ
+
+
+def max_audio_mb() -> int:
+    """سقف حجم آهنگ انبار: با Local Bot API Server تا ۲ گیگ، وگرنه ۴۹ مگ."""
+    try:
+        from bot.config import settings
+
+        return LOCAL_MAX_AUDIO_MB if settings.USE_LOCAL_BOT_API_SERVER else MAX_AUDIO_MB
+    except Exception:
+        return MAX_AUDIO_MB
 JOB_MAX_AGE = 15 * 60  # job قدیمی‌تر از این (مثلاً بعد از ری‌استارت طولانی) فقط «ناموفق» گزارش می‌شه
 
 
@@ -80,7 +91,7 @@ def build_cmd(ytdlp: list[str], src: str, out_dir: Path, extra: Optional[list[st
     return [
         *ytdlp, *(extra or []), src,
         "-x", "--audio-format", "mp3", "--audio-quality", "0",
-        "--no-playlist", "--max-filesize", f"{MAX_AUDIO_MB}M",
+        "--no-playlist", "--max-filesize", f"{max_audio_mb()}M",
         "--match-filter", "duration < 1200",
         "--write-thumbnail", "--convert-thumbnails", "jpg",
         "--no-progress", "--no-warnings",
@@ -525,7 +536,7 @@ class VaultJobs:
                 await self.notify({**base, "ok": False, "error": err or "download failed"})
                 return
             path = Path(info["filepath"])
-            if path.stat().st_size > MAX_AUDIO_MB * 1024 * 1024:
+            if path.stat().st_size > max_audio_mb() * 1024 * 1024:
                 await self.notify({**base, "ok": False, "error": "too big"})
                 return
             title = clean_name(job.get("title") or info.get("title") or path.stem, 200)
