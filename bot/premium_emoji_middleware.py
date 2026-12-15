@@ -112,7 +112,15 @@ def _restore(method: Any, snap: dict) -> None:
                 pass
     rich = getattr(method, "rich_message", None)
     if rich is not None and "rich" in snap:
-        rich.html, rich.markdown = snap["rich"]
+        # InputRichMessage فریزده‌ست؛ mutate کردن html/markdown خطای
+        # frozen_instance می‌ده — نسخه‌ی جدید با model_copy بساز.
+        html, markdown = snap["rich"]
+        try:
+            method.rich_message = rich.model_copy(
+                update={"html": html, "markdown": markdown}
+            )
+        except Exception:
+            pass
     media = getattr(method, "media", None)
     if isinstance(media, list) and "media_captions" in snap:
         for item, caption in zip(media, snap["media_captions"]):
@@ -176,7 +184,7 @@ class PremiumEmojiRequestMiddleware(BaseRequestMiddleware):
             # EditMessageText ممکنه به‌جای text، rich_message داشته باشه
             rich = getattr(method, "rich_message", None)
             if rich is not None:
-                await self._render_rich(rich)
+                method.rich_message = await self._render_rich(rich)
             else:
                 pm = getattr(method, "parse_mode", None)
                 text = getattr(method, "text", None)
@@ -190,7 +198,7 @@ class PremiumEmojiRequestMiddleware(BaseRequestMiddleware):
         elif isinstance(method, _RICH_METHODS):
             rich = getattr(method, "rich_message", None)
             if rich is not None:
-                await self._render_rich(rich)
+                method.rich_message = await self._render_rich(rich)
         elif isinstance(method, SendMediaGroup):
             for item in method.media or []:
                 caption = getattr(item, "caption", None)
@@ -221,8 +229,21 @@ class PremiumEmojiRequestMiddleware(BaseRequestMiddleware):
                             )
 
     @staticmethod
-    async def _render_rich(rich) -> None:
+    async def _render_rich(rich):
+        # InputRichMessage مدل فریزده‌ی pydantic ـه؛ به‌جای mutate کردن،
+        # نسخه‌ی رندرشده رو با model_copy برمی‌گردونیم تا caller جاش بذاره.
+        # (باگ 2026-12-15: mutate مستقیم frozen_instance می‌داد و رندر
+        # پریمیوم پیام‌های ریچ همیشه به ارسال ساده فال‌بک می‌کرد.)
         if getattr(rich, "html", None):
-            rich.html = await render_rich_emoji(rich.html)
-        elif getattr(rich, "markdown", None):
-            rich.markdown = await render_rich_emoji(rich.markdown, markdown=True)
+            return rich.model_copy(
+                update={"html": await render_rich_emoji(rich.html)}
+            )
+        if getattr(rich, "markdown", None):
+            return rich.model_copy(
+                update={
+                    "markdown": await render_rich_emoji(
+                        rich.markdown, markdown=True
+                    )
+                }
+            )
+        return rich

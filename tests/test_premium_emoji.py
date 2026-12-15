@@ -67,3 +67,25 @@ def test_safe_parse_mode_effective():
     assert _safe_parse_mode(Default("parse_mode"), _Bot("HTML"))
     assert not _safe_parse_mode(Default("parse_mode"), _Bot(None))
     assert not _safe_parse_mode(Default("parse_mode"), None)
+
+
+def test_middleware_renders_frozen_rich_message():
+    # InputRichMessage فریزده‌ست؛ میدلور باید با model_copy نسخه‌ی
+    # رندرشده بسازه، نه mutate کنه (باگ frozen_instance در لاگ سرور).
+    import os
+
+    os.environ.setdefault("BOT_TOKEN", "123456:test")
+    from aiogram.methods import EditMessageText
+    from aiogram.types import InputRichMessage
+
+    from bot.premium_emoji_middleware import PremiumEmojiRequestMiddleware
+
+    _prime()
+    method = EditMessageText(
+        chat_id=1, message_id=2,
+        rich_message=InputRichMessage(markdown="## ⏳ در حال دانلود", is_rtl=True),
+    )
+    mw = PremiumEmojiRequestMiddleware()
+    asyncio.run(mw._apply(bot=None, method=method))
+    assert "](tg://emoji?id=" in method.rich_message.markdown
+    assert method.rich_message.is_rtl is True
