@@ -291,6 +291,20 @@ def test_worker_extra_args(monkeypatch, tmp_path):
     assert tasks.MP3_FROM_VIDEO_QUALITY == "mp3v"
 
 
+def test_worker_geo_proxy_concurrent_fragments(monkeypatch):
+    import worker.tasks as tasks
+
+    monkeypatch.setattr(tasks.settings, "COOKIES_FILE", None)
+    monkeypatch.setattr(tasks.settings, "GEO_PROXY", "socks5h://127.0.0.1:1")
+    monkeypatch.setattr(tasks.settings, "GEO_PROXY_FRAGMENTS", 8)
+    ph = tasks._extra_args("https://www.pornhub.com/view_video.php?viewkey=x")
+    assert ph[-4:] == ["--proxy", "socks5h://127.0.0.1:1", "--concurrent-fragments", "8"]
+    other = tasks._extra_args("https://www.example.com/v/1")
+    assert "--concurrent-fragments" not in other and "--proxy" not in other
+    monkeypatch.setattr(tasks.settings, "GEO_PROXY_FRAGMENTS", 1)
+    assert "--concurrent-fragments" not in tasks._extra_args("https://www.pornhub.com/view_video.php?viewkey=x")
+
+
 def test_style_fallback_keeps_colors_when_retry_also_fails():
     mw = ButtonStyleFallbackMiddleware()
 

@@ -147,7 +147,14 @@ def _extra_args(url: str) -> list[str]:
     if generic_cookie and not is_special:
         args += ytdlp_cookie_args(generic_cookie)
     from utils.ytdlp_extra import geo_proxy_args
-    args += geo_proxy_args(url, getattr(settings, "GEO_PROXY", None), getattr(settings, "GEO_PROXY_DOMAINS", ""))
+    _geo = geo_proxy_args(url, getattr(settings, "GEO_PROXY", None), getattr(settings, "GEO_PROXY_DOMAINS", ""))
+    args += _geo
+    if _geo:
+        # سرور CDN پورن‌هاب از پشت پروکسی برای هر اتصال فقط ~۱.۴MB/s می‌ده (خودِ تونل
+        # ~۱۴MB/s جا داره) - دانلود موازی تکه‌های HLS: تست ۵۱MB از ۴۷ ثانیه به ۱۲ ثانیه
+        _n = int(getattr(settings, "GEO_PROXY_FRAGMENTS", 8) or 1)
+        if _n > 1:
+            args += ["--concurrent-fragments", str(_n)]
     return args
 
 
