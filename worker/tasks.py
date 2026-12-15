@@ -1151,6 +1151,165 @@ async def _run_ytdlp_with_progress(
     return proc.returncode, stderr_text
 
 
+# سایت‌های «کاتالوگ» (DRM؛ متادیتا از سایت، صدا از یوتیوب) و «مستقیم» (فایل صوتی
+# آزاد از API خودِ سایت) - utils/music_sources
+_CATALOG_AUDIO_SITES = frozenset({
+    SiteType.SPOTIFY.value, SiteType.APPLE_MUSIC.value, SiteType.DEEZER.value,
+    SiteType.TIDAL.value, SiteType.ANGHAMI.value, SiteType.AUDIOMACK.value,
+})
+_DIRECT_AUDIO_SITES = frozenset({
+    SiteType.CASTBOX.value, SiteType.APPLE_PODCASTS.value, SiteType.RADIOJAVAN.value,
+})
+
+
+def _SITE_FA(site: Optional[str]) -> str:
+    from utils.music_sources import SITE_NAMES
+    return SITE_NAMES.get(site or "", site or "این سایت")
+
+
+def _audio_duration(path) -> Optional[int]:
+    """مدت واقعی فایل صوتی (ثانیه) - برای send_audio؛ None اگه خونده نشد."""
+    try:
+        import mutagen
+
+        f = mutagen.File(str(path))
+        length = getattr(getattr(f, "info", None), "length", None)
+        return int(round(length)) if length else None
+    except Exception:
+        return None
+
+
+def _fix_audio_extension(path: Path) -> Path:
+    """فایل‌هایی که از CDN پادکست بدون پسوند درست میان (مثلاً .../play/123)
+    با ffprobe شناسایی و به .mp3/.m4a تغییر نام داده می‌شن تا تلگرام صوت بشناسه."""
+    from utils.ytdlp_extra import AUDIO_EXTS
+    if path.suffix.lower() in AUDIO_EXTS:
+        return path
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=format_name", "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True, text=True, timeout=30,
+        ).stdout.strip().lower()
+    except Exception:
+        out = ""
+    ext = ".mp3" if "mp3" in out else ".m4a" if ("mp4" in out or "m4a" in out or "mov" in out) else (
+        ".ogg" if "ogg" in out else ".mp3")
+    new = path.with_suffix(ext) if path.suffix else Path(str(path) + ext)
+    path.rename(new)
+    return new
+
+
+async def _fan_out_audio_tracks(session, job, job_id: int, track_urls: list[str]) -> int:
+    """هر ترک آلبوم/پلی‌لیست یه job جدا (همون الگوی اسپاتیفای/ساندکلاود)؛
+    پیام والد به پیشرفت «X از N» تبدیل می‌شه. تعداد jobهای ساخته‌شده رو برمی‌گردونه."""
+    total = len(track_urls)
+    batch = str(job_id)
+    spawned = 0
+    for idx, track_url in enumerate(track_urls, start=1):
+        if await _job_is_cancelled(job_id):
+            await DownloadJobCRUD.cancel_playlist(session, batch)
+            return spawned
+        try:
+            sub_job = await DownloadJobCRUD.create(
+                session,
+                user_id=job.user_id, chat_id=job.chat_id, message_id=job.message_id,
+                status_message_id=None, url=track_url, detected_site=job.detected_site,
+                raw_domain=urlparse(track_url).netloc.lower(), file_type=FileType.AUDIO,
+                playlist_id=batch, playlist_index=idx, playlist_total=total,
+            )
+            download_file.delay(sub_job.id, "best")
+            spawned += 1
+        except Exception as e:
+            logger.warning(f"ساخت job جدا برای ترک {track_url} (job {job_id}) ناموفق بود: {e}")
+    parent_done = await DownloadJobCRUD.update_status(session, job_id, DownloadStatus.DONE)
+    if parent_done and job.status_message_id:
+        try:
+            if spawned:
+                await bot.edit_message_text(
+                    f"🎧 {spawned} تا آهنگ از این آلبوم/پلی‌لیست پیدا شد، شروع دانلود...\n{_progress_bar(0)}",
+                    chat_id=job.chat_id, message_id=job.status_message_id, parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="❌ لغو همه", callback_data=f"cancel_dl:{job_id}", style="danger")
+                    ]]),
+                )
+                poll_playlist_progress.apply_async(args=[job_id, batch], countdown=8)
+            else:
+                await bot.edit_message_text(
+                    "❌ هیچ‌کدوم از ترک‌های این آلبوم/پلی‌لیست قابل صف‌کردن نبودن.",
+                    chat_id=job.chat_id, message_id=job.status_message_id, parse_mode="HTML",
+                )
+        except Exception:
+            pass
+    return spawned
+
+
+async def _download_direct_audio_source(session, job, job_id: int, temp_dir: Path, status, details,
+                                        max_size_mb) -> Optional[Path]:
+    """کست‌باکس / اپل‌پادکست / رادیوجوان: لینک واقعی فایل صوتی از API عمومی
+    خودِ سایت، دانلود مستقیم، تگ و کاور. خطا = پیام شکست به کاربر و None.
+    آلبوم/پلی‌لیست (رادیوجوان) فن‌اوت می‌شه و None برمی‌گرده (کار تمومه)."""
+    from utils import music_sources as ms
+
+    site = job.detected_site
+    fa = _SITE_FA(site)
+
+    async def _fail(reason: str, tech: Optional[str] = None):
+        await DownloadJobCRUD.update_status(
+            session, job_id, DownloadStatus.FAILED, error_msg=(tech or reason)[:255]
+        )
+        await DownloadStatsCRUD.increment_today(session, successful=False, site=site)
+        await _notify_failure(job.chat_id, job_id, reason, message_id=job.message_id, tech_detail=tech)
+        await _delete_status_message(job)
+        _remove_job_dir(job_id)
+        return None
+
+    try:
+        if ms.is_collection(site, job.url):
+            urls = await ms.list_collection(site, job.url)
+            if not urls:
+                return await _fail(f"نتونستم لیست ترک‌های این آلبوم/پلی‌لیست رو از {fa} بگیرم.")
+            await _fan_out_audio_tracks(session, job, job_id, urls)
+            _remove_job_dir(job_id)
+            return None
+
+        info = await ms.fetch_info(site, job.url, getattr(settings, "STEEL_API_KEY", None))
+        if not info or not info.audio_url:
+            return await _fail(
+                f"نتونستم فایل صوتی این لینک رو از {fa} پیدا کنم. ممکنه لینک اشتباه/حذف‌شده باشه "
+                "یا فقط برای اعضای ویژه باشه.",
+                f"{site}: resolver returned nothing for {job.url[:120]}",
+            )
+        await DownloadJobCRUD.update_status(
+            session, job_id, DownloadStatus.DOWNLOADING,
+            title=info.title, artist=info.artist, album=info.album,
+            thumbnail_url=info.cover_url, duration=info.duration,
+        )
+        if info.audio_url.split("?")[0].lower().endswith(".m3u8"):
+            path = await _download_hls_with_ffmpeg(info.audio_url, temp_dir, "audio.m4a", max_size_mb=max_size_mb)
+        else:
+            path = await _download_generic_file(
+                info.audio_url, temp_dir, status=status, details=details,
+                name_hint=info.title, max_size_mb=max_size_mb,
+            )
+        if not path or not path.exists() or path.stat().st_size == 0:
+            return await _fail(f"دانلود فایل صوتی از {fa} ناموفق بود.", f"{site}: empty file")
+        path = await asyncio.to_thread(_fix_audio_extension, path)
+        try:
+            await ms.tag_audio(path, info.title, info.artist, info.album, info.cover_url)
+        except Exception as e:
+            logger.warning(f"تگ‌گذاری فایل {site} برای job {job_id} ناموفق بود: {e}")
+        real = _audio_duration(path)
+        if real:
+            await DownloadJobCRUD.update_status(session, job_id, DownloadStatus.DOWNLOADING, duration=real)
+        return path
+    except Exception as e:
+        logger.error(f"دانلود {site} برای job {job_id} ناموفق بود: {e}")
+        return await _fail(
+            _classify_download_error(e) or f"دانلود از {fa} به مشکل خورد.",
+            str(e),
+        )
+
+
 async def _probe_soundcloud_playlist_tracks(url: str) -> Optional[list[str]]:
     """با --flat-playlist می‌پرسه این لینک ساندکلاود یه ترک تکیه یا پلی‌لیست/ست.
 
@@ -1160,7 +1319,9 @@ async def _probe_soundcloud_playlist_tracks(url: str) -> Optional[list[str]]:
     شد، None برمی‌گردونه (یعنی: caller باید مسیر تک‌فایل معمولی رو بره).
     """
     try:
-        list_cmd = [*YTDLP_CMD, '--flat-playlist', '--print', '%(webpage_url)s', url]
+        from utils.ytdlp_extra import geo_proxy_args
+        _geo = geo_proxy_args(url, getattr(settings, "GEO_PROXY", None), getattr(settings, "GEO_PROXY_DOMAINS", ""))
+        list_cmd = [*YTDLP_CMD, '--flat-playlist', *_geo, '--print', '%(webpage_url)s', url]
         list_proc = await asyncio.create_subprocess_exec(
             *list_cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -2053,25 +2214,37 @@ def download_file(self, job_id: int, quality: str = "best"):
                         _remove_job_dir(job_id)
                         return None
 
-                elif job.detected_site == SiteType.SPOTIFY.value:
+                elif job.detected_site in _CATALOG_AUDIO_SITES:
+                    # همین مسیر برای سایت‌های «کاتالوگ» دیگه هم هست (اپل‌موزیک،
+                    # دیزر، تایدال، انغامی، آدیومک - utils/music_sources): همه DRM
+                    # دارن، متادیتا از خودِ سایت و صدا از یوتیوب/ساندکلاود.
                     # اسپاتیفای DRM داره - نمی‌شه مستقیم ازش صدا گرفت. متادیتای
                     # واقعی (اسم/خواننده/کاور) رو از تگ‌های meta خودِ صفحه
                     # می‌گیریم (utils/spotify_downloader.py)، و خودِ صدا رو با
                     # جست‌وجوی همون آهنگ تو یوتیوب دانلود می‌کنیم.
                     try:
+                        from utils import music_sources as _ms
                         from utils.spotify_downloader import (
                             fetch_spotify_track, is_playlist_or_album,
-                            build_search_query, tag_audio_file,
+                            build_search_query,
                         )
 
-                        if is_playlist_or_album(job.url):
-                            from utils.spotify_downloader import fetch_spotify_playlist_tracks
+                        _is_spotify = job.detected_site == SiteType.SPOTIFY.value
+                        _site_fa = _ms.SITE_NAMES.get(job.detected_site, job.detected_site)
+                        _steel_key = getattr(settings, "STEEL_API_KEY", None)
+                        _cat_url = job.url if _is_spotify else await _ms.canonicalize(job.detected_site, job.url)
+                        if (is_playlist_or_album(job.url) if _is_spotify
+                                else _ms.is_collection(job.detected_site, _cat_url)):
+                            if _is_spotify:
+                                from utils.spotify_downloader import fetch_spotify_playlist_tracks
 
-                            track_urls = await fetch_spotify_playlist_tracks(job.url)
+                                track_urls = await fetch_spotify_playlist_tracks(job.url)
+                            else:
+                                track_urls = await _ms.list_collection(job.detected_site, _cat_url, _steel_key)
                             if not track_urls:
                                 raise RuntimeError(
-                                    "نتونستم لیست ترک‌های این پلی‌لیست/آلبوم رو از اسپاتیفای "
-                                    "بگیرم. ممکنه لینک خصوصی/نامعتبر باشه یا اسپاتیفای صفحه‌ش "
+                                    f"نتونستم لیست ترک‌های این پلی‌لیست/آلبوم رو از {_site_fa} "
+                                    "بگیرم. ممکنه لینک خصوصی/نامعتبر باشه یا سایت صفحه‌ش "
                                     "رو عوض کرده باشه."
                                 )
 
@@ -2107,7 +2280,8 @@ def download_file(self, job_id: int, quality: str = "best"):
                                         message_id=job.message_id,
                                         status_message_id=None,
                                         url=track_url,
-                                        detected_site=SiteType.SPOTIFY.value,
+                                        detected_site=job.detected_site,
+                                        raw_domain=urlparse(track_url).netloc.lower(),
                                         file_type=FileType.AUDIO,
                                         playlist_id=playlist_batch_id,
                                         playlist_index=idx,
@@ -2162,9 +2336,19 @@ def download_file(self, job_id: int, quality: str = "best"):
                             _remove_job_dir(job_id)
                             return None
 
-                        track = await fetch_spotify_track(job.url)
-                        if not track:
-                            raise RuntimeError("اطلاعات این آهنگ از اسپاتیفای گرفته نشد")
+                        if _is_spotify:
+                            track = await fetch_spotify_track(job.url)
+                        else:
+                            track = await _ms.fetch_info(job.detected_site, _cat_url, _steel_key)
+                        if not track or not track.title:
+                            raise RuntimeError(f"اطلاعات این آهنگ از {_site_fa} گرفته نشد")
+                        # عنوان/خواننده‌ی واقعی همون اول تو پیام وضعیت و دیتابیس
+                        await DownloadJobCRUD.update_status(
+                            session, job_id, DownloadStatus.DOWNLOADING,
+                            title=track.title, artist=track.artist,
+                            album=getattr(track, "album", None),
+                            thumbnail_url=getattr(track, "cover_url", None),
+                        )
 
                         # صدای واقعی رو از یوتیوب (با جست‌وجوی نام آهنگ+خواننده)
                         # دانلود می‌کنیم - اسپاتیفای DRM داره و نمی‌شه مستقیم ازش
@@ -2178,6 +2362,10 @@ def download_file(self, job_id: int, quality: str = "best"):
                                             "remix", "cover", "karaoke", "instrumental", "live")
                                 if w not in (track.title or "").lower()]
                         _mf = "title !~= '(?i)(" + "|".join(_bad) + ")'" if _bad else None
+                        # مدت واقعی ترک (اگه سایت داد): نسخه‌های ۱۰ ساعته/تیزر رد می‌شن
+                        _dur_f = _ms.duration_filter(getattr(track, "duration", None))
+                        if _dur_f:
+                            _mf = f"{_mf} & {_dur_f}" if _mf else _dur_f
                         _filter_args = (["--match-filter", _mf] if _mf else []) + ["--max-downloads", "1"]
                         cmd = [
                             *YTDLP_CMD,
@@ -2278,7 +2466,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 returncode = returncode or 1
 
                         # فال‌بک ۲: spotidown.co با مرورگر ابری Steel (MP3 کامل ۳۲۰)
-                        if returncode != 0 and settings.STEEL_API_KEY:
+                        if returncode != 0 and settings.STEEL_API_KEY and _is_spotify:
                             await status.update(
                                 _status_text(
                                     "🔁", "امتحان با spotidown (مرورگر ابری)...",
@@ -2357,21 +2545,26 @@ def download_file(self, job_id: int, quality: str = "best"):
                             )
 
                         try:
-                            await tag_audio_file(file_path, track)
-                        except Exception as e:
-                            logger.warning(f"تگ‌گذاری فایل اسپاتیفای برای job {job_id} ناموفق بود: {e}")
-
-                        if not job.title:
-                            await DownloadJobCRUD.update_status(
-                                session, job_id, DownloadStatus.DOWNLOADING,
-                                title=track.title, artist=track.artist,
+                            await _ms.tag_audio(
+                                file_path, track.title, track.artist,
+                                getattr(track, "album", None), getattr(track, "cover_url", None),
                             )
+                        except Exception as e:
+                            logger.warning(f"تگ‌گذاری فایل {job.detected_site} برای job {job_id} ناموفق بود: {e}")
+
+                        await DownloadJobCRUD.update_status(
+                            session, job_id, DownloadStatus.DOWNLOADING,
+                            title=track.title, artist=track.artist,
+                            album=getattr(track, "album", None),
+                            thumbnail_url=getattr(track, "cover_url", None),
+                            duration=_audio_duration(file_path),
+                        )
                     except Exception as e:
                         await DownloadJobCRUD.update_status(
                             session, job_id, DownloadStatus.FAILED,
-                            error_msg=f"خطا در دانلود از اسپاتیفای: {str(e)[:255]}"
+                            error_msg=f"خطا در دانلود از {job.detected_site}: {str(e)[:255]}"
                         )
-                        logger.error(f"خطا در دانلود اسپاتیفای برای job {job_id}: {e}")
+                        logger.error(f"خطا در دانلود {job.detected_site} برای job {job_id}: {e}")
                         await DownloadStatsCRUD.increment_today(session, successful=False, site=job.detected_site)
                         is_playlist_error = "پلی‌لیست" in str(e) or "آلبوم" in str(e)
                         await _notify_failure(
@@ -2380,7 +2573,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                             # رو نشون می‌دن، نه پیام کلی اسپاتیفای
                             _classify_download_error(e)
                             or (str(e) if is_playlist_error else (
-                                "نتونستم این آهنگ رو از اسپاتیفای دانلود کنم. ممکنه لینک اشتباه "
+                                f"نتونستم این آهنگ رو از {_SITE_FA(job.detected_site)} دانلود کنم. ممکنه لینک اشتباه "
                                 "باشه یا این آهنگ تو یوتیوب پیدا نشه."
                             )),
                             message_id=job.message_id,
@@ -2399,12 +2592,22 @@ def download_file(self, job_id: int, quality: str = "best"):
                         await DownloadStatsCRUD.increment_today(session, successful=False, site=job.detected_site)
                         await _notify_failure(
                             job.chat_id, job_id,
-                            "دانلود از اسپاتیفای به مشکل خورد و چیزی روی سرور پیدا نشد.",
+                            f"دانلود از {_SITE_FA(job.detected_site)} به مشکل خورد و چیزی روی سرور پیدا نشد.",
                             message_id=job.message_id
                         )
                         await _delete_status_message(job)
                         _remove_job_dir(job_id)
                         return None
+
+                elif job.detected_site in _DIRECT_AUDIO_SITES:
+                    # کست‌باکس / اپل‌پادکست / رادیوجوان: فایل صوتی واقعی از API
+                    # عمومی خودشون (utils/music_sources)، نه yt-dlp
+                    file_path = await _download_direct_audio_source(
+                        session, job, job_id, temp_dir, status, _details, max_size_mb
+                    )
+                    if file_path is None:
+                        return None
+                    download_method = f"{job.detected_site}-api"
 
                 else:
                     # تنظیمات yt-dlp بر اساس نوع فایل
@@ -2419,7 +2622,9 @@ def download_file(self, job_id: int, quality: str = "best"):
                     # واقعاً پلی‌لیست/ست بوده و فن‌اوت می‌کنیم (دقیقاً الگوی پلی‌لیست
                     # اسپاتیفای بالا)؛ اگه فقط یه ترک بود (یا probe fail شد)، ادامه
                     # می‌دیم به همون مسیر دانلود تک‌فایلِ زیر - بدون هیچ تغییری.
-                    if job.detected_site == SiteType.SOUNDCLOUD.value:
+                    if job.detected_site in (
+                        SiteType.SOUNDCLOUD.value, SiteType.BANDCAMP.value, SiteType.MIXCLOUD.value,
+                    ):
                         playlist_track_urls = await _probe_soundcloud_playlist_tracks(job.url)
                         if playlist_track_urls and len(playlist_track_urls) > 1:
                             total_tracks = len(playlist_track_urls)
@@ -2448,7 +2653,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                         message_id=job.message_id,
                                         status_message_id=None,
                                         url=track_url,
-                                        detected_site=SiteType.SOUNDCLOUD.value,
+                                        detected_site=job.detected_site,
                                         raw_domain=urlparse(track_url).netloc.lower(),
                                         file_type=FileType.AUDIO,
                                         playlist_id=playlist_batch_id,
@@ -2472,7 +2677,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                             if parent_done and job.status_message_id and spawned > 0:
                                 try:
                                     await bot.edit_message_text(
-                                        f"☁️ {spawned} تا آهنگ از این پلی‌لیست ساندکلاود پیدا شد، "
+                                        f"☁️ {spawned} تا آهنگ از این پلی‌لیست/آلبوم پیدا شد، "
                                         f"شروع دانلود...\n{_progress_bar(0)}",
                                         chat_id=job.chat_id, message_id=job.status_message_id,
                                         parse_mode="HTML",

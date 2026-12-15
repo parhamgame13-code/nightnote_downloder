@@ -19,6 +19,15 @@ class SiteType(str, Enum):
     SPOTIFY = "spotify"
     SOUNDCLOUD = "soundcloud"
     APPLE_MUSIC = "apple_music"
+    APPLE_PODCASTS = "apple_podcasts"
+    DEEZER = "deezer"
+    TIDAL = "tidal"
+    ANGHAMI = "anghami"
+    AUDIOMACK = "audiomack"
+    CASTBOX = "castbox"
+    RADIOJAVAN = "radiojavan"
+    BANDCAMP = "bandcamp"
+    MIXCLOUD = "mixcloud"
 
     INSTAGRAM = "instagram"
     INSTAGRAM_REEL = "instagram_reel"
@@ -61,6 +70,21 @@ class ContentType(str, Enum):
     FILE = "file"
 
 
+# سایت‌هایی که خروجی‌شون صوته (فایل صوتی با تگ و کاور فرستاده می‌شه، نه منوی کیفیت ویدیو)
+AUDIO_SITE_TYPES = (
+    SiteType.SPOTIFY, SiteType.YOUTUBE_MUSIC, SiteType.SOUNDCLOUD, SiteType.APPLE_MUSIC,
+    SiteType.APPLE_PODCASTS, SiteType.DEEZER, SiteType.TIDAL, SiteType.ANGHAMI,
+    SiteType.AUDIOMACK, SiteType.CASTBOX, SiteType.RADIOJAVAN, SiteType.BANDCAMP,
+    SiteType.MIXCLOUD,
+)
+# سایت‌هایی که متادیتا/صداشون با resolver خودمون (utils/music_sources) گرفته می‌شه،
+# نه yt-dlp - کارت اطلاعات yt-dlp براشون فقط وقت تلف می‌کنه (Unsupported URL)
+RESOLVER_AUDIO_SITE_TYPES = (
+    SiteType.SPOTIFY, SiteType.APPLE_MUSIC, SiteType.APPLE_PODCASTS, SiteType.DEEZER,
+    SiteType.TIDAL, SiteType.ANGHAMI, SiteType.AUDIOMACK, SiteType.CASTBOX, SiteType.RADIOJAVAN,
+)
+
+
 class LinkDetector:
     """شناسایی لینک و سایت"""
 
@@ -86,7 +110,16 @@ class LinkDetector:
         SiteType.YOUTUBE_MUSIC: ("music.youtube.com",),
         SiteType.SPOTIFY: ("spotify.com", "spotify.link", "spoti.fi", "spotify.app.link"),
         SiteType.SOUNDCLOUD: ("soundcloud.com",),
-        SiteType.APPLE_MUSIC: ("music.apple.com",),
+        SiteType.APPLE_MUSIC: ("music.apple.com", "itunes.apple.com"),
+        SiteType.APPLE_PODCASTS: ("podcasts.apple.com",),
+        SiteType.DEEZER: ("deezer.com", "deezer.page.link", "link.deezer.com", "dzr.page.link"),
+        SiteType.TIDAL: ("tidal.com",),
+        SiteType.ANGHAMI: ("anghami.com", "anghami.app.link"),
+        SiteType.AUDIOMACK: ("audiomack.com",),
+        SiteType.CASTBOX: ("castbox.fm",),
+        SiteType.RADIOJAVAN: ("radiojavan.com", "rj.app"),
+        SiteType.BANDCAMP: ("bandcamp.com",),
+        SiteType.MIXCLOUD: ("mixcloud.com",),
         SiteType.INSTAGRAM: ("instagram.com",),
         SiteType.TIKTOK: ("tiktok.com",),
         SiteType.TWITTER: ("twitter.com", "x.com"),
@@ -289,9 +322,7 @@ class LinkDetector:
         if is_playlist:
             return ContentType.PLAYLIST
 
-        if site_type in (SiteType.YOUTUBE_MUSIC, SiteType.SPOTIFY,
-                         SiteType.SOUNDCLOUD, SiteType.APPLE_MUSIC,
-                         SiteType.DIRECT_AUDIO):
+        if site_type in AUDIO_SITE_TYPES or site_type == SiteType.DIRECT_AUDIO:
             return ContentType.AUDIO
 
         if site_type in (SiteType.YOUTUBE, SiteType.YOUTUBE_SHORTS,
@@ -315,6 +346,15 @@ class LinkDetector:
         SiteType.SPOTIFY: ("🎧", "اسپاتیفای"),
         SiteType.SOUNDCLOUD: ("☁️", "ساندکلاود"),
         SiteType.APPLE_MUSIC: ("🍎", "اپل میوزیک"),
+        SiteType.APPLE_PODCASTS: ("🎙", "اپل پادکست"),
+        SiteType.DEEZER: ("🎧", "دیزر"),
+        SiteType.TIDAL: ("🌊", "تایدال"),
+        SiteType.ANGHAMI: ("🎶", "انغامی"),
+        SiteType.AUDIOMACK: ("🎧", "آدیومک"),
+        SiteType.CASTBOX: ("🎙", "کست‌باکس"),
+        SiteType.RADIOJAVAN: ("📻", "رادیوجوان"),
+        SiteType.BANDCAMP: ("💿", "بندکمپ"),
+        SiteType.MIXCLOUD: ("☁️", "میکس‌کلاد"),
         SiteType.INSTAGRAM: ("📸", "اینستاگرام"),
         SiteType.INSTAGRAM_REEL: ("🎞", "اینستاگرام ریلز"),
         SiteType.TIKTOK: ("🎶", "تیک‌تاک"),

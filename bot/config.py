@@ -214,7 +214,9 @@ class Settings(BaseSettings):
     # خالی = خاموش (رفتار قبلی). فقط برای دامنه‌های GEO_PROXY_DOMAINS اعمال می‌شه.
     GEO_PROXY: Optional[str] = None
     GEO_PROXY_DOMAINS: str = (
-        "pornhub.com,pornhub.org,youporn.com,redtube.com,tube8.com,thumbzilla.com"
+        "pornhub.com,pornhub.org,youporn.com,redtube.com,tube8.com,thumbzilla.com,"
+        # بندکمپ (406) و میکس‌کلاد (403) IP دیتاسنتر آیووا رو رد می‌کنن؛ از هلسینکی باز می‌شن
+        "bandcamp.com,mixcloud.com"
     )
     # تعداد تکه‌های HLS که هم‌زمان از پشت GEO_PROXY دانلود می‌شن (yt-dlp -N). 1 = خاموش
     GEO_PROXY_FRAGMENTS: int = 8

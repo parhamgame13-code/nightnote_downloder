@@ -2756,10 +2756,7 @@ async def handle_message(message: types.Message):
         SiteType.MEGA,
         SiteType.STREAMTAPE,
     )
-    AUDIO_SITES = (
-        SiteType.SPOTIFY, SiteType.YOUTUBE_MUSIC,
-        SiteType.SOUNDCLOUD, SiteType.APPLE_MUSIC,
-    )
+    from utils.link_detector import AUDIO_SITE_TYPES as AUDIO_SITES, RESOLVER_AUDIO_SITE_TYPES
 
     if site in AUDIO_SITES:
         file_type = FileType.AUDIO
@@ -2860,7 +2857,9 @@ async def handle_message(message: types.Message):
                     return
                 logger.warning(f"پیش‌بررسی Streamtape ناموفق بود (ادامه می‌دیم، worker دوباره تلاش می‌کنه): {e}")
             metadata = None
-        elif site in DIRECT_DOWNLOAD_SITES:
+        elif site in DIRECT_DOWNLOAD_SITES or site in RESOLVER_AUDIO_SITE_TYPES:
+            # سایت‌های صوتیِ resolver‌دار (اسپاتیفای، اپل‌موزیک، کست‌باکس، رادیوجوان، ...)
+            # رو yt-dlp نمی‌شناسه؛ متادیتای واقعی رو خودِ worker می‌گیره
             metadata = None
         elif site == SiteType.TWITTER:
             # مسیر جدا برای توییتر/ایکس: بدون yt-dlp، مستقیم از API خودِ توییتر

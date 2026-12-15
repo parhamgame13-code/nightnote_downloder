@@ -145,6 +145,18 @@ class SpotifyTrack:
     # همون چیزی که تو پلیر صفحه پخش می‌شه) - به‌عنوان آخرین فال‌بک وقتی هیچ
     # منبعی برای فایل کامل جواب نداد؛ با پسوند «پیش‌نمایش» صادقانه ارسال می‌شه
     preview_url: Optional[str] = None
+    duration: Optional[int] = None  # ثانیه (meta music:duration)
+
+    @property
+    def source_url(self) -> str:
+        return self.spotify_url
+
+
+def _hires_cover(url: Optional[str]) -> Optional[str]:
+    """og:image اسپاتیفای ۳۰۰px (ab67616d00001e02)ـه؛ همون کاور ۶۴۰px با کد b273."""
+    if url and "ab67616d00001e02" in url:
+        return url.replace("ab67616d00001e02", "ab67616d0000b273")
+    return url
 
 
 def is_track_url(url: str) -> bool:
@@ -209,9 +221,15 @@ def _parse_track_meta(html: str, url: str) -> Optional[SpotifyTrack]:
     preview_match = _PREVIEW_URL_RE.search(html.replace("\\/", "/"))
     preview_url = preview_match.group(0) if preview_match else None
 
+    duration = None
+    try:
+        duration = int(_meta_content(html, name="music:duration") or 0) or None
+    except ValueError:
+        duration = None
+
     return SpotifyTrack(
-        title=title, artist=artist, album=album, cover_url=cover_url, spotify_url=url,
-        preview_url=preview_url,
+        title=title, artist=artist, album=album, cover_url=_hires_cover(cover_url), spotify_url=url,
+        preview_url=preview_url, duration=duration,
     )
 
 
@@ -266,7 +284,7 @@ def _fetch_embed_sync(track_id: str, url: str) -> Optional[SpotifyTrack]:
     if not title:
         return None
     return SpotifyTrack(
-        title=title, artist=artist, album=None, cover_url=cover_url,
+        title=title, artist=artist, album=None, cover_url=_hires_cover(cover_url),
         spotify_url=url, preview_url=preview_url,
     )
 

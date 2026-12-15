@@ -20,6 +20,8 @@ _QUERY_IS_NOISE_HOSTS = (
     "apple.com", "instagram.com", "tiktok.com", "twitter.com", "x.com",
     "pinterest.com", "pin.it", "aparat.com", "vimeo.com", "facebook.com",
     "github.com", "githubusercontent.com", "codeload.github.com",
+    "deezer.com", "tidal.com", "audiomack.com", "anghami.com", "radiojavan.com",
+    "mixcloud.com", "bandcamp.com",
 )
 
 # هاست‌هایی که فرگمنت (#...) بخشی از هویت محتواست، نه نویز
@@ -67,6 +69,12 @@ def normalize_url(url: str) -> str:
         host_matches_domain(host, h) for h in _QUERY_IS_NOISE_HOSTS
     ):
         normalized += "?" + "&".join(sorted(parsed.query.split("&")))
+    elif parsed.query and host_matches_domain(host, "apple.com"):
+        # اپل‌موزیک/اپل‌پادکست: ?i= شناسه‌ی خودِ آهنگ/قسمته (بقیه‌ی کوئری نویزه)؛
+        # بدون این، همه‌ی ترک‌های یه آلبوم و خودِ آلبوم یه کلید کش می‌گرفتن
+        item = parse_qs(parsed.query).get("i", [None])[0]
+        if item:
+            normalized += f"?i={item}"
 
     # فرگمنت MEGA کلید رمزگشایی فایله و بخشی از هویت لینکه؛ حذفش یعنی دو
     # لینک با کلید متفاوت یه کلید کش می‌گیرن. برای بقیه فرگمنت نویزه.
