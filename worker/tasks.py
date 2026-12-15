@@ -2418,6 +2418,20 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 if returncode == 0:
                                     break
 
+                        # خطای گذرای یوتیوب (نه «همه فیلتر شدن» و نه 403): یه بار دیگه همون
+                        # جست‌وجو - تو تست واقعی یه اجرای اول بی‌دلیل fail شد و کار به
+                        # فال‌بک‌ها و نسخه‌ی اشتباه کشید
+                        if (returncode != 0 and "403" not in (stderr_text or "")
+                                and "فیلتر" not in (stderr_text or "")):
+                            returncode, stderr_text = await _run_ytdlp_with_progress(
+                                cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details, max_size_mb=max_size_mb,
+                                watch_dir=temp_dir
+                            )
+                            if returncode == 101:
+                                returncode = 0
+                            if returncode == 0 and not any(temp_dir.glob("*.mp3")):
+                                returncode, stderr_text = 1, "همه‌ی نتیجه‌ها فیلتر شدن (نسخه‌ی دست‌کاری‌شده)"
+
                         # فال‌بک ۱: ساندکلاود (scsearch) - وقتی یوتیوب به هر دلیلی
                         # (403/چالش ضدربات/بدون نتیجه) جواب نداد، همون جست‌وجو رو
                         # تو ساندکلاود امتحان می‌کنیم - منبع کاملاً متفاوت
@@ -2447,10 +2461,15 @@ def download_file(self, job_id: int, quality: str = "best"):
                         # فال‌بک: اگه نسخه‌ی اصلی هیچ‌جا پیدا نشد، همون نسخه‌ی slowed/remix/... هم قبوله
                         _variant = None
                         if returncode != 0 and _mf:
-                            for _src in (f"ytsearch1:{search_query} audio", f"scsearch1:{search_query}"):
+                            # فیلتر مدت (اگه داریم) تو فال‌بک هم می‌مونه؛ فقط فیلتر عنوان
+                            # برداشته می‌شه - وگرنه مثلاً نسخه‌ی ۱۲ دقیقه‌ای «full» میومد
+                            _k = 5 if _dur_f else 1
+                            for _src in (f"ytsearch{_k}:{search_query} audio", f"scsearch{_k}:{search_query}"):
                                 _n = len(YTDLP_CMD)
                                 _loose = [c for c in cmd if c not in (_mf, "--match-filter")]
                                 _loose = _loose[:_n] + [_src] + _loose[_n + 1:]
+                                if _dur_f:
+                                    _loose = _loose[:_n + 1] + ["--match-filter", _dur_f] + _loose[_n + 1:]
                                 returncode, stderr_text = await _run_ytdlp_with_progress(
                                     _loose, status, settings.DOWNLOAD_TIMEOUT, details=_details, max_size_mb=max_size_mb,
                                 watch_dir=temp_dir

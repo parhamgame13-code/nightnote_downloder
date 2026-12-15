@@ -241,7 +241,7 @@ def _fetch_embed_sync(track_id: str, url: str) -> Optional[SpotifyTrack]:
         from curl_cffi import requests as curl_requests
     except ImportError:
         return None
-    title = artist = cover_url = preview_url = None
+    title = artist = cover_url = preview_url = duration = None
     try:
         r = _curl_get_safe(
             curl_requests,
@@ -279,13 +279,15 @@ def _fetch_embed_sync(track_id: str, url: str) -> Optional[SpotifyTrack]:
                     title = mt.group(1)
             pm = _PREVIEW_URL_RE.search(html.replace("\\/", "/"))
             preview_url = pm.group(0) if pm else None
+            dm = re.search(r'"duration":(\d{4,8})', html)
+            duration = int(dm.group(1)) // 1000 if dm else None
     except Exception as e:
         logger.warning(f"embed اسپاتیفای ناموفق: {e}")
     if not title:
         return None
     return SpotifyTrack(
         title=title, artist=artist, album=None, cover_url=_hires_cover(cover_url),
-        spotify_url=url, preview_url=preview_url,
+        spotify_url=url, preview_url=preview_url, duration=duration or None,
     )
 
 
@@ -297,7 +299,9 @@ async def fetch_spotify_track(url: str) -> Optional[SpotifyTrack]:
         return None
     html = await _fetch_html(url)
     track = _parse_track_meta(html, url) if html else None
-    if not track or not track.artist:
+    # embed مدت ترک رو هم داره (صفحه‌ی اصلی معمولاً نه) - برای فیلتر مدت
+    # جست‌وجوی یوتیوب لازمه تا نسخه‌ی ۱۲ دقیقه‌ای/تیزر انتخاب نشه
+    if not track or not track.artist or not track.duration:
         loop = asyncio.get_event_loop()
         fb = await loop.run_in_executor(None, _fetch_embed_sync, m.group(1), url)
         if fb:
@@ -305,6 +309,7 @@ async def fetch_spotify_track(url: str) -> Optional[SpotifyTrack]:
                 track.artist = track.artist or fb.artist
                 track.preview_url = track.preview_url or fb.preview_url
                 track.cover_url = track.cover_url or fb.cover_url
+                track.duration = track.duration or fb.duration
             else:
                 track = fb
     if not track:
