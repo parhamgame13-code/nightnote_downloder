@@ -3601,7 +3601,7 @@ def poll_playlist_progress(playlist_job_id: int, playlist_batch_id: str, _tick: 
     جلوی حلقه‌ی ابدی رو می‌گیره اگه یه job به هر دلیلی گیر کنه و هیچ‌وقت
     finalize نشه.
     """
-    _MAX_TICKS = 112  # ~15 دقیقه با فاصله‌ی ۸ ثانیه‌ای
+    _MAX_TICKS = 450  # ~60 دقیقه با فاصله‌ی ۸ ثانیه‌ای (پلی‌لیست‌های بزرگ)
 
     async def _update():
         async with async_session_maker() as session:
@@ -3613,30 +3613,46 @@ def poll_playlist_progress(playlist_job_id: int, playlist_batch_id: str, _tick: 
             total = progress["total"]
             done = progress["done"]
             failed = progress["failed"]
+            cancelled = progress["cancelled"]
             finished = progress["finished"]
 
             if total == 0:
                 return False
 
-            percent = (finished / total) * 100
+            # نوار پیشرفت بر اساس دانلودشده‌هاست، نه فقط ارسال‌شده‌ها؛
+            # وگرنه تا شروع ارسال‌ها روی ۰٪ می‌موند و کاربر فکر می‌کرد
+            # هیچی دانلود نشده.
+            percent = ((progress["downloaded"] + failed + cancelled) / total) * 100
             is_complete = finished >= total or _tick >= _MAX_TICKS
 
-            if is_complete:
-                text = (
-                    f"🎧 دانلود پلی‌لیست/آلبوم تموم شد\n"
-                    f"{_progress_bar(100 if finished >= total else percent)}\n"
-                    f"✅ {done} تا موفق"
-                    + (f" | ❌ {failed} تا ناموفق" if failed else "")
-                    + (f" | ⏳ {total - finished} تا هنوز در حال دانلود" if finished < total else "")
+            lines = [
+                f"⬇️ دانلود شده: {progress['downloaded']} از {total}",
+                f"📤 ارسال شده: {done}"
+                + (f" | در صف ارسال: {progress['uploading']}" if progress["uploading"] else ""),
+            ]
+            if progress["downloading"] or progress["pending"]:
+                lines.append(
+                    f"⏳ در صف دانلود: {progress['pending']}"
+                    + (f" | در حال دانلود: {progress['downloading']}" if progress["downloading"] else "")
                 )
-            else:
-                text = (
-                    f"🎧 در حال دانلود پلی‌لیست/آلبوم...\n"
-                    f"{_progress_bar(percent)}\n"
-                    f"✅ {done} موفق"
-                    + (f" | ❌ {failed} ناموفق" if failed else "")
-                    + f" (از {total} آهنگ)"
+            if failed or cancelled:
+                lines.append(
+                    "❌ "
+                    + " | ".join(
+                        part
+                        for part in (
+                            f"ناموفق: {failed}" if failed else "",
+                            f"لغو شده: {cancelled}" if cancelled else "",
+                        )
+                        if part
+                    )
                 )
+            title = (
+                "🎧 دانلود پلی‌لیست/آلبوم تموم شد"
+                if is_complete
+                else "🎧 در حال دانلود پلی‌لیست/آلبوم..."
+            )
+            text = f"{title}\n{_progress_bar(100 if finished >= total else percent)}\n" + "\n".join(lines)
 
             try:
                 await bot.edit_message_text(

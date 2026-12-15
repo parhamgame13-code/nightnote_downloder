@@ -354,9 +354,25 @@ class DownloadJobCRUD:
         counts = {status: count for status, count in result.all()}
 
         done = counts.get(DownloadStatus.DONE, 0)
-        failed = counts.get(DownloadStatus.FAILED, 0) + counts.get(DownloadStatus.CANCELLED, 0)
+        uploading = counts.get(DownloadStatus.UPLOADING, 0)
+        downloading = counts.get(DownloadStatus.DOWNLOADING, 0) + counts.get(
+            DownloadStatus.DETECTING, 0
+        )
+        pending = counts.get(DownloadStatus.PENDING, 0)
+        failed = counts.get(DownloadStatus.FAILED, 0)
+        cancelled = counts.get(DownloadStatus.CANCELLED, 0)
         total = sum(counts.values())
-        return {"total": total, "done": done, "failed": failed, "finished": done + failed}
+        return {
+            "total": total,
+            "done": done,  # ارسال‌شده
+            "uploading": uploading,  # دانلود شده، در صف ارسال
+            "downloaded": done + uploading,
+            "downloading": downloading,
+            "pending": pending,
+            "failed": failed,
+            "cancelled": cancelled,
+            "finished": done + failed + cancelled,
+        }
 
     @staticmethod
     async def cancel_playlist(session: AsyncSession, playlist_id: str) -> int:
