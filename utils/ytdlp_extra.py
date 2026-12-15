@@ -124,15 +124,68 @@ def build_mp3_extract_cmd(src: Path, dst: Path, bitrate: str = MP3_BITRATE) -> l
 
 
 AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".opus", ".ogg", ".wav", ".flac"}
-TRANSIENT_EXTS = {".part", ".ytdl", ".tmp", ".jpg", ".jpeg", ".png", ".webp"}
+VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".3gp", ".ts", ".flv", ".wmv"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+# پسوندهای موقت/ناقص و سایدکارهایی که هیچ‌وقت خودِ فایل دانلودشده نیستن.
+# (عکس‌ها این‌جا نیستن: برای جاب عکسی خودِ عکس فایل اصلیه؛ تامبنیل کنار
+# ویدیو با expected_exts و رتبه‌بندی مدیا کنار گذاشته می‌شه.)
+TRANSIENT_EXTS = {
+    ".part", ".ytdl", ".tmp", ".temp", ".download", ".crdownload",
+    ".aria2", ".!qb", ".opdownload",
+}
+SIDECAR_EXTS = {".json", ".description", ".srt", ".vtt", ".ass", ".lrc", ".nfo"}
 
 
-def pick_downloaded_media(files: list[Path]) -> Optional[Path]:
-    """بزرگ‌ترین فایل واقعی مدیا (نه .part/تامبنیل) تو پوشه‌ی job."""
-    candidates = [f for f in files if f.is_file() and f.suffix.lower() not in TRANSIENT_EXTS]
+def _is_transient_name(name: str) -> bool:
+    """نام‌های ناقص yt-dlp/دانلودرها: file.mp4.part، file.part-Frag3،
+    file.f137.mp4.part، file.mp4.ytdl و مشابه - نه فقط پسوند نهایی."""
+    lower = name.lower()
+    if ".part" in lower or ".ytdl" in lower:
+        return True
+    return Path(lower).suffix in TRANSIENT_EXTS
+
+
+def pick_downloaded_media(
+    files: list[Path], expected_exts: Optional[set] = None
+) -> Optional[Path]:
+    """بهترین فایل کاملِ دانلودشده تو پوشه‌ی job (audit 20).
+
+    قبلاً caller اولین فایل پوشه رو برمی‌داشت و .part ناقص می‌تونست جای
+    فایل واقعی ارسال بشه. حالا: فایل‌های موقت/ناقص و سایدکار و صفر‌بایتی
+    حذف می‌شن؛ بین بقیه اول پسوند موردانتظار (اگه caller گفته)، بعد
+    مدیای واقعی (ویدیو/صدا/عکس)، و در نهایت بزرگ‌ترین فایل برنده‌ست.
+    اگه فقط فایل ناقص مونده باشه None برمی‌گرده تا caller خطا بده، نه
+    اینکه فایل ناقص بفرسته."""
+    candidates = []
+    for f in files:
+        try:
+            if not f.is_file() or f.stat().st_size <= 0:
+                continue
+        except OSError:
+            continue
+        if _is_transient_name(f.name):
+            continue
+        suffix = f.suffix.lower()
+        if suffix in SIDECAR_EXTS and not (expected_exts and suffix in expected_exts):
+            continue
+        candidates.append(f)
     if not candidates:
         return None
-    return max(candidates, key=lambda f: f.stat().st_size)
+
+    def _rank(f: Path):
+        suffix = f.suffix.lower()
+        expected = 1 if expected_exts and suffix in expected_exts else 0
+        # ویدیو/صدا بالاتر از عکس (تامبنیل/کاور کنار مدیا نباید برنده بشه)؛
+        # برای جاب عکسی expected خودش عکس رو بالا میاره
+        if suffix in (VIDEO_EXTS | AUDIO_EXTS):
+            media = 2
+        elif suffix in IMAGE_EXTS:
+            media = 1
+        else:
+            media = 0
+        return (expected, media, f.stat().st_size)
+
+    return max(candidates, key=_rank)
 
 
 def extract_mp3(src: Path, timeout: int = 900) -> Optional[Path]:

@@ -169,33 +169,55 @@ def _auth_headers(cookies: Optional[httpx.Cookies]) -> dict:
     return headers
 
 
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _num(value) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _largest(candidates) -> Optional[str]:
-    if not candidates:
+    """پارس دفاعی (audit 24): کاندیدای غیر-dict یا ابعاد رشته‌ای کرش نده."""
+    usable = [
+        c for c in _as_list(candidates)
+        if isinstance(c, dict) and isinstance(c.get("url"), str) and c["url"]
+    ]
+    if not usable:
         return None
-    best = max(candidates, key=lambda c: (c.get("width") or 0) * (c.get("height") or 0))
-    return best.get("url")
+    best = max(usable, key=lambda c: _num(c.get("width")) * _num(c.get("height")))
+    return best["url"]
 
 
 def _extract_music(item: dict):
-    clips = item.get("clips_metadata") or {}
+    clips = _as_dict(_as_dict(item).get("clips_metadata"))
     for key in ("music_info", "original_sound_info"):
-        info = clips.get(key)
+        info = _as_dict(clips.get(key))
         if not info:
             continue
-        asset = info.get("music_asset_info") or {}
+        asset = _as_dict(info.get("music_asset_info"))
         url = asset.get("progressive_download_url") or info.get("progressive_download_url")
         title = asset.get("title") or info.get("original_audio_title") or asset.get("display_artist")
-        if url:
-            return title, url
+        if isinstance(url, str) and url:
+            return (title if isinstance(title, str) else None), url
     return None, None
 
 
-def _parse_media_item(item: dict) -> Optional[InstagramMediaItem]:
-    if item.get("video_versions"):
-        url = _largest(item["video_versions"])
-        if url:
-            return InstagramMediaItem(type="video", url=url)
-    images = ((item.get("image_versions2") or {}).get("candidates")) or []
+def _parse_media_item(item) -> Optional[InstagramMediaItem]:
+    item = _as_dict(item)
+    if not item:
+        return None
+    url = _largest(item.get("video_versions"))
+    if url:
+        return InstagramMediaItem(type="video", url=url)
+    images = _as_dict(item.get("image_versions2")).get("candidates")
     url = _largest(images)
     if url:
         return InstagramMediaItem(type="photo", url=url)
@@ -335,18 +357,21 @@ async def _fetch_via_html_fallback(url: str, cookie_file: Optional[str] = None) 
     return None
 
 
-def _parse_embed_node(node: dict) -> Optional[InstagramMediaItem]:
-    if node.get("is_video") and node.get("video_url"):
+def _parse_embed_node(node) -> Optional[InstagramMediaItem]:
+    node = _as_dict(node)
+    if node.get("is_video") and isinstance(node.get("video_url"), str):
         return InstagramMediaItem(type="video", url=node["video_url"])
-    resources = node.get("display_resources") or []
+    resources = [
+        r for r in _as_list(node.get("display_resources"))
+        if isinstance(r, dict) and isinstance(r.get("src"), str) and r["src"]
+    ]
     if resources:
         best = max(
             resources,
-            key=lambda r: (r.get("config_width") or 0) * (r.get("config_height") or 0),
+            key=lambda r: _num(r.get("config_width")) * _num(r.get("config_height")),
         )
-        if best.get("src"):
-            return InstagramMediaItem(type="photo", url=best["src"])
-    if node.get("display_url"):
+        return InstagramMediaItem(type="photo", url=best["src"])
+    if isinstance(node.get("display_url"), str) and node["display_url"]:
         return InstagramMediaItem(type="photo", url=node["display_url"])
     return None
 
@@ -364,7 +389,8 @@ def _parse_embed_html(html_text: str, shortcode: Optional[str] = None) -> Option
         return None
     try:
         data = json.loads(json.loads(f'"{match.group(1)}"'))
-        media = (data.get("gql_data") or {}).get("shortcode_media") or {}
+        media = _as_dict(_as_dict(data).get("gql_data")).get("shortcode_media")
+        media = _as_dict(media)
     except Exception as e:
         logger.warning(f"پارس contextJSON صفحه‌ی embed اینستاگرام ناموفق بود: {e}")
         return None
@@ -375,12 +401,13 @@ def _parse_embed_html(html_text: str, shortcode: Optional[str] = None) -> Option
         return None
 
     caption = None
-    caption_edges = ((media.get("edge_media_to_caption") or {}).get("edges")) or []
+    caption_edges = _as_list(_as_dict(media.get("edge_media_to_caption")).get("edges"))
     if caption_edges:
-        caption = ((caption_edges[0].get("node") or {}).get("text") or "").strip() or None
+        text = _as_dict(_as_dict(caption_edges[0]).get("node")).get("text")
+        caption = text.strip() if isinstance(text, str) and text.strip() else None
 
-    sidecar_edges = ((media.get("edge_sidecar_to_children") or {}).get("edges")) or []
-    nodes = [edge.get("node") or {} for edge in sidecar_edges] or [media]
+    sidecar_edges = _as_list(_as_dict(media.get("edge_sidecar_to_children")).get("edges"))
+    nodes = [_as_dict(_as_dict(edge).get("node")) for edge in sidecar_edges] or [media]
     items = [item for item in (_parse_embed_node(node) for node in nodes) if item]
     if not items:
         return None
@@ -422,16 +449,50 @@ def _is_reel_url(url: str) -> bool:
     )
 
 
-def _missing_video(item: dict, url: str = "") -> bool:
+def _missing_video(item, url: str = "") -> bool:
     """True اگه پست قاعدتاً ویدیوئه (ریل یا media_type=2) ولی video_versions نداره."""
-    def _vid_without_versions(it: dict) -> bool:
-        return it.get("media_type") == 2 and not it.get("video_versions")
-    if item.get("carousel_media"):
+    item = _as_dict(item)
+
+    def _vid_without_versions(it) -> bool:
+        it = _as_dict(it)
+        return it.get("media_type") == 2 and not _as_list(it.get("video_versions"))
+
+    if _as_list(item.get("carousel_media")):
         return any(_vid_without_versions(sub) for sub in item["carousel_media"])
     if _vid_without_versions(item):
         return True
     is_reel = _is_reel_url(url) or item.get("product_type") == "clips"
     return is_reel and not item.get("video_versions")
+
+
+def _parse_api_data(data) -> Optional[InstagramPost]:
+    """پست رو از پاسخ API داخلی می‌سازه؛ داده‌ی خراب/بدون مدیا = None تا
+    caller بره سراغ embed/HTML (audit 24)."""
+    items_raw = _as_list(_as_dict(data).get("items"))
+    if not items_raw:
+        return None
+    item = _as_dict(items_raw[0])
+    if not item:
+        return None
+    caption_text = _as_dict(item.get("caption")).get("text")
+    caption = caption_text if isinstance(caption_text, str) else None
+
+    items = []
+    carousel = _as_list(item.get("carousel_media"))
+    if carousel:
+        for sub in carousel:
+            parsed = _parse_media_item(sub)
+            if parsed:
+                items.append(parsed)
+    else:
+        parsed = _parse_media_item(item)
+        if parsed:
+            items.append(parsed)
+    if not items:
+        return None
+
+    music_title, music_url = _extract_music(item)
+    return InstagramPost(items=items, caption=caption, music_title=music_title, music_url=music_url)
 
 
 async def fetch_instagram_post(url: str, cookie_file: Optional[str] = None) -> Optional[InstagramPost]:
@@ -454,6 +515,11 @@ async def fetch_instagram_post(url: str, cookie_file: Optional[str] = None) -> O
     """
     shortcode = extract_shortcode(url)
     data = None
+
+    def _api_first_item(payload):
+        items = _as_list(_as_dict(payload).get("items"))
+        return items[0] if items else None
+
     if shortcode:
         media_id = shortcode_to_media_id(shortcode)
         if media_id:
@@ -464,91 +530,75 @@ async def fetch_instagram_post(url: str, cookie_file: Optional[str] = None) -> O
 
             # ریل/ویدیویی که anonymous فقط کاور (image_versions2) برگردونده، یعنی
             # IP دیتاسنتر محدود شده؛ در این حالت هم باید با کوکی دوباره بگیریم.
-            if data and data.get("items") and _missing_video(data["items"][0], url):
+            if _api_first_item(data) is not None and _missing_video(_api_first_item(data), url):
                 logger.warning("اینستاگرام anonymous فقط کاور داد (بدون video_versions)، تلاش با کوکی")
                 data = None
 
-            if (not data or not data.get("items")) and cookie_file:
+            if _api_first_item(data) is None and cookie_file:
                 for cf in ig_pool.ordered(cookie_file):
                     try:
                         data = await _fetch_via_api(media_id, cf)
                     except Exception as e:
                         logger.warning(f"گرفتن اطلاعات پست اینستاگرام از API (با کوکی) ناموفق بود: {e}")
                         data = None
-                    if data and data.get("items") and not _missing_video(data["items"][0], url):
+                    if _api_first_item(data) is not None and not _missing_video(_api_first_item(data), url):
                         ig_pool.mark_good(cf)
                         break
                     ig_pool.mark_bad(cf, "API بدون نتیجه/بدون ویدیو")
                     data = None
 
-    if not data or not data.get("items"):
-        # API داخلی از IP سرور معمولاً 401 require_login می‌ده و سشن کوکی هم
-        # روی همین IP چالش می‌خوره؛ صفحه‌ی embed عمومی بدون لاگین همه‌ی
-        # آیتم‌های کاروسل رو تمام‌قد می‌ده، پس قبل از og:image امتحانش می‌کنیم.
+    # داده‌ی API اگه خراب/بدون مدیای قابل‌استفاده بود، به‌جای برگردوندن
+    # خطای خام می‌ریم سراغ embed/HTML (audit 24)
+    parsed_post = _parse_api_data(data)
+    if parsed_post is not None:
+        return parsed_post
+
+    # API داخلی از IP سرور معمولاً 401 require_login می‌ده و سشن کوکی هم
+    # روی همین IP چالش می‌خوره؛ صفحه‌ی embed عمومی بدون لاگین همه‌ی
+    # آیتم‌های کاروسل رو تمام‌قد می‌ده، پس قبل از og:image امتحانش می‌کنیم.
+    result = None
+    try:
+        result = await _fetch_via_embed(url, cookie_file=None)
+    except Exception as e:
+        logger.warning(f"گرفتن اطلاعات پست اینستاگرام از embed (anonymous) ناموفق بود: {e}")
+
+    if not result and cookie_file:
+        for cf in ig_pool.ordered(cookie_file):
+            try:
+                result = await _fetch_via_embed(url, cookie_file=cf)
+            except Exception as e:
+                logger.warning(f"گرفتن اطلاعات پست اینستاگرام از embed (با کوکی) ناموفق بود: {e}")
+                result = None
+            if result:
+                break
+
+    # ریل که فقط عکس کاور گیرمون اومده = شکست؛ کاور رو به‌جای ویدیو نفرست.
+    if result and _is_reel_url(url) and not any(i.type == "video" for i in result.items):
+        logger.warning("embed برای ریل فقط کاور داد - می‌ریم سراغ fallback بعدی")
         result = None
-        try:
-            result = await _fetch_via_embed(url, cookie_file=None)
-        except Exception as e:
-            logger.warning(f"گرفتن اطلاعات پست اینستاگرام از embed (anonymous) ناموفق بود: {e}")
 
-        if not result and cookie_file:
-            for cf in ig_pool.ordered(cookie_file):
-                try:
-                    result = await _fetch_via_embed(url, cookie_file=cf)
-                except Exception as e:
-                    logger.warning(f"گرفتن اطلاعات پست اینستاگرام از embed (با کوکی) ناموفق بود: {e}")
-                    result = None
-                if result:
-                    break
-
-        # ریل که فقط عکس کاور گیرمون اومده = شکست؛ کاور رو به‌جای ویدیو نفرست.
-        if result and _is_reel_url(url) and not any(i.type == "video" for i in result.items):
-            logger.warning("embed برای ریل فقط کاور داد - می‌ریم سراغ fallback بعدی")
-            result = None
-
-        if result:
-            return result
-
-        try:
-            result = await _fetch_via_html_fallback(url, cookie_file=None)
-        except Exception as e:
-            logger.warning(f"گرفتن اطلاعات پست اینستاگرام از HTML (anonymous) ناموفق بود: {e}")
-            result = None
-
-        if not result and cookie_file:
-            for cf in ig_pool.ordered(cookie_file):
-                try:
-                    result = await _fetch_via_html_fallback(url, cookie_file=cf)
-                except Exception as e:
-                    logger.warning(f"گرفتن اطلاعات پست اینستاگرام از HTML (با کوکی) ناموفق بود: {e}")
-                    result = None
-                if result:
-                    break
-
-        # ریل که فقط عکس کاور گیرمون اومده = شکست؛ کاور رو به‌جای ویدیو نفرست.
-        if result and _is_reel_url(url) and not any(i.type == "video" for i in result.items):
-            logger.warning("برای ریل فقط کاور پیدا شد - به‌عنوان شکست برمی‌گردونیم")
-            return None
+    if result:
         return result
 
-    item = data["items"][0]
-    caption_obj = item.get("caption")
-    caption = caption_obj.get("text") if caption_obj else None
+    try:
+        result = await _fetch_via_html_fallback(url, cookie_file=None)
+    except Exception as e:
+        logger.warning(f"گرفتن اطلاعات پست اینستاگرام از HTML (anonymous) ناموفق بود: {e}")
+        result = None
 
-    items = []
-    if item.get("carousel_media"):
-        for sub in item["carousel_media"]:
-            parsed = _parse_media_item(sub)
-            if parsed:
-                items.append(parsed)
-    else:
-        parsed = _parse_media_item(item)
-        if parsed:
-            items.append(parsed)
+    if not result and cookie_file:
+        for cf in ig_pool.ordered(cookie_file):
+            try:
+                result = await _fetch_via_html_fallback(url, cookie_file=cf)
+            except Exception as e:
+                logger.warning(f"گرفتن اطلاعات پست اینستاگرام از HTML (با کوکی) ناموفق بود: {e}")
+                result = None
+            if result:
+                break
 
-    if not items:
+    # ریل که فقط عکس کاور گیرمون اومده = شکست؛ کاور رو به‌جای ویدیو نفرست.
+    if result and _is_reel_url(url) and not any(i.type == "video" for i in result.items):
+        logger.warning("برای ریل فقط کاور پیدا شد - به‌عنوان شکست برمی‌گردونیم")
         return None
+    return result
 
-    music_title, music_url = _extract_music(item)
-
-    return InstagramPost(items=items, caption=caption, music_title=music_title, music_url=music_url)

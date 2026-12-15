@@ -97,10 +97,18 @@ def extract_tweet_id(url: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value) -> list:
+    return value if isinstance(value, list) else []
+
+
 async def _refresh_guest_token(client: httpx.AsyncClient) -> str:
     resp = await client.post(f"{API_BASE_URL}/1.1/guest/activate.json")
     resp.raise_for_status()
-    token = resp.json().get("guest_token")
+    token = _as_dict(resp.json()).get("guest_token")
     if not token:
         raise RuntimeError("توکن مهمان توییتر برنگشت")
     _guest_token_cache["token"] = token
@@ -115,47 +123,68 @@ async def _get_guest_token(client: httpx.AsyncClient) -> str:
     return await _refresh_guest_token(client)
 
 
-def _parse_tweet_result(data: dict) -> Optional[TwitterTweet]:
-    tweet = ((data.get("data") or {}).get("tweetResult") or {}).get("result")
-    if not tweet:
+def _parse_tweet_result(data) -> Optional[TwitterTweet]:
+    """پارس دفاعی (audit 24): هر سطحی از پاسخ GraphQL می‌تونه خراب/از نوع
+    دیگه‌ای باشه؛ به‌جای کرش، None یا توییت بدون مدیا برمی‌گرده تا caller
+    بره سراغ fallback بعدی."""
+    tweet = _as_dict(_as_dict(_as_dict(data).get("data")).get("tweetResult")).get("result")
+    if not isinstance(tweet, dict) or not tweet:
         return None
 
     # بعضی توییت‌ها (مثلاً محدود به سن) یه لایه‌ی اضافه‌ی "tweet" دارن
     if tweet.get("__typename") == "TweetWithVisibilityResults":
-        tweet = tweet.get("tweet") or tweet
+        inner = tweet.get("tweet")
+        tweet = inner if isinstance(inner, dict) and inner else tweet
 
-    legacy = tweet.get("legacy") or {}
-    user = ((tweet.get("core") or {}).get("user_results") or {}).get("result") or {}
-    user_legacy = user.get("legacy") or {}
-    user_core = user.get("core") or {}
+    legacy = _as_dict(tweet.get("legacy"))
+    user = _as_dict(_as_dict(_as_dict(tweet.get("core")).get("user_results")).get("result"))
+    user_legacy = _as_dict(user.get("legacy"))
+    user_core = _as_dict(user.get("core"))
 
-    text = legacy.get("full_text", "")
-    for u in (legacy.get("entities", {}).get("urls") or []):
-        if u.get("url"):
+    text = legacy.get("full_text") if isinstance(legacy.get("full_text"), str) else ""
+    entities = _as_dict(legacy.get("entities"))
+    for u in _as_list(entities.get("urls")):
+        if isinstance(u, dict) and isinstance(u.get("url"), str):
             text = text.replace(u["url"], "")
-    for m in (legacy.get("entities", {}).get("media") or []):
-        if m.get("url"):
+    for m in _as_list(entities.get("media")):
+        if isinstance(m, dict) and isinstance(m.get("url"), str):
             text = text.replace(m["url"], "")
     text = text.strip()
 
     medias = []
-    for m in (legacy.get("extended_entities", {}).get("media") or []):
+    for m in _as_list(_as_dict(legacy.get("extended_entities")).get("media")):
+        if not isinstance(m, dict):
+            continue
         if m.get("type") == "photo":
-            if m.get("media_url_https"):
+            if isinstance(m.get("media_url_https"), str):
                 medias.append(TwitterMedia(type="photo", url=m["media_url_https"]))
         else:
-            variants = ((m.get("video_info") or {}).get("variants")) or []
+            variants = _as_list(_as_dict(m.get("video_info")).get("variants"))
             best = None
+            best_bitrate = -1
             for v in variants:
-                if "bitrate" in v and (best is None or v["bitrate"] > best["bitrate"]):
-                    best = v
-            if best and best.get("url"):
-                medias.append(TwitterMedia(type="video", url=best["url"], thumbnail=m.get("media_url_https")))
+                if not isinstance(v, dict) or not isinstance(v.get("url"), str):
+                    continue
+                try:
+                    bitrate = float(v.get("bitrate") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if bitrate > best_bitrate:
+                    best, best_bitrate = v, bitrate
+            if best:
+                thumb = m.get("media_url_https")
+                medias.append(TwitterMedia(
+                    type="video", url=best["url"],
+                    thumbnail=thumb if isinstance(thumb, str) else None,
+                ))
+
+    def _s(value):
+        return value if isinstance(value, str) else ""
 
     return TwitterTweet(
         text=text,
-        author_name=user_core.get("name") or user_legacy.get("name") or "",
-        author_username=user_core.get("screen_name") or user_legacy.get("screen_name") or "",
+        author_name=_s(user_core.get("name")) or _s(user_legacy.get("name")),
+        author_username=_s(user_core.get("screen_name")) or _s(user_legacy.get("screen_name")),
         medias=medias,
     )
 
@@ -185,6 +214,16 @@ async def fetch_tweet(url: str) -> Optional[TwitterTweet]:
         "fieldToggles": json.dumps(_FIELD_TOGGLES),
     }
 
+    # هر خطای شبکه/JSON خراب = None تا caller بره سراغ fallback بعدی،
+    # نه exception خام (audit 24)
+    try:
+        return await _fetch_tweet_inner(headers, params)
+    except Exception as e:
+        logger.warning(f"گرفتن توییت {tweet_id} از GraphQL ناموفق بود: {e}")
+        return None
+
+
+async def _fetch_tweet_inner(headers, params) -> Optional[TwitterTweet]:
     async with httpx.AsyncClient(headers=headers, timeout=20.0) as client:
         guest_token = await _get_guest_token(client)
         resp = await client.get(

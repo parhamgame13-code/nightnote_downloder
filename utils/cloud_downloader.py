@@ -13,7 +13,26 @@ import httpx
 from typing import Optional, List
 from dataclasses import dataclass, field
 
+from loguru import logger
+
 from utils.url_safety import UnsafeUrlError, safe_request_hooks, url_host_matches
+
+
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _json_dict(resp) -> dict:
+    """بدنه‌ی JSON به‌صورت dict؛ JSON خراب/غیر-dict = {} (audit 24:
+    پاسخ خراب نباید resolver رو کرش کنه، caller می‌ره سراغ fallback)."""
+    try:
+        return _as_dict(resp.json())
+    except Exception:
+        return {}
+
+
+def _size_or_none(value) -> Optional[int]:
+    return int(value) if isinstance(value, (int, float)) and value >= 0 else None
 
 
 _HEADERS = {
@@ -58,17 +77,21 @@ async def resolve_pixeldrain(url: str) -> Optional[CloudFile]:
         return None
     file_id = match.group(1)
 
-    async with httpx.AsyncClient(timeout=20.0, headers=_HEADERS) as client:
-        resp = await client.get(f"https://pixeldrain.com/api/file/{file_id}/info")
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
+    try:
+        async with httpx.AsyncClient(timeout=20.0, headers=_HEADERS) as client:
+            resp = await client.get(f"https://pixeldrain.com/api/file/{file_id}/info")
+            if resp.status_code != 200:
+                return None
+            data = _json_dict(resp)
+    except Exception as e:
+        logger.warning(f"pixeldrain info برای {file_id} ناموفق بود: {e}")
+        return None
 
     if data.get("success") is False or "name" not in data:
         return None
 
-    title = data.get("name") or file_id
-    size = data.get("size")
+    title = data.get("name") if isinstance(data.get("name"), str) and data["name"] else file_id
+    size = _size_or_none(data.get("size"))
     download_url = f"https://pixeldrain.com/api/file/{file_id}?download"
     return CloudFile(title=title, download_url=download_url, size=size)
 
@@ -132,57 +155,68 @@ async def resolve_gofile(url: str) -> Optional[List[CloudFile]]:
         return None
     content_id = match.group(1)
 
-    async with httpx.AsyncClient(timeout=20.0, headers=_HEADERS) as client:
-        # ۱. اکانت مهمان بگیر (رایگان، بدون لاگین)
-        acc_resp = await client.post("https://api.gofile.io/accounts")
-        if acc_resp.status_code != 200:
-            return None
-        acc_data = acc_resp.json()
-        if acc_data.get("status") != "ok":
-            return None
-        token = acc_data["data"]["token"]
+    try:
+        async with httpx.AsyncClient(timeout=20.0, headers=_HEADERS) as client:
+            # ۱. اکانت مهمان بگیر (رایگان، بدون لاگین)
+            acc_resp = await client.post("https://api.gofile.io/accounts")
+            if acc_resp.status_code != 200:
+                return None
+            acc_data = _json_dict(acc_resp)
+            if acc_data.get("status") != "ok":
+                return None
+            token = _as_dict(acc_data.get("data")).get("token")
+            if not isinstance(token, str) or not token:
+                return None
 
-        # ۲. websiteToken لازم برای خوندن محتوا
-        wt = await _gofile_get_website_token(client)
+            # ۲. websiteToken لازم برای خوندن محتوا
+            wt = await _gofile_get_website_token(client)
 
-        # ۳. محتوای پوشه/فایل رو بگیر
-        content_resp = await client.get(
-            f"https://api.gofile.io/contents/{content_id}",
-            params={"wt": wt},
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        if content_resp.status_code != 200:
-            return None
-        content_data = content_resp.json()
-        if content_data.get("status") != "ok":
-            # معمولاً یعنی پوشه پسورد داره یا wt منقضی شده
-            return None
+            # ۳. محتوای پوشه/فایل رو بگیر
+            content_resp = await client.get(
+                f"https://api.gofile.io/contents/{content_id}",
+                params={"wt": wt},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            if content_resp.status_code != 200:
+                return None
+            content_data = _json_dict(content_resp)
+            if content_data.get("status") != "ok":
+                # معمولاً یعنی پوشه پسورد داره یا wt منقضی شده
+                return None
+    except Exception as e:
+        logger.warning(f"gofile برای {content_id} ناموفق بود: {e}")
+        return None
 
-    node = content_data["data"]
+    node = _as_dict(content_data.get("data"))
+    if not node:
+        return None
     auth_header = {"Cookie": f"accountToken={token}"}
 
-    files: List[CloudFile] = []
-    children = node.get("children") or {}
-    if children:
-        for child in children.values():
-            if child.get("type") != "file":
-                continue
-            link = child.get("link")
-            if not link:
-                continue
-            files.append(CloudFile(
-                title=child.get("name") or content_id,
-                download_url=link,
-                extra_headers=auth_header,
-                size=child.get("size"),
-            ))
-    elif node.get("type") == "file" and node.get("link"):
-        files.append(CloudFile(
-            title=node.get("name") or content_id,
-            download_url=node["link"],
+    def _cloud_file(entry):
+        link = entry.get("link")
+        if not isinstance(link, str) or not link:
+            return None
+        name = entry.get("name")
+        return CloudFile(
+            title=name if isinstance(name, str) and name else content_id,
+            download_url=link,
             extra_headers=auth_header,
-            size=node.get("size"),
-        ))
+            size=_size_or_none(entry.get("size")),
+        )
+
+    files: List[CloudFile] = []
+    children = node.get("children")
+    if isinstance(children, dict) and children:
+        for child in children.values():
+            if not isinstance(child, dict) or child.get("type") != "file":
+                continue
+            cloud_file = _cloud_file(child)
+            if cloud_file:
+                files.append(cloud_file)
+    elif node.get("type") == "file":
+        cloud_file = _cloud_file(node)
+        if cloud_file:
+            files.append(cloud_file)
 
     return files or None
 
@@ -211,29 +245,35 @@ async def resolve_filelu(url: str, api_key: Optional[str]) -> Optional[CloudFile
         return None
     file_code = match.group(1)
 
-    async with httpx.AsyncClient(timeout=20.0, headers=_HEADERS) as client:
-        resp = await client.post(
-            "https://filelu.com/api/file/direct_link",
-            data={"file_code": file_code, "key": api_key},
-        )
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        if data.get("status") != 200 or not data.get("result", {}).get("url"):
-            return None
-        direct_url = data["result"]["url"]
-        size = data["result"].get("size")
+    try:
+        async with httpx.AsyncClient(timeout=20.0, headers=_HEADERS) as client:
+            resp = await client.post(
+                "https://filelu.com/api/file/direct_link",
+                data={"file_code": file_code, "key": api_key},
+            )
+            if resp.status_code != 200:
+                return None
+            data = _json_dict(resp)
+            result = _as_dict(data.get("result"))
+            if data.get("status") != 200 or not isinstance(result.get("url"), str):
+                return None
+            direct_url = result["url"]
+            size = _size_or_none(result.get("size"))
 
-        title = file_code
-        info_resp = await client.get(
-            "https://filelu.com/api/file/info",
-            params={"file_code": file_code, "key": api_key},
-        )
-        if info_resp.status_code == 200:
-            info_data = info_resp.json()
-            result = info_data.get("result") or []
-            if result and result[0].get("name"):
-                title = result[0]["name"]
+            title = file_code
+            info_resp = await client.get(
+                "https://filelu.com/api/file/info",
+                params={"file_code": file_code, "key": api_key},
+            )
+            if info_resp.status_code == 200:
+                info_result = _json_dict(info_resp).get("result")
+                if isinstance(info_result, list) and info_result:
+                    name = _as_dict(info_result[0]).get("name")
+                    if isinstance(name, str) and name:
+                        title = name
+    except Exception as e:
+        logger.warning(f"filelu برای {file_code} ناموفق بود: {e}")
+        return None
 
     return CloudFile(title=title, download_url=direct_url, size=size)
 
@@ -260,9 +300,12 @@ async def resolve_mediafire(url: str) -> Optional[CloudFile]:
             resp = await client.get(url)
     except UnsafeUrlError:
         return None
+    except Exception as e:
+        logger.warning(f"mediafire برای {url} ناموفق بود: {e}")
+        return None
     if resp.status_code != 200:
         return None
-    html_text = resp.text
+    html_text = resp.text or ""
 
     match = re.search(r'id="downloadButton"[^>]*href="([^"]+)"', html_text)
     if not match:

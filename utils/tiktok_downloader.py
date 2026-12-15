@@ -64,27 +64,46 @@ async def fetch_tiktok_video(url: str) -> Optional[TikTokMedia]:
         logger.warning(f"درخواست به tikwm.com برای {url} ناموفق بود: {e}")
         return None
 
+    # پاسخ خراب/غیرمنتظره نباید کرش کنه؛ None یعنی caller می‌ره سراغ
+    # fallback بعدی (audit 24)
+    if not isinstance(payload, dict):
+        logger.warning(f"tikwm.com برای {url} پاسخ غیرمنتظره داد: {type(payload).__name__}")
+        return None
     if payload.get("code") != 0:
         logger.warning(f"tikwm.com برای {url} پاسخ ناموفق داد: {payload.get('msg')}")
         return None
 
-    data = payload.get("data") or {}
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+
+    def _str_or_none(value):
+        return value if isinstance(value, str) and value else None
+
     # ترتیب اولویت: hdplay (بدون واترمارک، HD) > play (بدون واترمارک، معمولی)
-    video_url = data.get("hdplay") or data.get("play")
-    audio_url = data.get("music")
-    images = data.get("images") or []  # پست‌های اسلایدشو (فقط عکس)، اگه باشه
+    video_url = _str_or_none(data.get("hdplay")) or _str_or_none(data.get("play"))
+    audio_url = _str_or_none(data.get("music"))
+    images = data.get("images")
+    images = images if isinstance(images, list) else []
 
     if not video_url and not images:
         return None
 
-    author_info = data.get("author") or {}
+    author_info = data.get("author")
+    author_info = author_info if isinstance(author_info, dict) else {}
+    duration = data.get("duration")
+    if not isinstance(duration, (int, float)):
+        try:
+            duration = int(duration)
+        except (TypeError, ValueError):
+            duration = None
 
     return TikTokMedia(
         video_url=video_url,
         audio_url=audio_url,
-        title=data.get("title") or None,
-        cover_url=data.get("cover") or data.get("origin_cover"),
-        author=author_info.get("unique_id") or author_info.get("nickname"),
-        duration=data.get("duration"),
+        title=_str_or_none(data.get("title")),
+        cover_url=_str_or_none(data.get("cover")) or _str_or_none(data.get("origin_cover")),
+        author=_str_or_none(author_info.get("unique_id")) or _str_or_none(author_info.get("nickname")),
+        duration=int(duration) if duration is not None else None,
         is_image_post=bool(images) and not video_url,
     )

@@ -103,18 +103,30 @@ _TRACK_IN_PAGE_RE = re.compile(r"open\.spotify\.com/track/([A-Za-z0-9]{15,25})")
 
 def _meta_content(html: str, *, prop: Optional[str] = None, name: Optional[str] = None) -> Optional[str]:
     """مقدار content یه تگ <meta property="..."> یا <meta name="..."> رو
-    مستقل از ترتیب اتریبیوت‌ها استخراج می‌کنه."""
+    مستقل از ترتیب اتریبیوت‌ها استخراج می‌کنه.
+
+    مقدار با همون کوتیشنی که باز شده بسته می‌شه (audit 23): قبلاً
+    [^"\'] عنوان‌هایی مثل Don't رو به Don می‌برید و ترک اشتباه دانلود
+    می‌شد."""
     key, value = ("property", prop) if prop else ("name", name)
+    quoted = r'''(?:"([^"]*)"|'([^']*)')'''
     pattern = re.compile(
-        rf'<meta[^>]+{key}=["\']{re.escape(value)}["\'][^>]+content=["\']([^"\']*)["\']'
-        rf'|<meta[^>]+content=["\']([^"\']*)["\'][^>]+{key}=["\']{re.escape(value)}["\']',
+        rf'<meta[^>]+{key}={quoted}[^>]+content={quoted}'
+        rf'|<meta[^>]+content={quoted}[^>]+{key}={quoted}',
         re.IGNORECASE,
     )
-    m = pattern.search(html)
-    if not m:
-        return None
-    raw = m.group(1) if m.group(1) is not None else m.group(2)
-    return _unescape_html(raw) if raw else None
+    for m in pattern.finditer(html):
+        groups = m.groups()
+        # گروه‌ها: (key-dq, key-sq, content-dq, content-sq) یا برعکس
+        if groups[0] is not None or groups[1] is not None:
+            key_val = groups[0] if groups[0] is not None else groups[1]
+            raw = groups[2] if groups[2] is not None else groups[3]
+        else:
+            raw = groups[4] if groups[4] is not None else groups[5]
+            key_val = groups[6] if groups[6] is not None else groups[7]
+        if key_val == value:
+            return _unescape_html(raw) if raw else None
+    return None
 
 
 def _unescape_html(s: str) -> str:
@@ -227,11 +239,20 @@ def _fetch_embed_sync(track_id: str, url: str) -> Optional[SpotifyTrack]:
         r = _curl_get_safe(curl_requests, f"https://open.spotify.com/embed/track/{track_id}")
         if r.status_code == 200:
             html = r.text
+            # اول داده‌ی ساختاریافته‌ی embed: عنوان/خواننده بدون بریده‌شدن
+            # روی آپاستروف/کوتیشن (audit 23)
+            entity = _track_entity_from_embed_html(html, track_id)
+            if entity:
+                title = title or entity.get("title")
+                artist = artist or entity.get("artist")
             m = re.search(r'"artists":(\[[^\]]*\])', html)
             if m:
                 try:
-                    names = [a.get("name") for a in _json.loads(m.group(1)) if a.get("name")]
-                    artist = ", ".join(names) or None
+                    names = [
+                        a.get("name") for a in _json.loads(m.group(1))
+                        if isinstance(a, dict) and a.get("name")
+                    ]
+                    artist = artist or (", ".join(names) or None)
                 except Exception:
                     pass
             if not title:
@@ -273,26 +294,121 @@ async def fetch_spotify_track(url: str) -> Optional[SpotifyTrack]:
     return track
 
 
+def _extract_next_data(html: str):
+    """JSON تعبیه‌شده‌ی __NEXT_DATA__ صفحه‌ی embed اسپاتیفای (یا None)."""
+    import json as _json
+
+    m = re.search(
+        r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+        html or "", re.DOTALL | re.IGNORECASE,
+    )
+    if not m:
+        return None
+    try:
+        return _json.loads(m.group(1))
+    except Exception:
+        return None
+
+
+def _track_entity_from_embed_html(html: str, track_id: str) -> Optional[dict]:
+    """عنوان/خواننده‌ی ترک تکی از __NEXT_DATA__ embed (dict با uri همین ترک)."""
+    data = _extract_next_data(html)
+    if data is None:
+        return None
+    wanted = f"spotify:track:{track_id}"
+    stack = [data]
+    seen_ids = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen_ids:
+            continue
+        seen_ids.add(id(node))
+        if isinstance(node, dict):
+            if node.get("uri") == wanted and (node.get("name") or node.get("title")):
+                artists = node.get("artists")
+                names = [
+                    a.get("name") for a in artists
+                    if isinstance(a, dict) and a.get("name")
+                ] if isinstance(artists, list) else []
+                return {
+                    "title": node.get("name") or node.get("title"),
+                    "artist": ", ".join(names) or None,
+                }
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return None
+
+
+def _find_track_list(node, depth: int = 0):
+    """اولین لیست trackList ساختاریافته تو JSON تعبیه‌شده رو پیدا می‌کنه."""
+    if depth > 12:
+        return None
+    if isinstance(node, dict):
+        track_list = node.get("trackList")
+        if isinstance(track_list, list) and track_list:
+            return track_list
+        for value in node.values():
+            found = _find_track_list(value, depth + 1)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for value in node:
+            found = _find_track_list(value, depth + 1)
+            if found:
+                return found
+    return None
+
+
+def _track_ids_from_embed_html(html: str) -> list[str]:
+    """شناسه‌ی ترک‌ها از داده‌ی ساختاریافته‌ی embed (trackList)، با حفظ
+    ترتیب و حذف تکراری. برخلاف جمع‌کردن همه‌ی لینک‌های ترک از صفحه‌ی
+    اصلی، ترک‌های پیشنهادی/مرتبط قاطی لیست نمی‌شن (audit 23)."""
+    data = _extract_next_data(html)
+    track_list = _find_track_list(data) if data is not None else None
+    if not track_list:
+        return []
+    seen: dict[str, None] = {}
+    for item in track_list:
+        if not isinstance(item, dict):
+            continue
+        uri = item.get("uri") or ""
+        m = re.search(r"spotify:track:([A-Za-z0-9]+)", uri) or _TRACK_RE.search(uri)
+        track_id = m.group(1) if m else item.get("id")
+        if track_id and re.fullmatch(r"[A-Za-z0-9]+", str(track_id)):
+            seen.setdefault(str(track_id), None)
+    return list(seen.keys())
+
+
 async def fetch_spotify_playlist_tracks(url: str) -> list[str]:
-    """لیست URLهای تک‌تکِ ترک‌های یه پلی‌لیست/آلبوم اسپاتیفای رو از خودِ
-    HTML صفحه (بدون API) استخراج می‌کنه. هر URL بعداً از همون مسیر تک‌آهنگِ
-    دانلود رد می‌شه."""
+    """لیست URLهای تک‌تکِ ترک‌های یه پلی‌لیست/آلبوم اسپاتیفای رو استخراج
+    می‌کنه. هر URL بعداً از همون مسیر تک‌آهنگِ دانلود رد می‌شه.
+
+    ترتیب منابع (audit 23): اول داده‌ی ساختاریافته‌ی صفحه‌ی embed
+    (trackList واقعی پلی‌لیست با ترتیب درست)؛ صفحه‌ی اصلی آخرین راهه چون
+    همه‌ی لینک‌های ترک صفحه (از جمله پیشنهادها) رو جمع می‌کنه و
+    پلی‌لیست‌های lazy-load رو بی‌صدا ناقص می‌ده."""
     loop = asyncio.get_event_loop()
     url = await loop.run_in_executor(None, canonical_spotify_url, url)
     seen: dict[str, None] = {}
-    html = await _fetch_html(url)
-    if html:
-        for track_id in _TRACK_IN_PAGE_RE.findall(html):
+
+    m = _ALBUM_OR_PLAYLIST_RE.search(url)
+    kind = "album" if "/album/" in url else "playlist"
+    ehtml = None
+    if m:
+        ehtml = await _fetch_html(f"https://open.spotify.com/embed/{kind}/{m.group(1)}")
+    if ehtml:
+        for track_id in _track_ids_from_embed_html(ehtml):
+            seen.setdefault(f"https://open.spotify.com/track/{track_id}", None)
+    if not seen and ehtml:
+        # embed اومد ولی trackList ساختاریافته نداشت: URIهای ترک همون صفحه
+        for track_id in re.findall(r"spotify:track:([A-Za-z0-9]{22})", ehtml):
             seen.setdefault(f"https://open.spotify.com/track/{track_id}", None)
     if not seen:
-        # فال‌بک: صفحه‌ی embed (از IP دیتاسنتر هم باز می‌شه و لیست ترک‌ها رو داره)
-        m = _ALBUM_OR_PLAYLIST_RE.search(url)
-        kind = "album" if "/album/" in url else "playlist"
-        if m:
-            ehtml = await _fetch_html(f"https://open.spotify.com/embed/{kind}/{m.group(1)}")
-            if ehtml:
-                for track_id in re.findall(r"spotify:track:([A-Za-z0-9]{22})", ehtml):
-                    seen.setdefault(f"https://open.spotify.com/track/{track_id}", None)
+        html = await _fetch_html(url)
+        if html:
+            for track_id in _TRACK_IN_PAGE_RE.findall(html):
+                seen.setdefault(f"https://open.spotify.com/track/{track_id}", None)
 
     urls = list(seen.keys())
     if not urls:

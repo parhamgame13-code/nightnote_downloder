@@ -375,9 +375,52 @@ async def _delete_status_message(job):
         logger.warning(f"حذف پیام وضعیت job {job.id} ناموفق بود: {e}")
 
 
-async def _send_direct_link_message(job_id: int, chat_id: int, reply_to: int | None, token: str, url: str):
+def _extra_msgs_key(job_id: int) -> str:
+    return f"sd_extra_msgs:{job_id}"
+
+
+async def _track_extra_message(job_id: int, message_id: int):
+    """شناسه‌ی پیام همراه جاب (مثل پیام لینک مستقیم که تو تسک دانلود
+    فرستاده می‌شه) رو نگه می‌داره تا خودتخریب بتونه اون رو هم پاک کنه
+    (adult 3). تو BotConfig ذخیره می‌شه چون تسک دانلود و ارسال ممکنه
+    پروسه‌های جدا باشن و ستون جدا برای این نیست؛ بعد از مصرف پاک می‌شه."""
+    try:
+        async with async_session_maker() as session:
+            raw = await BotConfigCRUD.get(session, _extra_msgs_key(job_id))
+            try:
+                ids = json.loads(raw) if raw else []
+            except Exception:
+                ids = []
+            if not isinstance(ids, list):
+                ids = []
+            if message_id not in ids:
+                ids.append(message_id)
+            await BotConfigCRUD.set(session, _extra_msgs_key(job_id), json.dumps(ids))
+    except Exception as e:
+        logger.warning(f"ثبت پیام همراه job {job_id} برای خودتخریب ناموفق بود: {e}")
+
+
+async def _pop_tracked_extra_messages(session, job_id: int) -> list:
+    """پیام‌های همراه ثبت‌شده رو برمی‌گردونه و رکوردشون رو پاک می‌کنه."""
+    try:
+        raw = await BotConfigCRUD.get(session, _extra_msgs_key(job_id))
+        if raw is None:
+            return []
+        await BotConfigCRUD.delete(session, _extra_msgs_key(job_id))
+        ids = json.loads(raw)
+        return [int(i) for i in ids] if isinstance(ids, list) else []
+    except Exception as e:
+        logger.warning(f"خوندن پیام‌های همراه job {job_id} ناموفق بود: {e}")
+        return []
+
+
+async def _send_direct_link_message(
+    job_id: int, chat_id: int, reply_to: int | None, token: str, url: str,
+    track: bool = False,
+):
     """ارسال پیام لینک دانلود مستقیم همراه با دکمه‌های تمدید/آمار/QR (تابع مشترک،
-    جایگزین کد تکراری تو download_file و download_uploaded_file)."""
+    جایگزین کد تکراری تو download_file و download_uploaded_file).
+    track=True یعنی شناسه‌ی پیام برای حذف خودتخریب ثبت می‌شه."""
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="🔄 تمدید", callback_data=f"dl_renew:{token}"),
@@ -387,7 +430,7 @@ async def _send_direct_link_message(job_id: int, chat_id: int, reply_to: int | N
         [InlineKeyboardButton(text="🗑 حذف فایل از سرور", callback_data=f"dl_delete:{token}")],
     ])
     try:
-        await bot.send_message(
+        sent = await bot.send_message(
             chat_id,
             f"🔗 <b>لینک دانلود مستقیم:</b>\n<code>{html.escape(url)}</code>\n\n"
             f"⏳ این لینک تا <b>{settings.DIRECT_LINK_EXPIRE_SECONDS // 3600} ساعت</b> دیگه معتبره.",
@@ -396,8 +439,12 @@ async def _send_direct_link_message(job_id: int, chat_id: int, reply_to: int | N
             disable_web_page_preview=True,
             reply_markup=keyboard,
         )
+        if track and sent is not None:
+            await _track_extra_message(job_id, sent.message_id)
+        return sent
     except Exception as e:
         logger.warning(f"ارسال پیام لینک مستقیم برای job {job_id} ناموفق بود: {e}")
+        return None
 
 
 async def _download_with_progress(
@@ -719,6 +766,20 @@ class _StatusUpdater:
     از همون اولین آپدیت نوار پیشرفت، کاربر دیگه هیچ راهی برای لغو کردن
     نداشت (دقیقاً همون چیزی که تو اسکرین‌شات‌ها هم دیده می‌شد: پیام گیر کرده
     بدون هیچ دکمه‌ای). برای همین هر ادیت، همون کیبورد لغو رو دوباره می‌فرسته.
+
+    همزمانی (audit 18): آپدیت‌ها از چند مسیر همزمان میان (خواندن stdout
+    yt-dlp، watchdog، پیشرفت آپلود با create_task). قبلاً چک throttle و
+    ثبت _last_edit_at دو طرفِ await ادیت بودن، پس چند آپدیت همزمان همه از
+    throttle رد می‌شدن و flood-control می‌خوردیم؛ و خوابیدن روی
+    TelegramRetryAfter داخل update() خواندن خروجی yt-dlp رو متوقف می‌کرد
+    (pipe پر می‌شد و دانلود stall می‌کرد). حالا:
+    - ادیت‌ها با یه lock سریال می‌شن و فاصله‌ی حداقل زیر همون lock اعمال
+      می‌شه؛ آپدیتی که موقع ادیت دیگری برسه صف نمی‌شه، فقط به‌عنوان
+      «آخرین وضعیت» نگه داشته می‌شه (coalesce) و فوری برمی‌گرده تا
+      خواننده‌ی خروجی هیچ‌وقت منتظر ادیت نمونه.
+    - روی TelegramRetryAfter نمی‌خوابیم: backoff ثبت می‌شه، آپدیت‌ها تا
+      پایانش سرکوب می‌شن و آخرین وضعیت با یه تسک پس‌زمینه بعد از
+      retry_after فرستاده می‌شه.
     """
 
     def __init__(self, job, min_interval: float = 3.0):
@@ -727,6 +788,10 @@ class _StatusUpdater:
         self._last_edit_at = 0.0
         self._last_text: Optional[str] = None
         self._cancelled = False
+        self._lock = asyncio.Lock()
+        self._pending = None  # (payload, force) آخرین وضعیت coalesceشده
+        self._pending_task: Optional[asyncio.Task] = None
+        self._backoff_until = 0.0
         self._cancel_keyboard = (
             InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="❌ لغو", callback_data=f"cancel_dl:{job.id}", style="danger")
@@ -734,78 +799,140 @@ class _StatusUpdater:
             if job else None
         )
 
+    def _schedule_pending(self, delay: float):
+        """ارسال وضعیت نگه‌داشته‌شده رو بعد از delay تو پس‌زمینه زمان‌بندی
+        می‌کنه (بدون بلاک کردن caller). اگه از قبل زمان‌بندی شده، همون
+        تسک موقع بیدار شدن آخرین وضعیت رو برمی‌داره."""
+        if self._pending is None:
+            return
+        if self._pending_task is not None and not self._pending_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _flush():
+            try:
+                await asyncio.sleep(max(0.0, delay))
+                pending, self._pending = self._pending, None
+                if pending is not None:
+                    # فاصله‌ی لازم قبلاً صبر شده؛ force تا دوباره throttle نشه
+                    # (backoff هنوز داخل update چک می‌شه و اگه لازم بود
+                    # دوباره زمان‌بندی می‌کنه)
+                    await self.update(pending[0], force=True)
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:  # pragma: no cover - update خودش خطا رو می‌بلعه
+                logger.debug(f"ارسال وضعیت معوق job {self.job.id} ناموفق: {e}")
+
+        self._pending_task = loop.create_task(_flush())
+
     async def update(self, payload, force: bool = False):
         if not self.job or not getattr(self.job, "status_message_id", None):
             return
-
-        # سازگاری با فراخوانی‌های قدیمی که مستقیم رشته‌ی HTML بدن به‌جای
-        # _StatusPayload (احتیاطی، فعلاً همه‌ی فراخوانی‌ها از _status_text میان)
-        if isinstance(payload, str):
-            html_text, rich = payload, None
-        else:
-            html_text, rich = payload.html, payload.rich
-
-        if html_text == self._last_text:
-            return
-        now = time.monotonic()
-        if not force and (now - self._last_edit_at) < self.min_interval:
-            return
-
-        # اگه کاربر لغو کرده، پیام وضعیت متن «لغو شد» رو نشون می‌ده و
-        # ادیت پیشرفت نباید روش بنویسه (و دکمه‌ی لغو رو برگردونه). چک
-        # فقط موقع ادیت واقعی انجام می‌شه (throttle شده)، نه هر پیشرفت.
         if self._cancelled:
             return
-        if await _job_is_cancelled(self.job.id):
-            self._cancelled = True
+
+        # ادیت دیگری در جریانه: صف نشو (خواننده‌ی stdout yt-dlp نباید
+        # منتظر بمونه)، فقط آخرین وضعیت رو نگه دار؛ دارنده‌ی lock بعد از
+        # ادیتش خودش سراغش میاد.
+        if self._lock.locked():
+            prev_force = bool(self._pending and self._pending[1])
+            self._pending = (payload, force or prev_force)
             return
 
-        async def _send_edit():
-            if rich is not None:
+        async with self._lock:
+            current, current_force = payload, force
+            while True:
+                # سازگاری با فراخوانی‌های قدیمی که مستقیم رشته‌ی HTML بدن
+                if isinstance(current, str):
+                    html_text, rich = current, None
+                else:
+                    html_text, rich = current.html, current.rich
+
+                if html_text == self._last_text or self._cancelled:
+                    return
+
+                now = time.monotonic()
+                backoff_wait = self._backoff_until - now
+                interval_wait = 0.0 if current_force else (
+                    self.min_interval - (now - self._last_edit_at)
+                )
+                wait = max(backoff_wait, interval_wait)
+                if wait > 0:
+                    if current_force or backoff_wait > 0:
+                        # وضعیت مهم (تغییر فاز) یا flood-control: آخرین
+                        # وضعیت رو نگه دار و بعد از فاصله بفرست، ولی
+                        # caller رو نخوابون.
+                        prev_force = bool(self._pending and self._pending[1])
+                        self._pending = (current, current_force or prev_force)
+                        self._schedule_pending(wait)
+                    # آپدیت پیشرفت معمولی داخل throttle: ردش کن، بعدی میاد
+                    return
+
+                # اگه کاربر لغو کرده، پیام وضعیت متن «لغو شد» رو نشون
+                # می‌ده و ادیت پیشرفت نباید روش بنویسه.
+                if await _job_is_cancelled(self.job.id):
+                    self._cancelled = True
+                    self._pending = None
+                    return
+
                 try:
-                    await bot.edit_message_text(
-                        chat_id=self.job.chat_id,
-                        message_id=self.job.status_message_id,
-                        rich_message=rich,
-                        reply_markup=self._cancel_keyboard,
+                    await self._send_edit(html_text, rich)
+                except TelegramRetryAfter as e:
+                    # نخواب و دوباره نزن: backoff ثبت کن و آخرین وضعیت
+                    # رو بعد از retry_after تو پس‌زمینه بفرست.
+                    wait = float(getattr(e, "retry_after", 0) or 0) + 1
+                    self._backoff_until = time.monotonic() + wait
+                    logger.debug(
+                        f"Rate limit ادیت وضعیت job {self.job.id}، {wait}s backoff"
+                    )
+                    if self._pending is None:
+                        self._pending = (current, current_force)
+                    self._schedule_pending(wait)
+                    return
+                except Exception as e:
+                    logger.warning(
+                        f"ادیت نوار وضعیت job {self.job.id} ناموفق: "
+                        f"{type(e).__name__}: {e}"
                     )
                     return
-                except TelegramRetryAfter:
-                    raise
-                except Exception as e:
-                    # Rich Message برای هر دلیلی رد شد (نسخه‌ی سرور،
-                    # سینتکس، هرچی) - فوری فال‌بک به HTML قدیمی که همیشه
-                    # جواب می‌داده؛ نوار وضعیت هیچ‌وقت نباید بشکنه
-                    logger.debug(
-                        f"ادیت Rich Message برای job {self.job.id} رد شد، فال‌بک به HTML: {e}"
-                    )
-            await bot.edit_message_text(
-                html_text,
-                chat_id=self.job.chat_id,
-                message_id=self.job.status_message_id,
-                parse_mode="HTML",
-                reply_markup=self._cancel_keyboard,
-            )
 
-        try:
+                # فاصله از لحظه‌ی *پایان* ادیت حساب می‌شه، زیر lock
+                self._last_edit_at = time.monotonic()
+                self._last_text = html_text
+
+                if self._pending is None:
+                    return
+                current, current_force = self._pending
+                self._pending = None
+                # حلقه ادامه پیدا می‌کنه؛ throttle/backoff بالا اعمال می‌شه
+
+    async def _send_edit(self, html_text: str, rich):
+        if rich is not None:
             try:
-                await _send_edit()
-            except TelegramRetryAfter as e:
-                # یه ادیت نوار پیشرفت حیاتی نیست، ولی یه بار طبق retry_after
-                # صبر می‌کنیم که چت واقعاً بی‌فیدبک نمونه؛ اگه بازم رد شد ولش می‌کنیم
-                wait = e.retry_after + 1
-                logger.debug(f"Rate limit ادیت وضعیت job {self.job.id}، {wait}s صبر می‌کنیم")
-                await asyncio.sleep(wait)
-                await _send_edit()
-            self._last_edit_at = now
-            self._last_text = html_text
-        except Exception as e:
-            # اگه متن فرقی نکرده باشه یا پیام پاک شده باشه، مهم نیست - ولی
-            # چون قبلاً این فقط debug بود (که با LOG_LEVEL=INFO پیش‌فرض کلاً
-            # هیچ‌جا نوشته نمی‌شد)، یه شکست مداوم/مکرر تو ادیت‌ها کاملاً بی‌صدا
-            # می‌موند و نوار وضعیت بدون هیچ اثری تو لاگ یخ می‌زد. warning چون
-            # واقعاً یه چیزیه که ارزش دیدن داره، نه یه نویز بی‌اهمیت.
-            logger.warning(f"ادیت نوار وضعیت job {self.job.id} ناموفق: {type(e).__name__}: {e}")
+                await bot.edit_message_text(
+                    chat_id=self.job.chat_id,
+                    message_id=self.job.status_message_id,
+                    rich_message=rich,
+                    reply_markup=self._cancel_keyboard,
+                )
+                return
+            except TelegramRetryAfter:
+                raise
+            except Exception as e:
+                # Rich Message رد شد - فال‌بک به HTML قدیمی
+                logger.debug(
+                    f"ادیت Rich Message برای job {self.job.id} رد شد، فال‌بک به HTML: {e}"
+                )
+        await bot.edit_message_text(
+            html_text,
+            chat_id=self.job.chat_id,
+            message_id=self.job.status_message_id,
+            parse_mode="HTML",
+            reply_markup=self._cancel_keyboard,
+        )
 
 
 class _ProgressFSInputFile(FSInputFile):
@@ -1194,6 +1321,46 @@ def _generate_thumbnail(video_path: Path, temp_dir: Path) -> Optional[Path]:
             logger.warning(f"ساخت تامبنیل ناموفق ({seek_time}): {e}")
 
     return None
+
+
+_THUMB_MAX_BYTES = 200 * 1024  # سقف thumbnail تلگرام: JPEG زیر ۲۰۰KB
+_THUMB_MAX_DIM = 320           # و حداکثر ۳۲۰×۳۲۰
+
+
+def _sanitize_thumbnail(src: Path, dst: Optional[Path] = None) -> Optional[Path]:
+    """تامبنیل/کاور رو به محدودیت‌های تلگرام (JPEG، ≤320px، <200KB) می‌رسونه
+    (audit 19). کاور خام اسپاتیفای/یوتیوب می‌تونه PNG/WebP بزرگ باشه و
+    تلگرام کل send_audio رو رد کنه؛ فایل دانلودشده نباید به‌خاطر کاور از
+    دست بره. خروجی نامعتبر/غیرقابل‌تبدیل = None (ارسال بدون تامبنیل)."""
+    try:
+        src = Path(src)
+        if not src.exists() or src.stat().st_size == 0:
+            return None
+        dst = Path(dst) if dst else src.with_name(src.stem + "_tg.jpg")
+        try:
+            from PIL import Image
+        except ImportError:
+            # بدون Pillow فقط JPEGِ از قبل معتبر رو قبول کن
+            data = src.read_bytes()[:3]
+            if data[:2] == b"\xff\xd8" and src.stat().st_size <= _THUMB_MAX_BYTES:
+                return src
+            return None
+        with Image.open(src) as img:
+            img = img.convert("RGB")
+            img.thumbnail((_THUMB_MAX_DIM, _THUMB_MAX_DIM))
+            for quality in (85, 70, 55, 40):
+                img.save(dst, "JPEG", quality=quality)
+                if dst.stat().st_size <= _THUMB_MAX_BYTES:
+                    return dst
+            # هنوز بزرگه: ابعاد رو نصف کن و دوباره
+            img.thumbnail((_THUMB_MAX_DIM // 2, _THUMB_MAX_DIM // 2))
+            img.save(dst, "JPEG", quality=60)
+            if dst.stat().st_size <= _THUMB_MAX_BYTES:
+                return dst
+        return None
+    except Exception as e:
+        logger.warning(f"اعتبارسنجی/تبدیل تامبنیل {src} ناموفق بود: {e}")
+        return None
 
 
 def _prepare_video_note(video_path: Path, temp_dir: Path) -> Optional[Path]:
@@ -2830,7 +2997,21 @@ def download_file(self, job_id: int, quality: str = "best"):
 
                     # یافتن فایل دانلود شده
                     files = list(temp_dir.glob('*'))
-                    if not files:
+                    # .part/.ytdl ناقص یا تامبنیل نباید جای فایل واقعی
+                    # برداشته بشه (audit 20)؛ پسوند موردانتظار از نوع جاب
+                    from utils.ytdlp_extra import AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS
+                    if quality == MP3_FROM_VIDEO_QUALITY:
+                        _expected = VIDEO_EXTS | AUDIO_EXTS
+                    elif job.file_type == FileType.AUDIO:
+                        _expected = AUDIO_EXTS
+                    elif job.file_type in (FileType.VIDEO, FileType.VIDEO_NOTE):
+                        _expected = VIDEO_EXTS
+                    elif job.file_type == FileType.PHOTO:
+                        _expected = IMAGE_EXTS
+                    else:
+                        _expected = None
+                    file_path = pick_downloaded_media(files, _expected)
+                    if not file_path:
                         await DownloadJobCRUD.update_status(
                             session, job_id, DownloadStatus.FAILED,
                             error_msg="فایلی پیدا نشد"
@@ -2845,11 +3026,6 @@ def download_file(self, job_id: int, quality: str = "best"):
                         await _delete_status_message(job)
                         _remove_job_dir(job_id)
                         return None
-
-                    file_path = files[0]
-                    if quality == MP3_FROM_VIDEO_QUALITY:
-                        # .part/تامبنیل نباید جای ویدیوی اصلی برداشته بشه
-                        file_path = pick_downloaded_media(files) or file_path
 
                 if job.file_type == FileType.AUDIO and quality == MP3_FROM_VIDEO_QUALITY:
                     await status.update(
@@ -2986,7 +3162,9 @@ def download_file(self, job_id: int, quality: str = "best"):
                         token, url = link_result
                         expires_at = datetime.utcnow() + timedelta(seconds=settings.DIRECT_LINK_EXPIRE_SECONDS)
                         await DownloadJobCRUD.set_direct_link(session, job_id, token, url, expires_at)
-                        await _send_direct_link_message(job_id, job.chat_id, job.message_id or None, token, url)
+                        await _send_direct_link_message(
+                            job_id, job.chat_id, job.message_id or None, token, url, track=True
+                        )
                         cleanup_direct_link.apply_async(
                             args=[token], countdown=settings.DIRECT_LINK_EXPIRE_SECONDS
                         )
@@ -3311,11 +3489,13 @@ def _local_file_ref(file_path, custom_name: Optional[str] = None):
         return None
 
 
-async def _send_with_local_fallback(send_media, local_ref, file_obj, make_call, job_id):
-    """اول با file:// (Local Bot API)؛ اگه سرور قبول نکرد، همون multipart قبلی."""
+async def _send_with_local_fallback(send_media, local_ref, file_obj, make_call, job_id, **send_kwargs):
+    """اول با file:// (Local Bot API)؛ اگه سرور قبول نکرد، همون multipart قبلی.
+    send_kwargs (مثل thumbnail) به _send_media می‌رسه تا fallbackهای اون
+    (حذف تامبنیل ردشده و...) روش اعمال بشن."""
     if local_ref:
         try:
-            return await send_media(lambda **kw: make_call(local_ref[0], **kw))
+            return await send_media(lambda **kw: make_call(local_ref[0], **kw), **send_kwargs)
         except (TelegramRetryAfter, _JobCancelled):
             # لغو یعنی اصلاً نباید با multipart دوباره تلاش شه
             raise
@@ -3325,7 +3505,7 @@ async def _send_with_local_fallback(send_media, local_ref, file_obj, make_call, 
                 raise
             file_obj = _ProgressFSInputFile(local_ref[1], on_progress=getattr(file_obj, "_on_progress", None),
                                             filename=getattr(file_obj, "filename", None))
-    return await send_media(lambda **kw: make_call(file_obj, **kw))
+    return await send_media(lambda **kw: make_call(file_obj, **kw), **send_kwargs)
 
 
 @celery_app.task(bind=True, queue='upload')
@@ -3517,9 +3697,13 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     """
                     use_reply = bool(reply_to_message_id)
                     use_effect = bool(_effect_kwargs)
+                    # تامبنیل از kwargs میاد تا اگه تلگرام به‌خاطرش رد کرد
+                    # (بزرگ/فرمت اشتباه/file_id نامعتبر) بدون اون دوباره
+                    # بفرستیم - فایل نباید به‌خاطر کاور از دست بره (audit 19)
+                    use_thumbnail = kwargs.get("thumbnail") is not None
                     base_kwargs = {**_effect_kwargs, **kwargs}
 
-                    for attempt in range(4):
+                    for attempt in range(6):
                         # آخرین لحظه قبل از ارسال واقعی (و قبل از هر retry
                         # بعد از rate-limit): لغو یعنی فایل اصلاً نره.
                         # لغویی که وسط خودِ آپلود برسه رو نمی‌شه برگردوند،
@@ -3529,6 +3713,8 @@ def send_to_telegram(self, job_id: int, file_path: str):
                         call_kwargs = dict(base_kwargs)
                         if not use_effect:
                             call_kwargs.pop("message_effect_id", None)
+                        if not use_thumbnail:
+                            call_kwargs.pop("thumbnail", None)
                         if use_reply:
                             call_kwargs["reply_to_message_id"] = reply_to_message_id
                         try:
@@ -3552,6 +3738,12 @@ def send_to_telegram(self, job_id: int, file_path: str):
                                 logger.warning(f"افکت پیام برای job {job_id} رد شد، بدون افکت امتحان می‌شه: {e}")
                                 use_effect = False
                                 continue
+                            if use_thumbnail and "thumbnail" in err:
+                                logger.warning(
+                                    f"تامبنیل job {job_id} رد شد، بدون تامبنیل امتحان می‌شه: {e}"
+                                )
+                                use_thumbnail = False
+                                continue
                             raise
                     raise RuntimeError(f"ارسال فایل job {job_id} بعد از چند بار تلاش (rate limit) شکست خورد")
 
@@ -3563,6 +3755,8 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     and not is_image
                     and job.file_type not in (FileType.AUDIO, FileType.VIDEO_NOTE)
                 )
+                # پیام‌های همراه (پیش‌نمایش، ادامه‌ی کپشن) برای حذف خودتخریب
+                extra_message_ids: list[int] = []
 
                 message = None
                 if is_image:
@@ -3584,12 +3778,20 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     audio_thumb = None
                     if job.thumbnail_url:
                         try:
-                            thumb_path = Path(file_path).parent / "audio_thumb.jpg"
+                            raw_thumb = Path(file_path).parent / "audio_thumb_raw"
                             async with httpx.AsyncClient(timeout=15.0) as client:
                                 resp = await client.get(job.thumbnail_url)
-                                if resp.status_code == 200:
-                                    thumb_path.write_bytes(resp.content)
-                                    audio_thumb = FSInputFile(thumb_path)
+                                if resp.status_code == 200 and resp.content:
+                                    raw_thumb.write_bytes(resp.content)
+                                    # کاور خام می‌تونه PNG/WebP بزرگ باشه و
+                                    # کل ارسال رو رد کنه؛ اول به JPEG ≤320px
+                                    # و <200KB تبدیلش می‌کنیم (audit 19)
+                                    clean = await asyncio.to_thread(
+                                        _sanitize_thumbnail, raw_thumb,
+                                        Path(file_path).parent / "audio_thumb.jpg",
+                                    )
+                                    if clean:
+                                        audio_thumb = FSInputFile(clean)
                         except Exception as e:
                             logger.warning(f"دانلود کاور صوت برای job {job_id} ناموفق بود: {e}")
 
@@ -3602,9 +3804,9 @@ def send_to_telegram(self, job_id: int, file_path: str):
                             performer=job.artist or None,
                             title=job.title or file_path.rsplit('/', 1)[-1],
                             duration=job.duration or None,
-                            thumbnail=audio_thumb,
                             **kw,
-                        )
+                        ),
+                        thumbnail=audio_thumb,
                     )
                     if message:
                         from worker.vault_jobs import mirror_audio_bg
@@ -3614,6 +3816,9 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     # وگرنه اگه ویدیویی بود که به‌زور به‌صورت سند می‌فرستیم (force_document)
                     # از thumb.jpg استخراج‌شده استفاده می‌کنیم.
                     thumb_path = Path(file_path).parent / "thumb.jpg"
+                    if not user_thumb_file_id and thumb_path.exists():
+                        _clean = await asyncio.to_thread(_sanitize_thumbnail, thumb_path)
+                        thumb_path = _clean or thumb_path
                     doc_thumbnail = (
                         user_thumb_file_id if user_thumb_file_id
                         else (FSInputFile(thumb_path) if thumb_path.exists() else None)
@@ -3626,10 +3831,10 @@ def send_to_telegram(self, job_id: int, file_path: str):
                             media,
                             caption=caption,
                             parse_mode="HTML",
-                            thumbnail=doc_thumbnail,
                             **kw,
                         ),
                         job_id,
+                        thumbnail=doc_thumbnail,
                     )
                 elif job.file_type == FileType.VIDEO_NOTE:
                     message = await _send_media(
@@ -3659,6 +3864,10 @@ def send_to_telegram(self, job_id: int, file_path: str):
                             )
                     except Exception as e:
                         logger.warning(f"ffprobe/thumbnail برای job {job_id} ناموفق بود: {e}")
+                    if not user_thumb_file_id and thumb_path.exists():
+                        _clean = await asyncio.to_thread(_sanitize_thumbnail, thumb_path)
+                        if _clean:
+                            thumb_path = _clean
                     thumbnail = (
                         user_thumb_file_id if user_thumb_file_id
                         else (FSInputFile(thumb_path) if thumb_path.exists() else None)
@@ -3674,7 +3883,6 @@ def send_to_telegram(self, job_id: int, file_path: str):
                             caption=caption,
                             parse_mode="HTML",
                             supports_streaming=True,
-                            thumbnail=thumbnail,
                             duration=_v_duration,
                             width=_v_width,
                             height=_v_height,
@@ -3682,6 +3890,7 @@ def send_to_telegram(self, job_id: int, file_path: str):
                             **kw,
                         ),
                         job_id,
+                        thumbnail=thumbnail,
                     )
 
                     # 📸 اسکرین‌شات پیش‌نمایش: علاوه بر خودِ ویدیو، همون فریمی که
@@ -3692,12 +3901,14 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     # فقط وقتی از thumb.jpg خودِ ویدیو استفاده شده معنی داره.
                     if message and user_receive_screenshots and not user_thumb_file_id and thumb_path.exists() and not await _job_is_cancelled(job_id):
                         try:
-                            await bot.send_photo(
+                            preview_msg = await bot.send_photo(
                                 job.chat_id,
                                 FSInputFile(thumb_path),
                                 caption="📸 پیش‌نمایش",
                                 reply_to_message_id=message.message_id,
                             )
+                            if preview_msg is not None:
+                                extra_message_ids.append(preview_msg.message_id)
                         except Exception as e:
                             logger.warning(f"ارسال اسکرین‌شات پیش‌نمایش برای job {job_id} ناموفق بود: {e}")
 
@@ -3727,12 +3938,14 @@ def send_to_telegram(self, job_id: int, file_path: str):
                                 chunk = remainder[i:i + 4096]
                                 text = ("📝 <b>ادامه‌ی کپشن:</b>\n\n" + chunk) if first_chunk else chunk
                                 first_chunk = False
-                                await bot.send_message(
+                                caption_msg = await bot.send_message(
                                     job.chat_id,
                                     text,
                                     parse_mode="HTML",
                                     reply_to_message_id=message.message_id,
                                 )
+                                if caption_msg is not None:
+                                    extra_message_ids.append(caption_msg.message_id)
                         except Exception as e:
                             logger.warning(f"ارسال ادامه‌ی کپشنِ بلند برای job {job_id} ناموفق بود: {e}")
 
@@ -3740,6 +3953,9 @@ def send_to_telegram(self, job_id: int, file_path: str):
                 # /selfdestruct اضافه کرده (نه یوتیوب/اینستا/تیک‌تاک/آهنگ و بقیه)
                 self_destruct_seconds = None
                 if message:
+                    # پیام‌های همراه ثبت‌شده از تسک دانلود (لینک مستقیم)
+                    # در هر حال مصرف/پاک می‌شن تا رکوردشون نمونه
+                    tracked_ids = await _pop_tracked_extra_messages(session, job_id)
                     sd_domains, sd_seconds = await _get_self_destruct_config(session)
                     if sd_domains and _url_matches_domain(job.url, sd_domains):
                         self_destruct_seconds = sd_seconds
@@ -3752,12 +3968,25 @@ def send_to_telegram(self, job_id: int, file_path: str):
                                 f"(پیام‌های ذخیره‌شده‌ی خودت) بفرستش.",
                                 reply_to_message_id=message.message_id,
                             )
-                            delete_message_task.apply_async(
-                                args=[job.chat_id, message.message_id], countdown=self_destruct_seconds
-                            )
-                            delete_message_task.apply_async(
-                                args=[job.chat_id, warn_msg.message_id], countdown=self_destruct_seconds
-                            )
+                            # فقط فایل نه: پیش‌نمایش، ادامه‌ی کپشن و پیام
+                            # لینک مستقیم هم پاک می‌شن (adult 3)
+                            delete_ids = {
+                                message.message_id,
+                                warn_msg.message_id,
+                                *extra_message_ids,
+                                *tracked_ids,
+                            }
+                            for mid in delete_ids:
+                                delete_message_task.apply_async(
+                                    args=[job.chat_id, mid], countdown=self_destruct_seconds
+                                )
+                            # فایل/توکن لینک مستقیم هم همون موقع حذف می‌شه،
+                            # نه فقط پیامش
+                            direct_token = getattr(job, "direct_link_token", None)
+                            if direct_token:
+                                delete_direct_link_task.apply_async(
+                                    args=[direct_token], countdown=self_destruct_seconds
+                                )
                         except Exception as e:
                             logger.warning(f"زمان‌بندی خودتخریب برای job {job_id} ناموفق بود: {e}")
 
@@ -3907,6 +4136,25 @@ def delete_message_task(chat_id: int, message_id: int):
             logger.debug(f"حذف خودکار پیام {message_id} تو چت {chat_id} ممکن نشد (شاید قبلاً پاک شده): {e}")
 
     return run_async(_delete())
+
+
+@celery_app.task(queue='default')
+def delete_direct_link_task(token: str):
+    """حذف فوری فایل/توکن لینک مستقیم (خودتخریب، adult 3) - برخلاف
+    cleanup_direct_link که تا انقضا صبر می‌کنه/تمدید رو چک می‌کنه."""
+    from utils.direct_links import delete_direct_link
+
+    async def _clear_db():
+        async with async_session_maker() as session:
+            job = await DownloadJobCRUD.get_by_direct_link_token(session, token)
+            if job:
+                await DownloadJobCRUD.clear_direct_link(session, job.id)
+
+    try:
+        run_async(_clear_db())
+    except Exception as e:
+        logger.warning(f"پاک‌کردن توکن لینک مستقیم از دیتابیس ناموفق بود: {e}")
+    delete_direct_link(token)
 
 
 @celery_app.task(queue='default')

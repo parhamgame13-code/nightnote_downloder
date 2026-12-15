@@ -4,7 +4,16 @@
 threadهای جدا اجرا می‌شن.
 
 - task.delay / task.apply_async -> صف داخلی (ThreadPool)؛ countdown با Timer
-- صف download/upload روی یه thread، صف default روی یه thread دیگه
+- هر صف thread خودش رو داره: download جدا، upload (ارسال) جدا، default جدا
+  (audit 21: قبلاً download+upload روی یه thread سریال بودن و ارسال‌ها
+  پشت همه‌ی دانلودها می‌موندن؛ حالا هر ترک به محض دانلود شدن ارسالش شروع
+  می‌شه و موازی با دانلود بعدی پیش می‌ره. ارسال تک‌thread و FIFO می‌مونه
+  تا ترتیب ترک‌های پلی‌لیست به‌هم نریزه و آپلودها همزمان روی RAM/شبکه
+  فشار نیارن؛ تعداد ارسال‌های در انتظار+در حال انجام با سمافور محدوده
+  (پیش‌فرض ۳) تا اگه آپلود کند بود فایل‌ها بی‌نهایت روی دیسک جمع نشن -
+  دانلود بعدی تا خالی شدن یه اسلات ارسال صبر می‌کنه (backpressure).
+  لغو مثل قبل با وضعیت CANCELLED تو دیتابیسه و تسک ارسال قبل از فرستادن
+  چکش می‌کنه، پس ارسال‌های صف‌شده‌ی لغوشده هم ارسال نمی‌شن.)
 - هر thread لوپ asyncio و نمونه‌ی Bot خودش رو داره (aiohttp session بین لوپ‌ها شریک نمی‌شه)
 - concurrency (سقف دانلود همزمان) بدون Redis، با قفل داخل حافظه
 - beat_schedule با یه thread زمان‌بند ساده اجرا می‌شه
@@ -101,8 +110,22 @@ def _patch_concurrency():
 
 
 # ---------- اجرای تسک‌ها ----------
+def _max_pending_sends() -> int:
+    try:
+        return max(1, int(os.environ.get("LITE_MAX_PENDING_SENDS", "3")))
+    except ValueError:
+        return 3
+
+
+# سقف ارسال‌های در انتظار+در حال انجام (backpressure روی دیسک)
+_send_slots = threading.BoundedSemaphore(_max_pending_sends())
+
+
 def _executor_for(queue: str) -> ThreadPoolExecutor:
-    name = "dl" if queue in ("download", "upload") else "default"
+    # download و upload executor جدا دارن تا ارسال پشت دانلودها نمونه؛
+    # هر دو تک‌worker: دانلود به‌خاطر RAM سرور سبک، ارسال به‌خاطر حفظ
+    # ترتیب FIFO ترک‌ها و فشار نیاوردن همزمان روی آپلود.
+    name = queue if queue in ("download", "upload") else "default"
     ex = _executors.get(name)
     if ex is None:
         ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"lite-{name}")
@@ -119,6 +142,13 @@ def _run_task(task, args, kwargs, task_id):
         logger.exception(f"[lite] تسک {task.name} کرش کرد: {e}")
 
 
+def _run_send_task(task, args, kwargs, task_id):
+    try:
+        _run_task(task, args, kwargs, task_id)
+    finally:
+        _send_slots.release()
+
+
 def _submit(task, args=None, kwargs=None, countdown=None, eta=None, **_):
     args = tuple(args or ())
     kwargs = dict(kwargs or {})
@@ -126,6 +156,15 @@ def _submit(task, args=None, kwargs=None, countdown=None, eta=None, **_):
     queue = getattr(task, "queue", None) or "default"
 
     def go():
+        if queue == "upload":
+            # backpressure: اگه ارسال‌ها عقب افتادن، dispatchکننده
+            # (معمولاً thread دانلود، بعد از تموم شدن دانلود) تا خالی
+            # شدن اسلات صبر می‌کنه تا فایل‌ها روی دیسک جمع نشن. از خودِ
+            # thread ارسال صدا زده بشه صبر نمی‌کنیم (deadlock تک‌worker).
+            if not threading.current_thread().name.startswith("lite-upload"):
+                _send_slots.acquire()
+                _executor_for(queue).submit(_run_send_task, task, args, kwargs, task_id)
+                return
         _executor_for(queue).submit(_run_task, task, args, kwargs, task_id)
 
     delay = 0.0
