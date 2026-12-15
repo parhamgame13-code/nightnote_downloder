@@ -203,6 +203,28 @@ def _remove_job_dir(job_id: int):
         logger.error(f"خطا در پاک‌سازی پوشه مؤقت job {job_id}: {e}")
 
 
+class _JobCancelled(Exception):
+    """کاربر وسط کار لغو کرده — ارسال نباید انجام شه و پیام شکست هم نباید
+    بره. جدا از خطاهای واقعی تا exceptهای عمومی اشتباهی FAILED/notify نکنن."""
+
+
+async def _job_status(job_id: int) -> Optional[DownloadStatus]:
+    """وضعیت تازه‌ی جاب با session جدا (نمونه‌ی کهنه‌ی session اصلی تسک
+    گولمون نزنه). خطای دیتابیس این‌جا fail-open ـه (None): رفتار قبلی
+    (ادامه‌ی کار) حفظ می‌شه و فقط لاگ می‌خوره — برعکسش یعنی یه خطای
+    گذرای DB دانلود سالم رو بی‌صدا می‌خوره."""
+    try:
+        async with async_session_maker() as session:
+            return await DownloadJobCRUD.get_status(session, job_id)
+    except Exception as e:
+        logger.warning(f"چک وضعیت job {job_id} ناموفق بود (ادامه می‌دیم): {e}")
+        return None
+
+
+async def _job_is_cancelled(job_id: int) -> bool:
+    return await _job_status(job_id) == DownloadStatus.CANCELLED
+
+
 def _classify_download_error(err) -> Optional[str]:
     """Wrapper نازک - منطق واقعی تو utils/error_classifier.py هست (بدون
     وابستگی به Celery/DB) تا بشه مستقل تستش کرد."""
@@ -237,6 +259,12 @@ async def _notify_capacity_timeout(job_id: int):
         job = await DownloadJobCRUD.get_by_id(session, job_id)
         if not job:
             return
+        if job.status == DownloadStatus.CANCELLED:
+            # کاربر موقع انتظار لغو کرده — نه FAILED روش بنویس، نه پیام
+            # شکست بفرست، نه پیام «لغو شد» رو پاک کن
+            logger.info(f"job {job_id} موقع انتظار ظرفیت لغو شده بود، رد شد")
+            _remove_job_dir(job_id)
+            return
         await DownloadJobCRUD.update_status(
             session, job_id, DownloadStatus.FAILED,
             error_msg="بیش از حد در صف دانلود همزمان منتظر ظرفیت خالی موند"
@@ -260,7 +288,15 @@ async def _notify_failure(chat_id: int, job_id: int, reason: str, message_id: in
     اگه tech_detail داده بشه، جزئیات فنی خام (مثل خروجی yt-dlp) پشت
     اسپویلر (<tg-spoiler>) مخفی می‌شه تا چت شلوغ نشه ولی کاربر کنجکاو بتونه
     با یه لمس ببینتش.
+
+    اگه کاربر خودش دانلود رو لغو کرده باشه، هیچ پیام شکستی (و ری‌اکشن 👎)
+    نمی‌ره — لغو انتخاب خودشه، نه خطا. این چک این‌جا متمرکزه تا همه‌ی
+    شاخه‌های خطا (دانلود/آپلود/پلی‌لیست) بدون چک جدا پوشش داده بشن؛
+    update_status هم CANCELLED رو با FAILED overwrite نمی‌کنه.
     """
+    if await _job_is_cancelled(job_id):
+        logger.info(f"job {job_id} لغو شده بود، پیام شکست ارسال نشد")
+        return
     try:
         async with async_session_maker() as _text_session:
             text = await get_text(_text_session, "text_failed_wrapper", reason=reason)
@@ -316,10 +352,21 @@ async def _notify_failure(chat_id: int, job_id: int, reason: str, message_id: in
 async def _delete_status_message(job):
     """پاک کردن پیام «کیفیت ✅ / در حال دانلود...» بعد از اتمام کار (چه موفق چه ناموفق)
     تا چت یا گروپ شلوغ نشه."""
-    if not job or not getattr(job, "status_message_id", None):
+    try:
+        # getattr روی نمونه‌ی expireشده (بعد از rollback) می‌تونه
+        # MissingGreenlet بده — حذف پیام وضعیت هیچ‌وقت نباید تسک رو بکشه
+        status_message_id = getattr(job, "status_message_id", None) if job else None
+        chat_id = job.chat_id if job else None
+    except Exception:
+        return
+    if not job or not status_message_id:
+        return
+    if await _job_is_cancelled(job.id):
+        # پیام وضعیت الان متن «لغو شد» رو نشون می‌ده (هندلر لغو ادیتش
+        # کرده) — پاکش نکن، تنها بازخورد کاربر از لغوشه
         return
     try:
-        await bot.delete_message(job.chat_id, job.status_message_id)
+        await bot.delete_message(chat_id, status_message_id)
     except Exception as e:
         logger.warning(f"حذف پیام وضعیت job {job.id} ناموفق بود: {e}")
 
@@ -631,6 +678,7 @@ class _StatusUpdater:
         self.min_interval = min_interval
         self._last_edit_at = 0.0
         self._last_text: Optional[str] = None
+        self._cancelled = False
         self._cancel_keyboard = (
             InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="❌ لغو", callback_data=f"cancel_dl:{job.id}", style="danger")
@@ -653,6 +701,15 @@ class _StatusUpdater:
             return
         now = time.monotonic()
         if not force and (now - self._last_edit_at) < self.min_interval:
+            return
+
+        # اگه کاربر لغو کرده، پیام وضعیت متن «لغو شد» رو نشون می‌ده و
+        # ادیت پیشرفت نباید روش بنویسه (و دکمه‌ی لغو رو برگردونه). چک
+        # فقط موقع ادیت واقعی انجام می‌شه (throttle شده)، نه هر پیشرفت.
+        if self._cancelled:
+            return
+        if await _job_is_cancelled(self.job.id):
+            self._cancelled = True
             return
 
         async def _send_edit():
@@ -1116,8 +1173,8 @@ def download_file(self, job_id: int, quality: str = "best"):
             if not job:
                 return None
 
-            if job.status == DownloadStatus.CANCELLED:
-                logger.info(f"job {job_id} قبل از شروع لغو شده بود، رد شد")
+            if job.status in (DownloadStatus.CANCELLED, DownloadStatus.DONE):
+                logger.info(f"job {job_id} قبل از شروع لغو/تموم شده بود، رد شد")
                 return None
 
             # چک فضای آزاد دیسک *قبل* از هر دانلود (نه فقط هر ۱۵ دقیقه): دانلود
@@ -1137,10 +1194,17 @@ def download_file(self, job_id: int, quality: str = "best"):
                 await _alert_admins_low_disk(session, free)
                 return None
 
-            # بروزرسانی وضعیت
-            await DownloadJobCRUD.update_status(
+            # بروزرسانی وضعیت — مشروط/اتمیک: اگه بین چک بالا و این‌جا لغو
+            # شده باشه (یا DONE)، آپدیت رد می‌شه و دانلود اصلاً شروع نمی‌شه.
+            # FAILED (stale-check اشتباهی) هم رد می‌شه ولی اون‌جا ادامه
+            # می‌دیم: فایل که رسید DONE روش می‌نویسه، بهتر از هیچی.
+            if not await DownloadJobCRUD.update_status(
                 session, job_id, DownloadStatus.DOWNLOADING
-            )
+            ) and await _job_status(job_id) in (
+                DownloadStatus.CANCELLED, DownloadStatus.DONE,
+            ):
+                logger.info(f"job {job_id} قبل از شروع دانلود لغو/تموم شده بود، رد شد")
+                return None
 
             # نوار وضعیت زنده - همون پیام «در حال دانلود...» رو با درصد پیشرفت آپدیت می‌کنه
             status = _StatusUpdater(job)
@@ -1303,6 +1367,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                     # نمی‌کنه (فقط ویدیو/ریلز)، برای همین مستقیم از API داخلی
                     # اینستاگرام می‌گیریم. اگه موزیک پس‌زمینه هم داشته باشه،
                     # جدا دانلود و به‌عنوان فایل صوتی جدا ارسال می‌شه.
+                    ig_album_sent = False
                     try:
                         from utils.instagram_downloader import fetch_instagram_post
 
@@ -1335,6 +1400,11 @@ def download_file(self, job_id: int, quality: str = "best"):
                             if not downloaded:
                                 raise RuntimeError("هیچ‌کدوم از آیتم‌های کاروسل دانلود نشدن")
 
+                            if await _job_is_cancelled(job_id):
+                                logger.info(f"job {job_id} موقع دانلود کاروسل لغو شده بود، ارسال نشد")
+                                _remove_job_dir(job_id)
+                                return None
+
                             safe_title, caption_body = _build_caption_header_and_body(job)
 
                             # فرمت اصلی: Rich Message اسلایدی (tg-slideshow) -
@@ -1350,6 +1420,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 try:
                                     await bot.send_rich_message(job.chat_id, rich_message)
                                     sent_as_slideshow = True
+                                    ig_album_sent = True
                                 except Exception as e:
                                     logger.warning(
                                         f"ارسال اسلایدشوی Rich Message برای job {job_id} رد شد، "
@@ -1366,6 +1437,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                     else:
                                         media_group.append(InputMediaPhoto(media=FSInputFile(str(m_path)), **cap_kwargs))
                                 await bot.send_media_group(job.chat_id, media=media_group)
+                                ig_album_sent = True
 
                             if job.message_id:
                                 try:
@@ -1377,7 +1449,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                     logger.warning(f"گذاشتن ری‌اکشن برای job {job_id} ممکن نشد: {e}")
 
                             # موزیک پس‌زمینه (اگه پست داشته باشه)
-                            if ig_post.music_url:
+                            if ig_post.music_url and not await _job_is_cancelled(job_id):
                                 try:
                                     music_path = await _download_generic_file(
                                         ig_post.music_url, temp_dir, status=status, details=_details
@@ -1425,7 +1497,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                         # موزیک پس‌زمینه (اگه پست داشته باشه) - چون یه job فقط یه
                         # فایل اصلی داره، این رو جدا از صفِ آپلود معمولی، همین‌جا
                         # به‌عنوان یه پیام صوتی اضافه می‌فرستیم
-                        if ig_post.music_url:
+                        if ig_post.music_url and not await _job_is_cancelled(job_id):
                             try:
                                 music_path = await _download_generic_file(
                                     ig_post.music_url, temp_dir, status=status, details=_details
@@ -1445,6 +1517,28 @@ def download_file(self, job_id: int, quality: str = "best"):
                                     f"دانلود/ارسال موزیک پس‌زمینه‌ی پست اینستاگرام ناموفق بود (job {job_id}): {e}"
                                 )
                     except Exception as e:
+                        if ig_album_sent:
+                            # آلبوم به کاربر رسیده؛ خطای بعدی (DB/آمار) نباید
+                            # FAILED + پیام شکست + تلاش‌دوباره (تکراری) بسازه
+                            logger.error(
+                                f"خطا بعد از ارسال آلبوم اینستاگرام job {job_id} "
+                                f"(فایل رسیده، FAILED ثبت نمی‌شه): {e}"
+                            )
+                            try:
+                                await session.rollback()
+                                await DownloadJobCRUD.update_status(
+                                    session, job_id, DownloadStatus.DONE
+                                )
+                                await session.refresh(job)
+                            except Exception:
+                                pass
+                            await _delete_status_message(job)
+                            _remove_job_dir(job_id)
+                            return "album_sent"
+                        if await _job_is_cancelled(job_id):
+                            logger.info(f"job {job_id} لغو شده بود، خطای اینستاگرام نادیده گرفته شد: {e}")
+                            _remove_job_dir(job_id)
+                            return None
                         await DownloadJobCRUD.update_status(
                             session, job_id, DownloadStatus.FAILED,
                             error_msg=f"خطا در دانلود پست اینستاگرام: {str(e)[:255]}"
@@ -1689,6 +1783,14 @@ def download_file(self, job_id: int, quality: str = "best"):
                             playlist_batch_id = str(job_id)
                             spawned = 0
                             for idx, track_url in enumerate(track_urls, start=1):
+                                # لغو والد وسط فن‌اوت: ترک جدید نساز و
+                                # ساخته‌شده‌ها رو هم لغو کن (cancel_playlist
+                                # هندلر فقط ترک‌های موجودِ اون لحظه رو می‌گیره)
+                                if await _job_is_cancelled(job_id):
+                                    await DownloadJobCRUD.cancel_playlist(session, playlist_batch_id)
+                                    logger.info(f"پلی‌لیست job {job_id} وسط فن‌اوت لغو شد، ترک جدید ساخته نشد")
+                                    _remove_job_dir(job_id)
+                                    return None
                                 try:
                                     # پیام وضعیت جدا برای هر ترک نمی‌فرستیم؛
                                     # گروه با ده‌ها «تو صف دانلود» پر می‌شد و
@@ -1720,8 +1822,13 @@ def download_file(self, job_id: int, quality: str = "best"):
                             # خودِ job والد کاری برای دانلود نداره - فقط پیام وضعیتش
                             # رو به یه گزارش زنده‌ی «X/N دانلود شد» تبدیل می‌کنیم که
                             # poll_playlist_progress دوره‌ای آپدیتش می‌کنه.
-                            await DownloadJobCRUD.update_status(session, job_id, DownloadStatus.DONE)
-                            if job.status_message_id and spawned > 0:
+                            # اگه والد لحظه‌ی آخر لغو شده باشه DONE رد می‌شه و
+                            # پیام «لغو شد» نباید با گزارش پیشرفت overwrite شه؛
+                            # ترک‌ها رو هندلر لغو (cancel_playlist) گرفته
+                            parent_done = await DownloadJobCRUD.update_status(
+                                session, job_id, DownloadStatus.DONE
+                            )
+                            if parent_done and job.status_message_id and spawned > 0:
                                 try:
                                     await bot.edit_message_text(
                                         f"🎧 {spawned} تا آهنگ از این پلی‌لیست/آلبوم پیدا شد، "
@@ -1741,7 +1848,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 poll_playlist_progress.apply_async(
                                     args=[job_id, playlist_batch_id], countdown=8
                                 )
-                            elif job.status_message_id:
+                            elif parent_done and job.status_message_id:
                                 try:
                                     await bot.edit_message_text(
                                         "❌ هیچ‌کدوم از ترک‌های این پلی‌لیست/آلبوم قابل صف‌کردن نبودن.",
@@ -2007,6 +2114,14 @@ def download_file(self, job_id: int, quality: str = "best"):
                             playlist_batch_id = str(job_id)
                             spawned = 0
                             for idx, track_url in enumerate(playlist_track_urls, start=1):
+                                # لغو والد وسط فن‌اوت: ترک جدید نساز و
+                                # ساخته‌شده‌ها رو هم لغو کن (cancel_playlist
+                                # هندلر فقط ترک‌های موجودِ اون لحظه رو می‌گیره)
+                                if await _job_is_cancelled(job_id):
+                                    await DownloadJobCRUD.cancel_playlist(session, playlist_batch_id)
+                                    logger.info(f"پلی‌لیست job {job_id} وسط فن‌اوت لغو شد، ترک جدید ساخته نشد")
+                                    _remove_job_dir(job_id)
+                                    return None
                                 try:
                                     # پیام وضعیت جدا برای هر ترک نمی‌فرستیم؛
                                     # گروه با ده‌ها «تو صف دانلود» پر می‌شد و
@@ -2036,8 +2151,13 @@ def download_file(self, job_id: int, quality: str = "best"):
                                         f"(پلی‌لیست ساندکلاود job {job_id}) ناموفق بود: {e}"
                                     )
 
-                            await DownloadJobCRUD.update_status(session, job_id, DownloadStatus.DONE)
-                            if job.status_message_id and spawned > 0:
+                            # اگه والد لحظه‌ی آخر لغو شده باشه DONE رد می‌شه و
+                            # پیام «لغو شد» نباید با گزارش پیشرفت overwrite شه؛
+                            # ترک‌ها رو هندلر لغو (cancel_playlist) گرفته
+                            parent_done = await DownloadJobCRUD.update_status(
+                                session, job_id, DownloadStatus.DONE
+                            )
+                            if parent_done and job.status_message_id and spawned > 0:
                                 try:
                                     await bot.edit_message_text(
                                         f"☁️ {spawned} تا آهنگ از این پلی‌لیست ساندکلاود پیدا شد، "
@@ -2057,7 +2177,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 poll_playlist_progress.apply_async(
                                     args=[job_id, playlist_batch_id], countdown=8
                                 )
-                            elif job.status_message_id:
+                            elif parent_done and job.status_message_id:
                                 try:
                                     await bot.edit_message_text(
                                         "❌ هیچ‌کدوم از ترک‌های این پلی‌لیست ساندکلاود قابل صف‌کردن نبودن.",
@@ -2686,12 +2806,21 @@ def download_file(self, job_id: int, quality: str = "best"):
                     _remove_job_dir(job_id)
                     return None
                 
-                # بروزرسانی کار
-                await DownloadJobCRUD.update_status(
+                # بروزرسانی کار — گیت اصلی لغو وسط دانلود: اگه کاربر موقع
+                # دانلود لغو کرده باشه، آپدیت UPLOADING رد می‌شه (CANCELLED
+                # overwrite نمی‌شه) و فایل نه ارسال می‌شه نه لینک مستقیم
+                # می‌گیره و پیام شکستی هم نمی‌ره. FAILED (stale اشتباهی)
+                # جلوی ارسال رو نمی‌گیره؛ DONE نهایی روش می‌نویسه.
+                if not await DownloadJobCRUD.update_status(
                     session, job_id, DownloadStatus.UPLOADING,
                     file_name=file_path.name,
                     file_size_mb=file_size_mb
-                )
+                ) and await _job_status(job_id) in (
+                    DownloadStatus.CANCELLED, DownloadStatus.DONE,
+                ):
+                    logger.info(f"job {job_id} موقع دانلود لغو شده بود، ارسال نشد")
+                    _remove_job_dir(job_id)
+                    return None
                 await status.update(
                     _status_text(
                         "📤", "در حال آپلود به تلگرام...", percent=100,
@@ -2714,7 +2843,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                 # همین‌جا (قبل از شروع آپلود تلگرام که ممکنه طولانی بشه) لینکش رو
                 # می‌سازیم و جدا می‌فرستیم - این‌جوری برای فایل‌های حجیم، کاربر مجبور
                 # نیست منتظر تموم‌شدن آپلود تلگرام بمونه تا لینک مستقیمش رو بگیره.
-                if getattr(job, "want_direct_link", False):
+                if getattr(job, "want_direct_link", False) and not await _job_is_cancelled(job_id):
                     from utils.direct_links import create_direct_link
 
                     link_result = create_direct_link(
@@ -2739,12 +2868,23 @@ def download_file(self, job_id: int, quality: str = "best"):
                         except Exception as e:
                             logger.warning(f"ارسال پیام خطای لینک مستقیم برای job {job_id} ناموفق بود: {e}")
 
-                # ارسال به صف آپلود
+                # ارسال به صف آپلود — آخرین چک لغو قبل از dispatch (تسک
+                # ارسال خودش هم قبل از فرستادن دوباره چک می‌کنه)
+                if await _job_is_cancelled(job_id):
+                    logger.info(f"job {job_id} قبل از ارسال لغو شده بود، ارسال نشد")
+                    _remove_job_dir(job_id)
+                    return None
                 send_to_telegram.delay(job_id, str(file_path))
 
                 return str(file_path)
             
             except Exception as e:
+                if await _job_is_cancelled(job_id):
+                    # لغو وسط دانلود (مثلاً revoke تسک رو کشته) — نه FAILED،
+                    # نه آمار شکست، نه پیام به کاربر
+                    logger.info(f"job {job_id} لغو شده بود، خطای دانلود نادیده گرفته شد: {e}")
+                    _remove_job_dir(job_id)
+                    return None
                 logger.error(f"خطا در دانلود: {e}", exc_info=True)
                 await DownloadJobCRUD.update_status(
                     session, job_id, DownloadStatus.FAILED,
@@ -2799,11 +2939,17 @@ def download_uploaded_file(self, job_id: int, file_id: str):
             if not job:
                 return None
 
-            if job.status == DownloadStatus.CANCELLED:
-                logger.info(f"job {job_id} قبل از شروع لغو شده بود، رد شد")
+            if job.status in (DownloadStatus.CANCELLED, DownloadStatus.DONE):
+                logger.info(f"job {job_id} قبل از شروع لغو/تموم شده بود، رد شد")
                 return None
 
-            await DownloadJobCRUD.update_status(session, job_id, DownloadStatus.DOWNLOADING)
+            if not await DownloadJobCRUD.update_status(
+                session, job_id, DownloadStatus.DOWNLOADING
+            ) and await _job_status(job_id) in (
+                DownloadStatus.CANCELLED, DownloadStatus.DONE,
+            ):
+                logger.info(f"job {job_id} قبل از شروع لغو/تموم شده بود، رد شد")
+                return None
 
             status = _StatusUpdater(job)
             _details = "📥 منبع: فایل ارسالی خود کاربر"
@@ -2815,6 +2961,7 @@ def download_uploaded_file(self, job_id: int, file_id: str):
             temp_dir = Path(settings.TEMP_DIR) / str(job_id)
             temp_dir.mkdir(parents=True, exist_ok=True)
 
+            link_sent = False
             try:
                 # اسم فایل موقتی رو از عنوان ذخیره‌شده (که تو بات از فایل اصلی
                 # گرفته شده) می‌سازیم؛ اگه نبود، اسم عمومی می‌ذاریم.
@@ -2887,6 +3034,11 @@ def download_uploaded_file(self, job_id: int, file_id: str):
                     force=True,
                 )
 
+                if await _job_is_cancelled(job_id):
+                    logger.info(f"job {job_id} موقع دریافت فایل آپلودی لغو شده بود، لینک ساخته نشد")
+                    _remove_job_dir(job_id)
+                    return None
+
                 from utils.direct_links import create_direct_link
 
                 link_result = create_direct_link(
@@ -2913,13 +3065,19 @@ def download_uploaded_file(self, job_id: int, file_id: str):
                 expires_at = datetime.utcnow() + timedelta(seconds=settings.DIRECT_LINK_EXPIRE_SECONDS)
                 await DownloadJobCRUD.set_direct_link(session, job_id, token, url, expires_at)
 
-                await DownloadJobCRUD.update_status(
+                if not await DownloadJobCRUD.update_status(
                     session, job_id, DownloadStatus.DONE,
                     file_name=dest_path.name, file_size_mb=file_size_mb,
-                )
+                ) and await _job_is_cancelled(job_id):
+                    # لغو لحظه‌ی آخر: لینک ساخته شده ولی برای کاربر ارسال
+                    # نمی‌شه و وضعیت CANCELLED می‌مونه
+                    logger.info(f"job {job_id} قبل از ارسال لینک لغو شده بود، لینک ارسال نشد")
+                    _remove_job_dir(job_id)
+                    return None
                 await DownloadStatsCRUD.increment_today(session, successful=True, size_mb=file_size_mb, site=job.detected_site)
 
                 await _send_direct_link_message(job_id, job.chat_id, job.message_id or None, token, url)
+                link_sent = True
 
                 cleanup_direct_link.apply_async(
                     args=[token], countdown=settings.DIRECT_LINK_EXPIRE_SECONDS
@@ -2935,6 +3093,16 @@ def download_uploaded_file(self, job_id: int, file_id: str):
                 return str(dest_path)
 
             except Exception as e:
+                if link_sent:
+                    # لینک به کاربر رسیده؛ خطای بعدی نباید FAILED + پیام
+                    # شکست بسازه (DONE قبلاً ثبت شده)
+                    logger.error(f"خطا بعد از ارسال لینک مستقیم job {job_id} (لینک رسیده): {e}")
+                    _remove_job_dir(job_id)
+                    return str(dest_path)
+                if await _job_is_cancelled(job_id):
+                    logger.info(f"job {job_id} لغو شده بود، خطای پردازش آپلود نادیده گرفته شد: {e}")
+                    _remove_job_dir(job_id)
+                    return None
                 logger.error(f"خطا در پردازش فایل آپلودی: {e}", exc_info=True)
                 await DownloadJobCRUD.update_status(
                     session, job_id, DownloadStatus.FAILED,
@@ -3011,7 +3179,8 @@ async def _send_with_local_fallback(send_media, local_ref, file_obj, make_call, 
     if local_ref:
         try:
             return await send_media(lambda **kw: make_call(local_ref[0], **kw))
-        except TelegramRetryAfter:
+        except (TelegramRetryAfter, _JobCancelled):
+            # لغو یعنی اصلاً نباید با multipart دوباره تلاش شه
             raise
         except Exception as e:
             logger.warning(f"ارسال file:// برای job {job_id} رد شد، با multipart دوباره: {e}")
@@ -3030,6 +3199,16 @@ def send_to_telegram(self, job_id: int, file_path: str):
     async def _send():
         async with async_session_maker() as session:
             job = await DownloadJobCRUD.get_by_id(session, job_id)
+            if job and job.status in (DownloadStatus.CANCELLED, DownloadStatus.DONE):
+                # لغوشده: ارسال نشه و پیام شکست هم نره. DONE: تسک ارسال
+                # تکراریه، فایل قبلاً رسیده و نباید دوبار بره.
+                # (FAILED این‌جا جلوی ارسال رو نمی‌گیره: ممکنه stale-check
+                # اشتباهی FAILED کرده باشه و فایل آماده‌ی ارسال باشه؛ DONE
+                # نهایی روش می‌نویسه.)
+                logger.info(f"job {job_id} لغو/تموم شده بود، ارسال نشد")
+                _remove_job_dir(job_id)
+                return None
+
             if not job or not os.path.exists(file_path):
                 logger.error(f"فایل نیافت: {file_path}")
                 if job:
@@ -3044,12 +3223,6 @@ def send_to_telegram(self, job_id: int, file_path: str):
                         message_id=job.message_id
                     )
                     await _delete_status_message(job)
-                return None
-
-            if job.status == DownloadStatus.CANCELLED:
-                logger.info(f"job {job_id} لغو شده بود، ارسال نشد")
-                await _delete_status_message(job)
-                _remove_job_dir(job_id)
                 return None
 
             # تنظیمات شخصی کاربر (منوی /settings): افکت اسپویلر، آپلود اجباری
@@ -3070,6 +3243,9 @@ def send_to_telegram(self, job_id: int, file_path: str):
             except Exception as e:
                 logger.warning(f"خوندن تنظیمات کاربر برای job {job_id} ناموفق بود: {e}")
 
+            # پیام فایل ارسال‌شده؛ except پایین با همین می‌فهمه فایل به
+            # کاربر رسیده یا نه (خطای بعد از ارسال نباید FAILED بسازه)
+            message = None
             try:
                 # نوار وضعیت این تسک - قبلاً send_to_telegram هیچ _StatusUpdater
                 # نمی‌ساخت، برای همین پیام «در حال آپلود...» که تو download_file
@@ -3207,6 +3383,12 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     base_kwargs = {**_effect_kwargs, **kwargs}
 
                     for attempt in range(4):
+                        # آخرین لحظه قبل از ارسال واقعی (و قبل از هر retry
+                        # بعد از rate-limit): لغو یعنی فایل اصلاً نره.
+                        # لغویی که وسط خودِ آپلود برسه رو نمی‌شه برگردوند،
+                        # ولی وضعیت CANCELLED می‌مونه و پیام شکست نمی‌ره.
+                        if await _job_is_cancelled(job_id):
+                            raise _JobCancelled(f"job {job_id} قبل از ارسال لغو شد")
                         call_kwargs = dict(base_kwargs)
                         if not use_effect:
                             call_kwargs.pop("message_effect_id", None)
@@ -3371,7 +3553,7 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     # یه عکس جدا هم می‌فرستیم. اگه thumbnail دلخواه کاربر ست شده
                     # باشه، همونو نمی‌فرستیم (چون خودش قبلاً می‌دونه اون عکس چیه)،
                     # فقط وقتی از thumb.jpg خودِ ویدیو استفاده شده معنی داره.
-                    if message and user_receive_screenshots and not user_thumb_file_id and thumb_path.exists():
+                    if message and user_receive_screenshots and not user_thumb_file_id and thumb_path.exists() and not await _job_is_cancelled(job_id):
                         try:
                             await bot.send_photo(
                                 job.chat_id,
@@ -3383,7 +3565,8 @@ def send_to_telegram(self, job_id: int, file_path: str):
                             logger.warning(f"ارسال اسکرین‌شات پیش‌نمایش برای job {job_id} ناموفق بود: {e}")
 
                 # ری‌اکشن 👍 روی پیام اصلی کاربر بذاریم تا بفهمه لینکش پردازش شده
-                if reply_to_message_id:
+                # (اگه وسط آپلود لغو کرده، ری‌اکشن موفقیت نذار)
+                if reply_to_message_id and message and not await _job_is_cancelled(job_id):
                     try:
                         await bot.set_message_reaction(
                             job.chat_id,
@@ -3398,7 +3581,7 @@ def send_to_telegram(self, job_id: int, file_path: str):
                 # کپشن از اول، که تکراری/عجیب می‌شد) رو جدا به‌عنوان پیام متنی
                 # (ریپلای به همون فایل) می‌فرستیم. تلگرام رو پیام متنیِ معمولی
                 # سقفش ۴۰۹۶ کاراکتره، پس اگه لازم بود چند تکه می‌کنیم.
-                if message and full_caption and len(full_caption) > 1024:
+                if message and full_caption and len(full_caption) > 1024 and not await _job_is_cancelled(job_id):
                     remainder = full_caption[1010:].lstrip("… \n")
                     if remainder:
                         try:
@@ -3513,7 +3696,38 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     await _delete_status_message(job)
                     return file_id
             
+            except _JobCancelled:
+                # لغو قبل از ارسال واقعی — نه FAILED، نه پیام شکست
+                logger.info(f"job {job_id} قبل از ارسال لغو شده بود، فایل ارسال نشد")
+                return None
             except Exception as e:
+                if message is not None:
+                    # فایل به کاربر رسیده و خطا بعد از ارساله (ثبت DONE/کش/
+                    # آمار/خودتخریب). قبلاً این‌جا FAILED + پیام شکست +
+                    # دکمه‌ی تلاش‌دوباره می‌رفت و کاربر با retry فایل
+                    # تکراری می‌گرفت. حالا: بهترین تلاش برای DONE (اگه
+                    # لغو وسط آپلود رسیده باشه update رد می‌شه و CANCELLED
+                    # می‌مونه) و هیچ پیام شکستی نمی‌ره.
+                    logger.error(
+                        f"خطا بعد از ارسال فایل job {job_id} "
+                        f"(فایل رسیده، FAILED ثبت نمی‌شه): {e}",
+                        exc_info=True,
+                    )
+                    try:
+                        await session.rollback()
+                        await DownloadJobCRUD.update_status(
+                            session, job_id, DownloadStatus.DONE
+                        )
+                        await session.refresh(job)
+                    except Exception as done_err:
+                        logger.warning(
+                            f"ثبت DONE بعد از ارسال job {job_id} ممکن نشد: {done_err}"
+                        )
+                    await _delete_status_message(job)
+                    return None
+                if await _job_is_cancelled(job_id):
+                    logger.info(f"job {job_id} لغو شده بود، خطای ارسال نادیده گرفته شد: {e}")
+                    return None
                 logger.error(f"خطا در ارسال: {e}", exc_info=True)
                 await DownloadJobCRUD.update_status(
                     session, job_id, DownloadStatus.FAILED,
@@ -3680,7 +3894,7 @@ def poll_playlist_progress(playlist_job_id: int, playlist_batch_id: str, _tick: 
         )
 
 
-async def _fail_stale_jobs_async(older_than_minutes: int = 120) -> int:
+async def _fail_stale_jobs_async(older_than_minutes: int = 180) -> int:
     async with async_session_maker() as session:
         return await DownloadJobCRUD.fail_stale_jobs(session, older_than_minutes=older_than_minutes)
 
@@ -3693,10 +3907,10 @@ def cleanup_temp_files():
     import shutil
     from datetime import datetime, timedelta
 
-    # جاب‌های زامبی: هر جابی که به‌خاطر کرش worker یا گم‌شدن تسک تو Redis
-    # برای بیش از ۲ ساعت تو وضعیت "در حال پردازش" گیر کرده، رو FAILED
-    # می‌کنیم - وگرنه برای همیشه تو شمارنده‌ی صف (queue position) حساب
-    # می‌شن و کاربر جدید فکر می‌کنه صف شلوغه در حالی که خبری نیست.
+    # جاب‌های زامبی: فقط جاب‌هایی که واقعاً وسط پردازش گیر کردن (دانلود
+    # شروع‌شده‌ی بیش از ۳ ساعت، یا آپلود بیش از ۲۴ ساعت) FAILED می‌شن —
+    # جاب‌های تو صف (PENDING/منتظر شروع) هرگز، چون ترک‌های پلی‌لیست
+    # بزرگ قانوناً ساعت‌ها تو صف می‌مونن. جزئیات تو fail_stale_jobs.
     try:
         stale_count = run_async(_fail_stale_jobs_async())
         if stale_count:

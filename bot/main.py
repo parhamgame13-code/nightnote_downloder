@@ -2956,31 +2956,39 @@ async def cancel_download_callback(callback: CallbackQuery):
         if not await _assert_job_owner(session, job, callback):
             return
 
-        # job والد پلی‌لیست/آلبوم بعد از فن‌اوت DONE ـه ولی ترک‌هاش هنوز
-        # تو صفن؛ لغو از روی پیام والد باید همه‌ی ترک‌ها رو لغو کنه.
+        # اول خودِ جاب رو اتمیک لغو کن (اگه والد پلی‌لیست هنوز وسط
+        # فن‌اوته، همین جلوی ساخته‌شدن ترک‌های بعدی رو می‌گیره؛ اگه
+        # فن‌اوت تموم شده والد DONE ـه و آپدیت رد می‌شه)، بعد ترک‌های
+        # موجود رو. ترتیب مهمه: CANCELLED باید قبل از revoke تو دیتابیس
+        # باشه تا ورکرِ کشته‌شده نتونه FAILED/پیام شکست بنویسه
+        # (update_status دیگه CANCELLED رو overwrite نمی‌کنه).
+        cancelled_self = await DownloadJobCRUD.update_status(
+            session, job_id, DownloadStatus.CANCELLED
+        )
         cancelled_tracks = await DownloadJobCRUD.cancel_playlist(session, str(job_id))
-        if cancelled_tracks:
-            await callback.answer(f"{cancelled_tracks} تا ترک لغو شد.")
-            try:
-                await callback.message.edit_text(
-                    f"🚫 دانلود پلی‌لیست/آلبوم لغو شد ({cancelled_tracks} ترک باقی‌مونده)."
-                )
-            except Exception:
-                pass
-            return
 
-        if job.status in (DownloadStatus.DONE, DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+        if not cancelled_self and not cancelled_tracks:
+            # قبلاً تموم/ناموفق/لغو شده — پیام رو دست نزن
             await callback.answer("این دانلود دیگه قابل لغو نیست.", show_alert=True)
             return
 
-        if job.celery_task_id:
+        if cancelled_self and job.celery_task_id:
             try:
                 celery_app.control.revoke(job.celery_task_id, terminate=True)
             except Exception as e:
                 logger.warning(f"لغو تسک celery ناموفق بود: {e}")
 
-        await DownloadJobCRUD.update_status(session, job_id, DownloadStatus.CANCELLED)
         cancelled_text = await get_text(session, "text_cancelled")
+
+    if cancelled_tracks:
+        await callback.answer(f"{cancelled_tracks} تا ترک لغو شد.")
+        try:
+            await callback.message.edit_text(
+                f"🚫 دانلود پلی‌لیست/آلبوم لغو شد ({cancelled_tracks} ترک باقی‌مونده)."
+            )
+        except Exception:
+            pass
+        return
 
     _pending_direct_link_name.pop(callback.from_user.id, None)
     _pending_upload_direct_link_name.pop(callback.from_user.id, None)
@@ -3016,7 +3024,10 @@ async def retry_download_callback(callback: CallbackQuery):
                 DownloadStatus.PENDING, DownloadStatus.DETECTING, DownloadStatus.FAILED,
             ),
             to_status=DownloadStatus.DOWNLOADING,
-            error_msg=None, finished_at=None,
+            # started_at هم ریست شه: تا وقتی تسک واقعاً شروع نشده جاب
+            # «تو صف» حساب می‌شه و stale-check نباید با زمان تلاش قبلی
+            # FAILED‌ش کنه؛ ورکر موقع شروع واقعی دوباره ست می‌کنه
+            error_msg=None, finished_at=None, started_at=None,
             status_message_id=callback.message.message_id,
         )
         if not claimed:
@@ -3101,10 +3112,14 @@ async def quality_callback(callback: CallbackQuery):
                 )
                 return
 
-            await DownloadJobCRUD.update_status(
+            # گیت لغو: اگه بین کلیک کیفیت و این‌جا لغو شده باشه DONE رد
+            # می‌شه و فایل کش‌شده نباید ارسال شه
+            if not await DownloadJobCRUD.update_status(
                 session, job_id, DownloadStatus.DONE,
                 file_type=new_file_type, selected_quality=code
-            )
+            ):
+                await callback.answer("این درخواست لغو شده بود.", show_alert=True)
+                return
             await callback.answer()
             await _send_cached_file(callback.message, cached)
             try:
@@ -3342,7 +3357,9 @@ async def direct_link_cached_choice_callback(callback: CallbackQuery):
                 await _start_download_job(callback.message.chat.id, callback.message.message_id, job_id, code, want_direct_link=False)
                 return
 
-            await DownloadJobCRUD.update_status(session, job_id, DownloadStatus.DONE)
+            if not await DownloadJobCRUD.update_status(session, job_id, DownloadStatus.DONE):
+                await callback.answer("این درخواست لغو شده بود.", show_alert=True)
+                return
             await callback.answer()
             await _send_cached_file(callback.message, cached)
             try:

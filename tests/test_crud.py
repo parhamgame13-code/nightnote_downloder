@@ -368,5 +368,307 @@ def test_playlist_progress_counts():
                 )
 
             progress = await DownloadJobCRUD.get_playlist_progress(session, "batch-1")
-            assert progress == {"total": 4, "done": 2, "failed": 1, "finished": 3}
+            assert progress == {
+                "total": 4, "done": 2, "uploading": 0, "downloaded": 2,
+                "downloading": 1, "pending": 0, "failed": 1,
+                "cancelled": 0, "finished": 3,
+            }
+    _run(_main())
+
+
+# ---------------------------------------------------------------------------
+# update_status مشروط — لغو وسط دانلود نباید overwrite شه (Batch 1 / آیتم ۱)
+# ---------------------------------------------------------------------------
+
+def test_update_status_never_overwrites_cancelled():
+    """سناریوی اصلی باگ: کاربر وسط دانلود لغو می‌کنه، ورکر بعدش
+    UPLOADING/DONE/FAILED می‌نویسه — هیچ‌کدوم نباید CANCELLED رو عوض کنن
+    و همه باید False برگردونن تا caller ارسال/پیام شکست رو متوقف کنه."""
+
+    async def _main():
+        engine, maker = await _fresh_db()
+        async with maker() as session:
+            user = await _make_user(session)
+            job = await _make_job(session, user.id, status=DownloadStatus.DOWNLOADING)
+
+            assert await DownloadJobCRUD.update_status(
+                session, job.id, DownloadStatus.CANCELLED
+            ) is True
+
+            for target in (
+                DownloadStatus.PENDING, DownloadStatus.DETECTING,
+                DownloadStatus.DOWNLOADING, DownloadStatus.UPLOADING,
+                DownloadStatus.DONE, DownloadStatus.FAILED,
+                DownloadStatus.CANCELLED,
+            ):
+                applied = await DownloadJobCRUD.update_status(
+                    session, job.id, target, error_msg="نباید نوشته شه",
+                )
+                assert applied is False, f"{target} نباید روی CANCELLED بنویسه"
+                fresh = await DownloadJobCRUD.get_by_id(session, job.id)
+                assert fresh.status == DownloadStatus.CANCELLED
+                assert fresh.error_msg != "نباید نوشته شه"
+    _run(_main())
+
+
+def test_update_status_never_overwrites_done():
+    """فایل ارسال شده (DONE) — خطای بعدی نباید FAILED کنه (آیتم ۱۶) و
+    لغوی که دیر رسیده نباید CANCELLED کنه."""
+
+    async def _main():
+        engine, maker = await _fresh_db()
+        async with maker() as session:
+            user = await _make_user(session)
+            job = await _make_job(session, user.id, status=DownloadStatus.UPLOADING)
+            assert await DownloadJobCRUD.update_status(
+                session, job.id, DownloadStatus.DONE, telegram_file_id="fid-1"
+            ) is True
+
+            for target in (
+                DownloadStatus.FAILED, DownloadStatus.CANCELLED,
+                DownloadStatus.DOWNLOADING, DownloadStatus.DONE,
+            ):
+                assert await DownloadJobCRUD.update_status(
+                    session, job.id, target
+                ) is False
+            fresh = await DownloadJobCRUD.get_by_id(session, job.id)
+            assert fresh.status == DownloadStatus.DONE
+            assert fresh.telegram_file_id == "fid-1"
+    _run(_main())
+
+
+def test_update_status_failed_only_overwritten_by_done():
+    """FAILED نهایی‌ه، به‌جز DONE: اگه stale-check اشتباهی FAILED کرده
+    باشه ولی فایل واقعاً ارسال شده باشه، DONE باید روش بنویسه."""
+
+    async def _main():
+        engine, maker = await _fresh_db()
+        async with maker() as session:
+            user = await _make_user(session)
+            job = await _make_job(session, user.id, status=DownloadStatus.FAILED)
+
+            for target in (
+                DownloadStatus.CANCELLED, DownloadStatus.DOWNLOADING,
+                DownloadStatus.UPLOADING, DownloadStatus.FAILED,
+            ):
+                assert await DownloadJobCRUD.update_status(
+                    session, job.id, target
+                ) is False
+            assert await DownloadJobCRUD.update_status(
+                session, job.id, DownloadStatus.DONE
+            ) is True
+            fresh = await DownloadJobCRUD.get_by_id(session, job.id)
+            assert fresh.status == DownloadStatus.DONE
+    _run(_main())
+
+
+def test_update_status_missing_job_returns_false():
+    async def _main():
+        engine, maker = await _fresh_db()
+        async with maker() as session:
+            assert await DownloadJobCRUD.update_status(
+                session, 999999, DownloadStatus.DONE
+            ) is False
+    _run(_main())
+
+
+def test_update_status_keeps_original_started_at():
+    """آپدیت‌های بعدی DOWNLOADING (عنوان و...) نباید started_at رو
+    جابه‌جا کنن — stale-check بر اساس همینه."""
+
+    async def _main():
+        engine, maker = await _fresh_db()
+        async with maker() as session:
+            user = await _make_user(session)
+            job = await _make_job(session, user.id, status=DownloadStatus.DOWNLOADING)
+            original = job.started_at
+            assert original is not None
+
+            assert await DownloadJobCRUD.update_status(
+                session, job.id, DownloadStatus.DOWNLOADING, title="عنوان تازه"
+            ) is True
+            fresh = await DownloadJobCRUD.get_by_id(session, job.id)
+            assert fresh.started_at == original
+            assert fresh.title == "عنوان تازه"
+            # نمونه‌ی حافظه‌ی caller هم باید همگام باشه
+            assert job.title == "عنوان تازه"
+    _run(_main())
+
+
+def test_update_status_rejected_refreshes_in_memory_job():
+    """ورکر job رو از قبل load کرده؛ کاربر با session دیگه لغو می‌کنه؛
+    آپدیت ورکر رد می‌شه و نمونه‌ی حافظه‌ش باید CANCELLED رو نشون بده."""
+
+    async def _main():
+        engine, maker = await _fresh_db()
+        async with maker() as worker_session:
+            user = await _make_user(worker_session)
+            job = await _make_job(
+                worker_session, user.id, status=DownloadStatus.DOWNLOADING
+            )
+            async with maker() as bot_session:
+                assert await DownloadJobCRUD.update_status(
+                    bot_session, job.id, DownloadStatus.CANCELLED
+                ) is True
+
+            applied = await DownloadJobCRUD.update_status(
+                worker_session, job.id, DownloadStatus.UPLOADING
+            )
+            assert applied is False
+            assert job.status == DownloadStatus.CANCELLED
+    _run(_main())
+
+
+def test_is_cancelled_reads_fresh_across_sessions():
+    async def _main():
+        engine, maker = await _fresh_db()
+        async with maker() as session:
+            user = await _make_user(session)
+            job = await _make_job(session, user.id, status=DownloadStatus.DOWNLOADING)
+            assert await DownloadJobCRUD.is_cancelled(session, job.id) is False
+            async with maker() as other:
+                await DownloadJobCRUD.update_status(
+                    other, job.id, DownloadStatus.CANCELLED
+                )
+            # با وجود نمونه‌ی کهنه تو identity-map همین session
+            assert await DownloadJobCRUD.is_cancelled(session, job.id) is True
+            assert await DownloadJobCRUD.get_status(session, 999999) is None
+    _run(_main())
+
+
+def test_cancel_playlist_only_non_terminal_tracks():
+    """لغو همه‌ی پلی‌لیست: ترک‌های تموم‌شده دست نخورن، بقیه CANCELLED
+    بشن (با finished_at) و تعداد درست برگرده."""
+
+    async def _main():
+        engine, maker = await _fresh_db()
+        async with maker() as session:
+            user = await _make_user(session)
+            statuses = [
+                DownloadStatus.PENDING, DownloadStatus.DOWNLOADING,
+                DownloadStatus.UPLOADING, DownloadStatus.DONE,
+                DownloadStatus.FAILED, DownloadStatus.CANCELLED,
+            ]
+            jobs = [
+                await _make_job(
+                    session, user.id, site="spotify", status=st,
+                    playlist_id="batch-9", playlist_index=i + 1,
+                    playlist_total=len(statuses),
+                )
+                for i, st in enumerate(statuses)
+            ]
+            cancelled = await DownloadJobCRUD.cancel_playlist(session, "batch-9")
+            assert cancelled == 3
+
+            expected = [
+                DownloadStatus.CANCELLED, DownloadStatus.CANCELLED,
+                DownloadStatus.CANCELLED, DownloadStatus.DONE,
+                DownloadStatus.FAILED, DownloadStatus.CANCELLED,
+            ]
+            for job, want in zip(jobs, expected):
+                fresh = await DownloadJobCRUD.get_by_id(session, job.id)
+                assert fresh.status == want
+                if want == DownloadStatus.CANCELLED:
+                    assert fresh.finished_at is not None
+    _run(_main())
+
+
+# ---------------------------------------------------------------------------
+# fail_stale_jobs — جاب تو صف نباید FAILED شه (Batch 1 / آیتم ۱۷)
+# ---------------------------------------------------------------------------
+
+async def _make_stale_job(session, user_id, *, status, created_hours_ago,
+                          started_hours_ago=None):
+    job = await _make_job(session, user_id, site="spotify")
+    job.status = status
+    job.created_at = datetime.utcnow() - timedelta(hours=created_hours_ago)
+    job.started_at = (
+        datetime.utcnow() - timedelta(hours=started_hours_ago)
+        if started_hours_ago is not None else None
+    )
+    await session.commit()
+    return job
+
+
+def test_fail_stale_jobs_spares_queued_jobs():
+    """ترک پلی‌لیست ساعت‌ها تو صف (PENDING) یا claim‌شده ولی شروع‌نشده
+    (DOWNLOADING با started_at=None) — هیچ‌کدوم نباید FAILED بشن."""
+
+    async def _main():
+        engine, maker = await _fresh_db()
+        async with maker() as session:
+            user = await _make_user(session)
+            pending = await _make_stale_job(
+                session, user.id, status=DownloadStatus.PENDING,
+                created_hours_ago=10,
+            )
+            detecting = await _make_stale_job(
+                session, user.id, status=DownloadStatus.DETECTING,
+                created_hours_ago=10,
+            )
+            queued_downloading = await _make_stale_job(
+                session, user.id, status=DownloadStatus.DOWNLOADING,
+                created_hours_ago=10, started_hours_ago=None,
+            )
+            # آپلود تو صف ارسال (LITE: بعد از دانلود همه‌ی ترک‌ها) هم قانونیه
+            uploading = await _make_stale_job(
+                session, user.id, status=DownloadStatus.UPLOADING,
+                created_hours_ago=10, started_hours_ago=9,
+            )
+
+            assert await DownloadJobCRUD.fail_stale_jobs(session) == 0
+            for job, want in (
+                (pending, DownloadStatus.PENDING),
+                (detecting, DownloadStatus.DETECTING),
+                (queued_downloading, DownloadStatus.DOWNLOADING),
+                (uploading, DownloadStatus.UPLOADING),
+            ):
+                fresh = await DownloadJobCRUD.get_by_id(session, job.id)
+                assert fresh.status == want
+    _run(_main())
+
+
+def test_fail_stale_jobs_fails_truly_stuck_processing():
+    """دانلود شروع‌شده‌ی بیش از ۳ ساعت و آپلود بیش از ۲۴ ساعت واقعاً
+    گیر کردن؛ دانلود تازه و وضعیت‌های نهایی دست نخورن."""
+
+    async def _main():
+        engine, maker = await _fresh_db()
+        async with maker() as session:
+            user = await _make_user(session)
+            stuck_dl = await _make_stale_job(
+                session, user.id, status=DownloadStatus.DOWNLOADING,
+                created_hours_ago=5, started_hours_ago=4,
+            )
+            fresh_dl = await _make_stale_job(
+                session, user.id, status=DownloadStatus.DOWNLOADING,
+                created_hours_ago=5, started_hours_ago=1,
+            )
+            stuck_up = await _make_stale_job(
+                session, user.id, status=DownloadStatus.UPLOADING,
+                created_hours_ago=30, started_hours_ago=25,
+            )
+            cancelled = await _make_stale_job(
+                session, user.id, status=DownloadStatus.CANCELLED,
+                created_hours_ago=30, started_hours_ago=29,
+            )
+            done = await _make_stale_job(
+                session, user.id, status=DownloadStatus.DONE,
+                created_hours_ago=30, started_hours_ago=29,
+            )
+
+            assert await DownloadJobCRUD.fail_stale_jobs(session) == 2
+            expected = {
+                stuck_dl.id: DownloadStatus.FAILED,
+                fresh_dl.id: DownloadStatus.DOWNLOADING,
+                stuck_up.id: DownloadStatus.FAILED,
+                cancelled.id: DownloadStatus.CANCELLED,
+                done.id: DownloadStatus.DONE,
+            }
+            for job_id, want in expected.items():
+                fresh = await DownloadJobCRUD.get_by_id(session, job_id)
+                assert fresh.status == want
+                if want == DownloadStatus.FAILED:
+                    assert fresh.finished_at is not None
+                    assert fresh.error_msg
     _run(_main())

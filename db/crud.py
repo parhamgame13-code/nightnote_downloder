@@ -2,7 +2,7 @@
 عملیات CRUD
 """
 from datetime import datetime, timedelta
-from sqlalchemy import select, func, and_, update, delete
+from sqlalchemy import select, func, and_, or_, update, delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from db.models import (
@@ -269,30 +269,108 @@ class DownloadJobCRUD:
         await session.commit()
         return job.direct_link_hit_count
     
+    # وضعیت‌های نهایی: جابی که به یکی از این‌ها رسید دیگه نباید با
+    # update_status عوض شه (تنها استثنا پایین توضیح داده شده).
+    _TERMINAL_STATUSES = (
+        DownloadStatus.DONE, DownloadStatus.FAILED, DownloadStatus.CANCELLED,
+    )
+
     @staticmethod
     async def update_status(
         session: AsyncSession,
         job_id: int,
         status: DownloadStatus,
         **kwargs
-    ):
-        """بروزرسانی وضعیت"""
-        job = await DownloadJobCRUD.get_by_id(session, job_id)
-        if job:
-            job.status = status
-            
-            if status == DownloadStatus.DOWNLOADING and not job.started_at:
-                job.started_at = datetime.utcnow()
-            
-            if status in (DownloadStatus.DONE, DownloadStatus.FAILED, DownloadStatus.CANCELLED):
-                job.finished_at = datetime.utcnow()
-            
-            # بروزرسانی فیلدهای دیگر
-            for key, value in kwargs.items():
-                if hasattr(job, key):
-                    setattr(job, key, value)
+    ) -> bool:
+        """بروزرسانی وضعیت — اتمیک و مشروط (compare-and-set روی status).
 
-            await session.commit()
+        قبلاً «load + setattr + commit» بود: اگه کاربر وسط دانلود لغو می‌کرد
+        (status=CANCELLED)، ورکر که از قبل job رو تو حافظه داشت موقع تموم‌شدن
+        دانلود بی‌قیدوشرط UPLOADING/DONE/FAILED روش می‌نوشت و لغو عملاً
+        نادیده گرفته می‌شد (فایل می‌رسید، یا پیام شکست + دکمه‌ی تلاش‌دوباره
+        برای کسی که خودش لغو کرده بود می‌رفت).
+
+        حالا UPDATE فقط وقتی انجام می‌شه که status فعلی نهایی نباشه:
+        - CANCELLED و DONE هیچ‌وقت overwrite نمی‌شن.
+        - FAILED هم overwrite نمی‌شه، به‌جز با DONE: اگه جاب به‌خاطر
+          stale-check اشتباهی FAILED شده باشه ولی فایل واقعاً ارسال شده
+          باشه، DONE حقیقت رو می‌گه و نباید FAILED بمونه.
+        (مسیر retry از FAILED با claim_for_processing می‌ره، نه این‌جا.)
+
+        برمی‌گردونه: True اگه آپدیت اعمال شد، False اگه جاب وجود نداشت یا
+        قبلاً به وضعیت نهایی رسیده بود — callerهایی که قبل از ارسال فایل/
+        پیام این رو صدا می‌زنن باید با False کار رو متوقف کنن."""
+        now = datetime.utcnow()
+        values = {"status": status}
+        # فقط ستون‌های واقعی جدول (مثل قبل که hasattr چک می‌شد، ولی این‌جا
+        # برای UPDATE سطح Core لازم‌ان)
+        columns = DownloadJob.__table__.columns
+        for key, value in kwargs.items():
+            if key in columns:
+                values[key] = value
+        if status == DownloadStatus.DOWNLOADING and "started_at" not in values:
+            # فقط اگه قبلاً ست نشده (شروع واقعی پردازش، نه صف) — coalesce
+            # تا retry/آپدیت عنوان، زمان شروع اصلی رو جابه‌جا نکنه
+            values["started_at"] = func.coalesce(DownloadJob.started_at, now)
+        if status in DownloadJobCRUD._TERMINAL_STATUSES and "finished_at" not in values:
+            values["finished_at"] = now
+
+        conditions = [DownloadJob.id == job_id]
+        if status == DownloadStatus.DONE:
+            # DONE فقط روی DONE/CANCELLED نمی‌نویسه (FAILED مجازه، بالا)
+            blocked = [DownloadStatus.DONE, DownloadStatus.CANCELLED]
+        else:
+            blocked = list(DownloadJobCRUD._TERMINAL_STATUSES)
+        # status تهی (ردیف‌های خیلی قدیمی) نهایی حساب نمی‌شه
+        conditions.append(
+            or_(DownloadJob.status.is_(None), DownloadJob.status.notin_(blocked))
+        )
+        stmt = (
+            update(DownloadJob)
+            .where(*conditions)
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
+        result = await session.execute(stmt)
+        await session.commit()
+        applied = bool(result.rowcount)
+
+        # نمونه‌ی identity-map همین session رو با نتیجه همگام نگه دار، وگرنه
+        # callerهایی که job رو از قبل load کردن status کهنه می‌بینن و
+        # get_by_id بعدی هم همون نمونه‌ی کهنه رو برمی‌گردونه.
+        job = await session.get(DownloadJob, job_id)
+        if job is not None:
+            if applied:
+                for key, value in values.items():
+                    if key == "started_at":
+                        # مقدار coalesce سمت دیتابیس حساب شده؛ تو حافظه فقط
+                        # وقتی خالی بود «حالا» رو می‌ذاریم
+                        if not job.started_at:
+                            job.started_at = now
+                    else:
+                        setattr(job, key, value)
+            else:
+                # آپدیت رد شد یعنی وضعیت واقعی دیتابیس نهایی/متفاوته —
+                # نمونه رو refresh کن تا caller حقیقت رو ببینه
+                await session.refresh(job)
+        return applied
+
+    @staticmethod
+    async def get_status(session: AsyncSession, job_id: int) -> DownloadStatus | None:
+        """وضعیت تازه‌ی جاب از دیتابیس (نه نمونه‌ی کهنه‌ی identity-map).
+
+        select ستونی (نه entity) می‌زنیم تا مقدار واقعی ردیف برگرده، حتی اگه
+        همین session قبلاً job رو load کرده باشه. نکته: اگه session یه
+        تراکنش نوشتنِ commitنشده‌ی باز داشته باشه، snapshot همون تراکنش
+        دیده می‌شه؛ callerها این رو بعد از commit صدا می‌زنن."""
+        stmt = select(DownloadJob.status).where(DownloadJob.id == job_id)
+        result = await session.execute(stmt)
+        return result.scalar()
+
+    @staticmethod
+    async def is_cancelled(session: AsyncSession, job_id: int) -> bool:
+        """چک تازه‌ی لغوشدن (get_status == CANCELLED)."""
+        return await DownloadJobCRUD.get_status(session, job_id) == DownloadStatus.CANCELLED
 
     @staticmethod
     async def claim_for_processing(
@@ -391,7 +469,7 @@ class DownloadJobCRUD:
                     [DownloadStatus.DONE, DownloadStatus.FAILED, DownloadStatus.CANCELLED]
                 ),
             )
-            .values(status=DownloadStatus.CANCELLED)
+            .values(status=DownloadStatus.CANCELLED, finished_at=datetime.utcnow())
         )
         result = await session.execute(stmt)
         await session.commit()
@@ -465,32 +543,68 @@ class DownloadJobCRUD:
         return result.all()
 
     @staticmethod
-    async def fail_stale_jobs(session: AsyncSession, older_than_minutes: int = 120) -> int:
-        """جاب‌هایی که به‌خاطر کرش worker یا گم‌شدن تسک تو Redis، برای مدت
-        طولانی تو PENDING/DETECTING/DOWNLOADING/UPLOADING گیر کردن رو FAILED
-        می‌کنه. بدون این، این جاب‌های "زامبی" برای همیشه تو دیتابیس
-        active می‌مونن و شمارنده‌ی صف (count_active) رو برای همیشه اشتباه
-        بالا نگه می‌دارن."""
-        cutoff = datetime.utcnow() - timedelta(minutes=older_than_minutes)
+    async def fail_stale_jobs(
+        session: AsyncSession,
+        older_than_minutes: int = 180,
+        uploading_older_than_minutes: int = 24 * 60,
+    ) -> int:
+        """جاب‌هایی که واقعاً وسط پردازش گیر کردن (کرش worker / گم‌شدن تسک)
+        رو FAILED می‌کنه تا برای همیشه تو شمارنده‌ی صف (count_active) نمونن.
+
+        قبلاً هر جابی که created_at‌ش بیش از ۲ ساعت پیش بود و هنوز
+        PENDING/DETECTING/DOWNLOADING/UPLOADING بود FAILED می‌شد — ولی
+        ترک‌های پلی‌لیست بزرگ (مخصوصاً LITE_MODE که دانلود/آپلود روی یه
+        thread سریاله) قانوناً ساعت‌ها تو صف می‌مونن؛ کاربر اول پیام
+        «ناموفق»/وضعیت FAILED می‌دید و بعد فایلش می‌رسید.
+
+        منطق جدید — فقط «در حال پردازش واقعی» و بر اساس started_at
+        (زمان شروع واقعی دانلود، نه ساخته‌شدن جاب):
+        - PENDING/DETECTING: هرگز. تو صفن یا منتظر انتخاب کاربرن.
+        - DOWNLOADING با started_at=None: هرگز. یعنی claim شده ولی تسکش
+          هنوز شروع نشده (تو صف celery/thread یا منتظر اسلات ظرفیت) —
+          started_at رو خودِ ورکر موقع شروع واقعی ست می‌کنه.
+        - DOWNLOADING با started_at قدیمی‌تر از older_than_minutes
+          (پیش‌فرض ۳ ساعت؛ سقف سخت celery یک ساعته و DOWNLOAD_TIMEOUT
+          نیم‌ساعته، پس دانلود سالم به این‌جا نمی‌رسه): FAILED.
+        - UPLOADING: آستانه‌ی خیلی بزرگ‌تر (پیش‌فرض ۲۴ ساعت از شروع
+          دانلود)، چون تسک ارسال قانوناً می‌تونه ساعت‌ها پشت دانلودهای
+          دیگه تو صف بمونه (LITE_MODE: ارسال ترک اول بعد از دانلود همه‌ی
+          ترک‌ها اجرا می‌شه). فقط آپلودِ واقعاً گمشده بعد از یه روز
+          FAILED می‌شه؛ اگه بعدش بازم ارسال شد، DONE روش می‌نویسه
+          (update_status این استثنا رو داره).
+
+        آپدیت اتمیک و مشروطه تا لغو/اتمامی که همزمان commit شده
+        overwrite نشه."""
+        now = datetime.utcnow()
+        downloading_cutoff = now - timedelta(minutes=older_than_minutes)
+        uploading_cutoff = now - timedelta(minutes=uploading_older_than_minutes)
         stmt = (
-            select(DownloadJob)
+            update(DownloadJob)
             .where(
-                DownloadJob.status.in_([
-                    DownloadStatus.PENDING, DownloadStatus.DETECTING,
-                    DownloadStatus.DOWNLOADING, DownloadStatus.UPLOADING,
-                ]),
-                DownloadJob.created_at < cutoff,
+                or_(
+                    and_(
+                        DownloadJob.status == DownloadStatus.DOWNLOADING,
+                        DownloadJob.started_at.isnot(None),
+                        DownloadJob.started_at < downloading_cutoff,
+                    ),
+                    and_(
+                        DownloadJob.status == DownloadStatus.UPLOADING,
+                        DownloadJob.started_at.isnot(None),
+                        DownloadJob.started_at < uploading_cutoff,
+                    ),
+                )
             )
+            .values(
+                status=DownloadStatus.FAILED,
+                error_msg="تایم‌اوت - این دانلود بیش از حد معمول طول کشید و به‌صورت خودکار لغو شد",
+                finished_at=now,
+            )
+            # fetch تا نمونه‌های identity-map همین session هم FAILED رو ببینن
+            .execution_options(synchronize_session="fetch")
         )
         result = await session.execute(stmt)
-        stale_jobs = result.scalars().all()
-        for job in stale_jobs:
-            job.status = DownloadStatus.FAILED
-            job.error_msg = "تایم‌اوت - این دانلود بیش از حد معمول طول کشید و به‌صورت خودکار لغو شد"
-            job.finished_at = datetime.utcnow()
-        if stale_jobs:
-            await session.commit()
-        return len(stale_jobs)
+        await session.commit()
+        return result.rowcount or 0
 
     @staticmethod
     async def get_pending_jobs(session: AsyncSession, limit: int = 10) -> list[DownloadJob]:
