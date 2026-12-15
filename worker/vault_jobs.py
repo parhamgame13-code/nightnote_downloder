@@ -250,6 +250,7 @@ class VaultJobs:
         self.mode = "vault-only" if _flag("VAULT_ONLY") else "main"
         self.busy_job = ""
         self.busy_key = ""
+        self._busy_holder = ""  # مقدار دقیق قفل آهنگ («<worker>:<job>») وقتی مال ماست
         self.stats = {"done": 0, "fail": 0}
         self.started = int(time.time())
         self._cfg_cache: dict[str, tuple[float, str]] = {}
@@ -281,7 +282,17 @@ class VaultJobs:
         """یه ضربان: کلید مشترک + کلید خودِ ورکر؛ و اگه وسط کاره، تمدید قفل آهنگ."""
         await self.r.set(HB_KEY, str(int(time.time())), ex=HB_TTL)
         await self.r.set(HBW_PREFIX + self.name, self.hb_payload(), ex=HB_TTL)
-        if self.busy_key:
+        # قفل آهنگ فقط وقتی تمدید می‌شه که واقعاً وسط همون job باشیم؛
+        # busy_keyِ جامانده از یه مسیر برگشتی نباید قفل رو برای همیشه نگه داره.
+        if self.busy_key and self.busy_job:
+            if self._busy_holder:
+                # قفل ما منقضی و مال ورکر دیگه شده؟ قفل اون رو تمدید نکن.
+                try:
+                    holder = await self.r.get(LOCK_PREFIX + self.busy_key) or ""
+                except Exception:
+                    holder = ""
+                if holder != self._busy_holder:
+                    return
             await self.r.expire(LOCK_PREFIX + self.busy_key, LOCK_TTL)
 
     async def _heartbeat(self):
@@ -430,6 +441,9 @@ class VaultJobs:
         try:
             await self.handle(job)
         finally:
+            # هیچ مسیری نباید قفل آهنگ رو نگه داره (heartbeat تمدیدش می‌کنه)
+            if self.busy_key:
+                await self._release(self.busy_key)
             self.busy_job = ""
 
     async def notify(self, payload: dict) -> bool:
@@ -475,9 +489,19 @@ class VaultJobs:
             try:
                 if await self.r.set(lk, f"{self.name}:{job_id}", nx=True, ex=LOCK_TTL):
                     self.busy_key = key
+                    self._busy_holder = f"{self.name}:{job_id}"
                     mid = await self._existing(key)  # شاید همین الان یکی دیگه تمومش کرده باشه
-                    return (False, mid) if mid else (True, None)
+                    if mid:
+                        # آهنگ از قبل تو انباره: قفلی که همین الان گرفتیم رو
+                        # همون‌جا آزاد کن، وگرنه busy_key می‌مونه و heartbeat
+                        # قفل رو برای همیشه تمدید می‌کنه (دانلود بعدی ۸ دقیقه
+                        # منتظر می‌مونه و ممکنه تکراری پست کنه).
+                        await self._release(key)
+                        return False, mid
+                    return True, None
             except Exception:
+                self.busy_key = ""
+                self._busy_holder = ""
                 return True, None  # Redis در دسترس نیست: بی‌قفل ادامه (Dash تکراری رو خودش حذف می‌کنه)
             mid = await self._existing(key)
             if mid:
@@ -489,6 +513,11 @@ class VaultJobs:
             if holder.endswith(f":{job_id}"):
                 await self.r.set(lk, f"{self.name}:{job_id}", ex=LOCK_TTL)
                 self.busy_key = key
+                self._busy_holder = f"{self.name}:{job_id}"
+                mid = await self._existing(key)
+                if mid:
+                    await self._release(key)
+                    return False, mid
                 return True, None
             if waited >= LOCK_WAIT_MAX:
                 return True, None
@@ -497,8 +526,16 @@ class VaultJobs:
 
     async def _release(self, key: str):
         if self.busy_key and self.busy_key == key:
+            holder = self._busy_holder
             self.busy_key = ""
+            self._busy_holder = ""
             try:
+                # فقط قفل خودمون رو پاک کن: اگه قفل ما منقضی شده و ورکر
+                # دیگه‌ای گرفته‌تش، حذفش یعنی پست تکراری هم‌زمان.
+                if holder:
+                    current = await self.r.get(LOCK_PREFIX + key) or ""
+                    if current != holder:
+                        return
                 await self.r.delete(LOCK_PREFIX + key)
             except Exception:
                 pass
@@ -525,8 +562,11 @@ class VaultJobs:
             return
         mine, mid = await self._acquire(key, job_id)
         if not mine:
-            logger.info(f"[vault] job {job_id}: همین آهنگ رو ورکر دیگه گذاشت → پیام {mid}")
-            await self.notify({**base, "ok": True, "existing": True, "message_id": mid})
+            try:
+                logger.info(f"[vault] job {job_id}: همین آهنگ رو ورکر دیگه گذاشت → پیام {mid}")
+                await self.notify({**base, "ok": True, "existing": True, "message_id": mid})
+            finally:
+                await self._release(key)
             return
 
         out_dir = Path(settings.TEMP_DIR) / "vault" / job_id

@@ -4036,6 +4036,24 @@ async def _fail_stale_jobs_async(older_than_minutes: int = 180) -> int:
         return await DownloadJobCRUD.fail_stale_jobs(session, older_than_minutes=older_than_minutes)
 
 
+async def _direct_link_expiries(tokens: list) -> dict:
+    """{token: direct_link_expires_at} از دیتابیس برای توکن‌های داده‌شده؛
+    پاک‌ساز ساعتی باهاش لینک تمدیدشده رو از یتیم تشخیص می‌ده."""
+    from sqlalchemy import select
+
+    from db.models import DownloadJob
+
+    if not tokens:
+        return {}
+    async with async_session_maker() as session:
+        rows = await session.execute(
+            select(DownloadJob.direct_link_token, DownloadJob.direct_link_expires_at).where(
+                DownloadJob.direct_link_token.in_(tokens)
+            )
+        )
+        return {token: expires for token, expires in rows.all() if token}
+
+
 @celery_app.task(queue='default')
 def cleanup_temp_files():
     """پاک‌سازی فایل‌های مؤقت قدیم"""
@@ -4056,13 +4074,11 @@ def cleanup_temp_files():
         logger.error(f"خطا در پاک‌سازی جاب‌های زامبی: {e}")
 
     temp_dir = Path(settings.TEMP_DIR)
-    if not temp_dir.exists():
-        return
-    
+    # نبودن TEMP_DIR نباید پاک‌سازی لینک‌های مستقیم رو هم رد کنه
     # حذف پوشه‌هایی که بیش از 24 ساعت قدیمی‌تر هستند
     cutoff_time = datetime.now() - timedelta(hours=24)
-    
-    for folder in temp_dir.iterdir():
+
+    for folder in temp_dir.iterdir() if temp_dir.exists() else []:
         if folder.is_dir():
             mtime = datetime.fromtimestamp(folder.stat().st_mtime)
             if mtime < cutoff_time:
@@ -4076,20 +4092,45 @@ def cleanup_temp_files():
     # task زمان‌بندی‌شده (apply_async countdown=DIRECT_LINK_EXPIRE_SECONDS) انجام
     # می‌شه، اما اگه Redis ری‌استارت بشه یا اون تسک قبل از موعدش گم بشه، فایل
     # رو دیسک می‌مونه برای همیشه. اینجا هر پوشه‌ی توکن‌دار قدیمی‌تر از انقضا
-    # (+ یه حاشیه‌ی امن) رو مستقل از اون تسک، به‌صورت دستی پاک می‌کنیم.
-    if settings.DIRECT_LINK_ENABLED and settings.DIRECT_LINK_DIR:
+    # (+ یه حاشیه‌ی امن) رو مستقل از اون تسک، به‌صورت دستی پاک می‌کنیم —
+    # ولی فقط وقتی انقضای دیتابیسش (direct_link_expires_at) هم گذشته باشه:
+    # لینک تمدیدشده سن پوشه‌ش قدیمیه ولی هنوز معتبره و نباید 404 بشه.
+    # DIRECT_LINK_ENABLED ملاک نیست چون فایل‌های وب هم زیر همین پوشه‌ان.
+    if settings.DIRECT_LINK_DIR and settings.DIRECT_LINK_EXPIRE_SECONDS > 0:
         direct_link_dir = Path(settings.DIRECT_LINK_DIR)
         if direct_link_dir.exists():
+            from utils.logger import mask_token
+
             expire_cutoff = datetime.now() - timedelta(seconds=settings.DIRECT_LINK_EXPIRE_SECONDS + 600)
+            candidates = []
             for folder in direct_link_dir.iterdir():
-                if folder.is_dir():
+                # پوشه‌های مخفی (کش وب .webcache) مال پاک‌ساز خود وب‌ان
+                if not folder.is_dir() or folder.name.startswith("."):
+                    continue
+                try:
+                    if datetime.fromtimestamp(folder.stat().st_mtime) < expire_cutoff:
+                        candidates.append(folder)
+                except Exception as e:
+                    logger.error(f"خطا در پاک‌سازی لینک مستقیم {mask_token(folder.name)}: {e}")
+            expiries = None
+            if candidates:
+                try:
+                    expiries = run_async(_direct_link_expiries([f.name for f in candidates]))
+                except Exception as e:
+                    # بدون انقضای دیتابیس نمی‌شه تمدیدشده رو از یتیم تشخیص داد؛
+                    # این دور هیچ لینکی پاک نمی‌شه (سیف‌نته، عجله‌ای نیست).
+                    logger.warning(f"چک انقضای لینک‌های مستقیم ناموفق بود، پاک‌سازی رد شد: {e}")
+            if expiries is not None:
+                now_utc = datetime.utcnow()
+                for folder in candidates:
+                    expires_at = expiries.get(folder.name)
+                    if expires_at is not None and expires_at > now_utc:
+                        continue  # تمدید شده؛ هنوز معتبره
                     try:
-                        mtime = datetime.fromtimestamp(folder.stat().st_mtime)
-                        if mtime < expire_cutoff:
-                            shutil.rmtree(folder)
-                            logger.info(f"لینک مستقیم یتیم/جاماندە پاک شد: {folder.name}")
+                        shutil.rmtree(folder)
+                        logger.info(f"لینک مستقیم یتیم/جاماندە پاک شد: {mask_token(folder.name)}")
                     except Exception as e:
-                        logger.error(f"خطا در پاک‌سازی لینک مستقیم {folder.name}: {e}")
+                        logger.error(f"خطا در پاک‌سازی لینک مستقیم {mask_token(folder.name)}: {e}")
 
     # Local Bot API Server هر فایل آپلودی/دانلودی رو زیر
     # BOT_API_LOCAL_FILES_DIR/<token>/(videos|documents|photos|...)‌ برای

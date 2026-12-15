@@ -23,8 +23,30 @@ from loguru import logger
 
 from bot.config import settings
 from utils.filename import content_disposition
+from utils.logger import mask_token
 
 routes = web.RouteTableDef()
+
+
+async def _link_expired(token: str) -> bool:
+    """True اگه انقضای دیتابیس این توکن گذشته (مثل سرو وب که 410 می‌ده).
+
+    قبلاً این سرور فقط وجود فایل رو چک می‌کرد؛ لینک منقضی‌شده‌ای که
+    پاک‌سازیش عقب افتاده بود از این مسیر همچنان سرو می‌شد. خطای دیتابیس
+    یا نبودن رکورد یعنی «منقضی نیست» (وجود فایل ملاکه) تا قطعی دیتابیس
+    دانلودهای معتبر رو نشکنه."""
+    from datetime import datetime
+
+    try:
+        from db.crud import DownloadJobCRUD
+        from db.session import async_session_maker
+
+        async with async_session_maker() as session:
+            job = await DownloadJobCRUD.get_by_direct_link_token(session, token)
+        return bool(job and job.direct_link_expires_at and job.direct_link_expires_at < datetime.utcnow())
+    except Exception as e:
+        logger.warning(f"چک انقضای لینک {mask_token(token)} ناموفق بود: {e}")
+        return False
 
 # aiohttp به‌صورت پیش‌فرض mp4/mkv رو نمی‌شناسه و بدون content-type درست
 # می‌فرسته که پخش/دانلود مستقیم تو بعضی مرورگرها یا دانلود منیجرها رو خراب می‌کنه
@@ -58,6 +80,9 @@ async def handle_download(request: web.Request) -> web.StreamResponse:
     if not file_path.is_file():
         raise web.HTTPNotFound(text="این لینک منقضی شده یا وجود نداره.")
 
+    if await _link_expired(token):
+        raise web.HTTPGone(text="این لینک منقضی شده است.")
+
     # ثبت بازدید - فقط برای درخواست‌های «شروع دانلود» (بدون Range یا Range از بایت
     # ۰)، نه برای هر تیکه‌ی جداگونه‌ی یه دانلود چندتکه (IDM و مدیرهای دانلود مشابه
     # هرکدوم چند کانکشن با Range مختلف باز می‌کنن که قبلاً هرکدوم جدا شمرده می‌شد
@@ -73,7 +98,7 @@ async def handle_download(request: web.Request) -> web.StreamResponse:
             async with async_session_maker() as session:
                 await DownloadJobCRUD.increment_direct_link_hit(session, token)
         except Exception as e:
-            logger.warning(f"افزایش شمارنده‌ی بازدید لینک {token} ناموفق بود: {e}")
+            logger.warning(f"افزایش شمارنده‌ی بازدید لینک {mask_token(token)} ناموفق بود: {e}")
 
     # FileResponse خودش Range request (دانلود قطعه‌قطعه/رزومه) رو هندل می‌کنه
     resp = web.FileResponse(file_path)

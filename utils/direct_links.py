@@ -20,6 +20,7 @@ from loguru import logger
 
 from bot.config import settings
 from utils.filename import sanitize_ascii_filename  # noqa: F401  (re-export برای سازگاری)
+from utils.logger import mask_token
 
 
 def _safe_filename(name: str) -> str:
@@ -59,6 +60,8 @@ def create_direct_link(
         )
         return None
 
+    token = ""
+    dest_dir = None
     try:
         token = secrets.token_urlsafe(16)
         dest_dir = Path(settings.DIRECT_LINK_DIR) / token
@@ -79,9 +82,12 @@ def create_direct_link(
             shutil.copy2(file_path, dest_path)
 
         url = build_url(token, filename)
-        logger.info(f"لینک مستقیم برای job {job_id} ساخته شد: {url}")
+        logger.info(f"لینک مستقیم برای job {job_id} ساخته شد: /dl/{mask_token(token)}/{filename}")
         return token, url
     except Exception as e:
+        # پوشه‌ی نیمه‌ساخته‌ی توکن رو جا نذار (یتیم می‌مونه تا پاک‌ساز ساعتی)
+        if dest_dir is not None:
+            shutil.rmtree(dest_dir, ignore_errors=True)
         logger.error(f"ساخت لینک مستقیم برای job {job_id} ناموفق بود: {e}")
         return None
 
@@ -93,10 +99,14 @@ def build_url(token: str, filename: str) -> str:
 
 def delete_direct_link(token: str):
     """پوشه‌ی مربوط به یه لینک مستقیم رو پاک می‌کنه (بعد از انقضا یا دستی)"""
+    # توکن باید یه اسمِ تکیِ پوشه باشه، نه مسیر (مثل webapp.storage._is_safe_token)
+    if not token or token.startswith(".") or "/" in token or "\\" in token or ".." in token:
+        logger.warning(f"حذف لینک مستقیم با توکن نامعتبر رد شد: {mask_token(token)}")
+        return
     try:
         dest_dir = Path(settings.DIRECT_LINK_DIR) / token
         if dest_dir.exists():
             shutil.rmtree(dest_dir)
-            logger.info(f"لینک مستقیم {token} پاک شد (منقضی شد)")
+            logger.info(f"لینک مستقیم {mask_token(token)} پاک شد (منقضی شد)")
     except Exception as e:
-        logger.error(f"پاک‌سازی لینک مستقیم {token} ناموفق بود: {e}")
+        logger.error(f"پاک‌سازی لینک مستقیم {mask_token(token)} ناموفق بود: {e}")

@@ -30,6 +30,7 @@ from loguru import logger
 
 from bot.config import settings
 from utils.filename import sanitize_ascii_filename, sanitize_remote_filename
+from utils.logger import mask_token
 
 _CACHE_DIRNAME = ".webcache"
 
@@ -119,7 +120,7 @@ def store_file(
         os.link(src_path, dest_path)
     except OSError:
         shutil.copy2(src_path, dest_path)
-    logger.info(f"فایل وب برای job {job_id} ذخیره شد: {dest_path}")
+    logger.info(f"فایل وب برای job {job_id} ذخیره شد: /dl/{mask_token(token)}/{filename}")
     return token, filename, dest_path
 
 
@@ -146,8 +147,30 @@ def build_download_url(token: str, filename: str, request_base: str = "") -> str
 # کش فایل‌های وب (روی دیسک، جدا از FileCache تلگرام)
 # ---------------------------------------------------------------------------
 
+def _cache_entry_age(entry_dir: Path, meta: Optional[dict] = None, now: Optional[float] = None) -> float:
+    """سن ورودی کش (ثانیه): از cached_at متادیتا، وگرنه mtime فایل meta/پوشه
+    (ورودی‌های قدیمی cached_at ندارن)."""
+    now = now if now is not None else time.time()
+    cached_at = (meta or {}).get("cached_at")
+    if isinstance(cached_at, (int, float)) and cached_at > 0:
+        return now - float(cached_at)
+    meta_path = entry_dir / "meta.json"
+    try:
+        mtime = meta_path.stat().st_mtime if meta_path.is_file() else entry_dir.stat().st_mtime
+    except OSError:
+        return 0.0
+    return now - mtime
+
+
+def _cache_expired(entry_dir: Path, meta: Optional[dict] = None, now: Optional[float] = None) -> bool:
+    """کش وب هم مثل لینک مستقیم عمر DIRECT_LINK_EXPIRE_SECONDS داره؛ قبلاً
+    هیچ‌وقت پاک نمی‌شد و فایل‌های منقضی برای همیشه رو دیسک می‌موندن."""
+    expire = settings.DIRECT_LINK_EXPIRE_SECONDS
+    return expire > 0 and _cache_entry_age(entry_dir, meta, now) > expire
+
+
 def get_cached(cache_hash: str) -> Optional[tuple[Path, dict]]:
-    """اگه برای این hash یه فایل کش‌شده‌ی سالم هست، (مسیر، متادیتا) رو بده."""
+    """اگه برای این hash یه فایل کش‌شده‌ی سالم و منقضی‌نشده هست، (مسیر، متادیتا) رو بده."""
     entry_dir = cache_dir() / cache_hash
     meta_path = entry_dir / "meta.json"
     if not meta_path.is_file():
@@ -159,6 +182,8 @@ def get_cached(cache_hash: str) -> Optional[tuple[Path, dict]]:
         return None
     if not file_path.is_file() or file_path.stat().st_size == 0:
         return None
+    if _cache_expired(entry_dir, meta):
+        return None  # حذف واقعی با cleanup_cache دوره‌ایه (نه وسط درخواست)
     return file_path, meta
 
 
@@ -173,7 +198,12 @@ def put_cache(cache_hash: str, src_path: Path, meta: dict) -> None:
             os.link(src_path, dest)
         except OSError:
             shutil.copy2(src_path, dest)
-    meta = {**meta, "filename": filename, "size_bytes": dest.stat().st_size}
+    # فایل‌های جامانده‌ی ورودی قبلی (اسم متفاوت) رو پاک کن تا یتیم نمونن
+    for stale in entry_dir.iterdir():
+        if stale.is_file() and stale.name not in (filename, "meta.json"):
+            stale.unlink(missing_ok=True)
+    meta = {**meta, "filename": filename, "size_bytes": dest.stat().st_size,
+            "cached_at": time.time()}
     (entry_dir / "meta.json").write_text(
         json.dumps(meta, ensure_ascii=False), encoding="utf-8"
     )
@@ -200,32 +230,71 @@ def delete_token_dir(token: str) -> None:
         dest_dir = base_dir() / token
         if dest_dir.is_dir():
             shutil.rmtree(dest_dir)
-            logger.info(f"پوشه‌ی لینک وب {token} پاک شد (منقضی شد)")
+            logger.info(f"پوشه‌ی لینک وب {mask_token(token)} پاک شد (منقضی شد)")
     except Exception as e:
-        logger.warning(f"پاک‌سازی پوشه‌ی لینک وب {token} ناموفق بود: {e}")
+        logger.warning(f"پاک‌سازی پوشه‌ی لینک وب {mask_token(token)} ناموفق بود: {e}")
 
 
-def cleanup_expired(now: Optional[float] = None) -> int:
+def cleanup_cache(now: Optional[float] = None) -> int:
+    """ورودی‌های منقضی کش وب (.webcache/<hash>) رو پاک می‌کنه.
+    برمی‌گردونه: تعداد ورودی‌های پاک‌شده."""
+    now = now if now is not None else time.time()
+    if settings.DIRECT_LINK_EXPIRE_SECONDS <= 0:
+        return 0
+    removed = 0
+    for entry in cache_dir().iterdir():
+        if not entry.is_dir():
+            continue
+        meta = None
+        meta_path = entry / "meta.json"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                meta = None
+        try:
+            if _cache_expired(entry, meta, now):
+                shutil.rmtree(entry)
+                removed += 1
+        except Exception as e:
+            logger.warning(f"پاک‌سازی کش وب ناموفق بود: {e}")
+    if removed:
+        logger.info(f"پاک‌سازی کش وب: {removed} ورودی منقضی حذف شد")
+    return removed
+
+
+def cleanup_expired(
+    now: Optional[float] = None,
+    protected_until: Optional[dict] = None,
+) -> int:
     """
     پوشه‌های توکن‌داری که از DIRECT_LINK_EXPIRE_SECONDS قدیمی‌ترن رو پاک
-    می‌کنه (بر اساس mtime پوشه). پوشه‌ی کش (.webcache) دست نمی‌خوره.
-    برمی‌گردونه: تعداد پوشه‌های پاک‌شده.
+    می‌کنه (بر اساس mtime پوشه) + ورودی‌های منقضی کش وب.
+
+    protected_until: {token: expiry_epoch} از دیتابیس (direct_link_expires_at).
+    لینکی که کاربر تمدیدش کرده expiry دیتابیسش جلوتر از سن پوشه‌ست و نباید
+    با معیار سن پوشه پاک بشه (لینک تمدیدشده 404 می‌داد). توکنی که تو این
+    دیکشنری هست و expiryش هنوز نرسیده، دست نمی‌خوره.
+    برمی‌گردونه: تعداد پوشه‌های پاک‌شده (توکن + کش).
     """
     now = now if now is not None else time.time()
     expire = settings.DIRECT_LINK_EXPIRE_SECONDS
     if expire <= 0:
         return 0
+    protected_until = protected_until or {}
     base = base_dir()
     removed = 0
     for entry in base.iterdir():
         if not entry.is_dir() or entry.name.startswith("."):
             continue
+        if protected_until.get(entry.name, 0) > now:
+            continue  # تمدید شده؛ انقضای دیتابیس ملاکه، نه سن پوشه
         try:
             if now - entry.stat().st_mtime > expire:
                 shutil.rmtree(entry)
                 removed += 1
         except Exception as e:
-            logger.warning(f"پاک‌سازی پوشه‌ی منقضی {entry.name} ناموفق بود: {e}")
+            logger.warning(f"پاک‌سازی پوشه‌ی منقضی {mask_token(entry.name)} ناموفق بود: {e}")
     if removed:
         logger.info(f"پاک‌سازی وب: {removed} پوشه‌ی منقضی حذف شد")
-    return removed
+    return removed + cleanup_cache(now)

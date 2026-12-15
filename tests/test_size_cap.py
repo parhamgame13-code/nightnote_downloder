@@ -242,7 +242,15 @@ def test_webapp_hls_ffmpeg_size_cap_and_under_limit(tmp_path, monkeypatch):
 
     monkeypatch.setattr(web_dl, "url_is_safe_to_fetch", AsyncMock(return_value=True))
     captured, fake_run = _fake_ffmpeg_writing(2 * MB)
-    monkeypatch.setattr(web_dl.subprocess, "run", fake_run)
+
+    # ffmpeg وب حالا async و قابل‌کشتنه (_run_ffmpeg) نه subprocess.run تو thread
+    def _as_async(fake):
+        async def fake_ffmpeg(cmd, job_id, timeout=180):
+            result = fake(cmd)
+            return result.returncode, result.stderr
+        return fake_ffmpeg
+
+    monkeypatch.setattr(web_dl, "_run_ffmpeg", _as_async(fake_run))
     with pytest.raises(FileTooLarge):
         _run(web_dl._download_hls_with_ffmpeg(
             "https://example.com/v.m3u8", tmp_path, max_size_mb=1,
@@ -251,7 +259,7 @@ def test_webapp_hls_ffmpeg_size_cap_and_under_limit(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
     _, fake_run_small = _fake_ffmpeg_writing(1000)
-    monkeypatch.setattr(web_dl.subprocess, "run", fake_run_small)
+    monkeypatch.setattr(web_dl, "_run_ffmpeg", _as_async(fake_run_small))
     path = _run(web_dl._download_hls_with_ffmpeg(
         "https://example.com/v.m3u8", tmp_path, max_size_mb=1,
     ))

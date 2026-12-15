@@ -21,9 +21,10 @@
 """
 import asyncio
 import contextlib
+import os
 import re
 import shutil
-import subprocess
+import signal
 import time
 import zipfile
 from collections import deque
@@ -40,6 +41,7 @@ from db.crud import BotConfigCRUD, DownloadJobCRUD, DownloadStatsCRUD
 from db.models import DownloadStatus, FileType
 from db.session import async_session_maker
 from utils.cache_key import get_cache_hash
+from utils.cookies_file import ytdlp_cookie_args
 from utils.error_classifier import classify_download_error
 from utils.fast_download import (
     FileTooLarge, download_dir_exceeds, snapshot_file_sizes,
@@ -106,6 +108,52 @@ _tasks: dict[int, asyncio.Task] = {}
 _running: set[int] = set()
 _waiting: deque[int] = deque()
 _semaphore: Optional[asyncio.Semaphore] = None
+# پروسه‌های خارجیِ زنده‌ی هر job (yt-dlp/ffmpeg) برای کشتن واقعی موقع لغو؛
+# لغو تسک asyncio به‌تنهایی بچه‌پروسه رو نمی‌کشه و اسلات هم‌زمانی آزاد می‌شد
+# درحالی‌که دانلود هنوز روی دیسک/شبکه کار می‌کرد.
+_job_procs: dict[int, set] = {}
+
+
+def _register_proc(job_id: int, proc) -> None:
+    _job_procs.setdefault(job_id, set()).add(proc)
+
+
+def _unregister_proc(job_id: int, proc) -> None:
+    procs = _job_procs.get(job_id)
+    if procs is not None:
+        procs.discard(proc)
+        if not procs:
+            _job_procs.pop(job_id, None)
+
+
+def _kill_proc_group(proc) -> None:
+    """کل گروه پروسه رو می‌کشه (yt-dlp موقع merge خودش ffmpeg صدا می‌زنه؛
+    کشتن فقط خودش ffmpeg رو یتیم و در حال نوشتن جا می‌ذاره). پروسه‌ها با
+    start_new_session=True اجرا می‌شن پس pgid == pid خودشونه."""
+    if proc.returncode is not None:
+        return
+    pid = getattr(proc, "pid", None)
+    if pid:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.kill()
+
+
+async def _kill_and_wait(proc) -> None:
+    """می‌کشه و تا مرگ واقعی صبر می‌کنه — حتی اگه تسک صدا‌زننده لغو شده باشه
+    (shield)، تا اسلات هم‌زمانی قبل از مرگ پروسه آزاد نشه."""
+    _kill_proc_group(proc)
+    with contextlib.suppress(Exception):
+        await asyncio.shield(proc.wait())
+
+
+def _kill_job_procs(job_id: int) -> None:
+    for proc in list(_job_procs.get(job_id, ())):
+        _kill_proc_group(proc)
 
 
 def _get_semaphore() -> asyncio.Semaphore:
@@ -315,9 +363,34 @@ async def _download_generic_file(
     raise RuntimeError("لینک بین بیش از ۱۰ ریدایرکت حرکت کرد (حلقه‌ی ریدایرکت).")
 
 
+async def _run_ffmpeg(cmd: list[str], job_id: int, timeout: int = 180) -> tuple[int, bytes]:
+    """ffmpeg به‌صورت async subprocess تو گروه پروسه‌ی خودش و ثبت‌شده زیر job.
+
+    قبلاً subprocess.run تو thread بود: لغو تسک نه thread رو می‌کشت نه ffmpeg
+    رو، و اسلات هم‌زمانی آزاد می‌شد درحالی‌که ffmpeg هنوز می‌نوشت. حالا لغو/
+    timeout کل گروه رو می‌کشه و تا مرگ واقعی صبر می‌کنه.
+    برمی‌گردونه: (returncode, stderr). timeout یعنی asyncio.TimeoutError.
+    """
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    _register_proc(job_id, proc)
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return proc.returncode, stderr or b""
+    except BaseException:
+        await _kill_and_wait(proc)
+        raise
+    finally:
+        _unregister_proc(job_id, proc)
+
+
 async def _download_hls_with_ffmpeg(
     hls_url: str, temp_dir: Path, filename: str = "video.mp4",
-    max_size_mb: Optional[int] = None,
+    max_size_mb: Optional[int] = None, job_id: int = 0,
 ) -> Optional[Path]:
     """استریم HLS (.m3u8) رو با ffmpeg به mp4 تبدیل می‌کنه (مثل worker/tasks.py).
 
@@ -334,15 +407,14 @@ async def _download_hls_with_ffmpeg(
     max_bytes = max_size_mb * 1024 * 1024
     fs_args = ["-fs", str(max_bytes + 1)]
 
-    def _run():
-        return subprocess.run(
+    try:
+        returncode, stderr = await _run_ffmpeg(
             ["ffmpeg", "-y", "-i", hls_url, "-c", "copy", "-bsf:a", "aac_adtstoasc",
              *fs_args, str(output_path)],
-            capture_output=True, timeout=180,
+            job_id, timeout=180,
         )
-
-    try:
-        result = await asyncio.to_thread(_run)
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         logger.error(f"خطا در دانلود HLS با ffmpeg: {e}")
         return None
@@ -350,9 +422,9 @@ async def _download_hls_with_ffmpeg(
         size = output_path.stat().st_size
         output_path.unlink(missing_ok=True)
         raise FileTooLarge(max_bytes, size)
-    if result.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0:
+    if returncode == 0 and output_path.exists() and output_path.stat().st_size > 0:
         return output_path
-    logger.error(f"دانلود HLS با ffmpeg ناموفق بود: {result.stderr.decode(errors='ignore')[:500]}")
+    logger.error(f"دانلود HLS با ffmpeg ناموفق بود: {stderr.decode(errors='ignore')[:500]}")
     return None
 
 
@@ -380,13 +452,15 @@ async def _run_ytdlp(
     full_cmd = [*cmd, *ytdlp_max_filesize_args(max_size_mb), "--newline"]
     if _STDBUF_PATH:
         full_cmd = [_STDBUF_PATH, "-oL", "-eL", *full_cmd]
-    env = {**__import__("os").environ, "PYTHONUNBUFFERED": "1"}
+    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
     proc = await asyncio.create_subprocess_exec(
         *full_cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=env,
+        start_new_session=True,
     )
+    _register_proc(job_id, proc)
     stderr_chunks: list[bytes] = []
 
     async def _read_stdout():
@@ -415,7 +489,7 @@ async def _run_ytdlp(
                 logger.warning(
                     f"job {job_id} (وب): دانلود yt-dlp از سقف حجم ({max_size_mb}MB) رد شد، متوقف شد"
                 )
-                proc.kill()
+                _kill_proc_group(proc)
                 return
 
     watchdog_task = asyncio.create_task(_size_watchdog())
@@ -424,40 +498,54 @@ async def _run_ytdlp(
             asyncio.gather(_read_stdout(), _read_stderr(), proc.wait()), timeout=timeout
         )
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
+        await _kill_and_wait(proc)
         stderr_text = b"".join(stderr_chunks).decode(errors="ignore")
         return 1, stderr_text + "\nخطا: دانلود بیش از حد مجاز طول کشید (timeout)"
+    except BaseException:
+        # لغو کاربر: گروه پروسه (yt-dlp + ffmpeg ادغام) واقعاً کشته و تا
+        # مرگش صبر می‌شه؛ بعد لغو ادامه پیدا می‌کنه و تازه اسلات آزاد می‌شه.
+        await _kill_and_wait(proc)
+        raise
     finally:
         watchdog_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await watchdog_task
+        _unregister_proc(job_id, proc)
     stderr_text = b"".join(stderr_chunks).decode(errors="ignore")
     if too_large["hit"]:
         return 1, stderr_text + "\nERROR: File is larger than max-filesize. Aborting."
     return proc.returncode, stderr_text
 
 
-async def _probe_soundcloud_playlist_tracks(url: str) -> Optional[list[str]]:
+async def _probe_soundcloud_playlist_tracks(url: str, job_id: int = 0) -> Optional[list[str]]:
     """مثل worker/tasks.py: با --flat-playlist می‌پرسه ساندکلاود پلی‌لیسته یا تک‌ترک."""
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             "yt-dlp", "--flat-playlist", "--print", "%(webpage_url)s", url,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
+        _register_proc(job_id, proc)
         try:
             stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=45)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            await _kill_and_wait(proc)
             return None
         if proc.returncode != 0:
             return None
         track_urls = [ln.strip() for ln in stdout_bytes.decode(errors="ignore").splitlines() if ln.strip()]
         return track_urls or None
+    except asyncio.CancelledError:
+        if proc is not None:
+            await _kill_and_wait(proc)
+        raise
     except Exception as e:
         logger.debug(f"probe پلی‌لیست ساندکلاود (وب) ناموفق بود: {e}")
         return None
+    finally:
+        if proc is not None:
+            _unregister_proc(job_id, proc)
 
 
 def _pick_downloaded_file(temp_dir: Path) -> Optional[Path]:
@@ -479,12 +567,11 @@ def _pick_downloaded_file(temp_dir: Path) -> Optional[Path]:
     return max(pool, key=lambda p: p.stat().st_size)
 
 
-async def _prepare_video_note(video_path: Path, temp_dir: Path) -> Optional[Path]:
+async def _prepare_video_note(video_path: Path, temp_dir: Path, job_id: int = 0) -> Optional[Path]:
     """تبدیل به ویدیوی مربعی 384x384 حداکثر ۶۰ ثانیه (مثل worker/tasks.py)."""
     output_path = temp_dir / "video_note.mp4"
-
-    def _run():
-        return subprocess.run(
+    try:
+        returncode, _stderr = await _run_ffmpeg(
             [
                 "ffmpeg", "-y", "-i", str(video_path), "-t", "60",
                 "-vf", "crop='min(iw,ih)':'min(iw,ih)',scale=384:384",
@@ -492,15 +579,14 @@ async def _prepare_video_note(video_path: Path, temp_dir: Path) -> Optional[Path
                 "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
                 str(output_path),
             ],
-            capture_output=True, timeout=180,
+            job_id, timeout=180,
         )
-
-    try:
-        result = await asyncio.to_thread(_run)
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         logger.warning(f"ساخت پیام ویدیویی (وب) ناموفق بود: {e}")
         return None
-    if result.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0:
+    if returncode == 0 and output_path.exists() and output_path.stat().st_size > 0:
         return output_path
     return None
 
@@ -553,7 +639,7 @@ async def _download_pinterest(job: JobSnapshot, temp_dir: Path, job_id: int, max
         raise RuntimeError("مدیایی برای این پین پیدا نشد")
     if pin_media.is_hls:
         set_progress(job_id, "downloading", None, "در حال دانلود ویدیوی Story Pin...")
-        file_path = await _download_hls_with_ffmpeg(pin_media.url, temp_dir, max_size_mb=max_size_mb)
+        file_path = await _download_hls_with_ffmpeg(pin_media.url, temp_dir, max_size_mb=max_size_mb, job_id=job_id)
         if not file_path:
             raise RuntimeError("دانلود ویدیوی HLS پینترست ناموفق بود")
     else:
@@ -711,7 +797,7 @@ async def _youtube_403_retries(
         set_progress(job_id, "retrying", 0, "یوتیوب موقتاً درخواست رو رد کرد، تلاش دوباره...")
         retry_args = ["--extractor-args", f"youtube:player_client={client}"]
         if settings.YOUTUBE_COOKIE_FILE:
-            retry_args += ["--cookies", settings.YOUTUBE_COOKIE_FILE]
+            retry_args += ytdlp_cookie_args(settings.YOUTUBE_COOKIE_FILE)
         retry_cmd = cmd[:-1] + retry_args + [cmd[-1]]
         returncode, stderr = await _run_ytdlp(
             retry_cmd, job_id, settings.DOWNLOAD_TIMEOUT, max_size_mb, watch_dir
@@ -828,10 +914,10 @@ async def _download_ytdlp_generic(
     """مسیر عمومی yt-dlp (یوتیوب، اینستاگرامِ ویدیویی، تیک‌تاک، آپارات و ...)."""
     outtmpl = str(temp_dir / "%(title)s.%(ext)s")
     is_instagram_job = job.detected_site in (SiteType.INSTAGRAM.value, SiteType.INSTAGRAM_REEL.value)
+    # کوکی روی کپی موقت (ytdlp_cookie_args): yt-dlp فایل رو بازنویسی می‌کنه و
+    # sessionid اینستاگرام رو از فایل اصلی پاک می‌کنه (مثل مسیر بات).
     instagram_cookie_args = (
-        ["--cookies", settings.INSTAGRAM_COOKIE_FILE]
-        if is_instagram_job and settings.INSTAGRAM_COOKIE_FILE
-        else []
+        ytdlp_cookie_args(settings.INSTAGRAM_COOKIE_FILE) if is_instagram_job else []
     )
     video_format = None
     if job.file_type == FileType.AUDIO or quality == "audio":
@@ -983,7 +1069,7 @@ async def _execute(job_id: int, quality: str, custom_filename: Optional[str]) ->
                     return
                 file_path, preview_suffix = await _download_spotify_track(job, temp_dir, job_id, max_size_mb)
             elif job.detected_site == SiteType.SOUNDCLOUD.value:
-                playlist_track_urls = await _probe_soundcloud_playlist_tracks(job.url)
+                playlist_track_urls = await _probe_soundcloud_playlist_tracks(job.url, job_id)
                 if playlist_track_urls and len(playlist_track_urls) > 1:
                     spawned = await _expand_playlist(
                         job, playlist_track_urls, SiteType.SOUNDCLOUD.value, FileType.AUDIO
@@ -1002,7 +1088,7 @@ async def _execute(job_id: int, quality: str, custom_filename: Optional[str]) ->
             # پیام ویدیویی: تبدیل به مربعی 384x384 (اگه ffmpeg fail شد، خودِ فایل اصلی می‌مونه)
             if quality == "video_note" and job.file_type != FileType.AUDIO:
                 set_progress(job_id, "converting", 100, "در حال آماده‌سازی پیام ویدیویی...")
-                converted = await _prepare_video_note(file_path, temp_dir)
+                converted = await _prepare_video_note(file_path, temp_dir, job_id)
                 if converted:
                     file_path = converted
 
@@ -1081,14 +1167,65 @@ def enqueue_download(job_id: int, quality: str = "best", custom_filename: Option
 
 
 async def cancel_download(job_id: int) -> bool:
-    """لغو یه دانلود وبِ در حال اجرا/در صف. False اگه تسک فعالی نباشه."""
+    """لغو یه دانلود وبِ در حال اجرا/در صف. False اگه تسک فعالی نباشه.
+
+    اول گروه پروسه‌های خارجی job (yt-dlp/ffmpeg) کشته می‌شه، بعد تسک لغو و
+    تا تموم‌شدنش صبر می‌شه؛ اسلات هم‌زمانی تو _execute فقط بعد از مرگ واقعی
+    پروسه آزاد می‌شه، پس سقف هم‌زمانی با لغو دور زده نمی‌شه."""
     task = _tasks.get(job_id)
     if task and not task.done():
+        _kill_job_procs(job_id)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+        _kill_job_procs(job_id)  # اگه پروسه‌ای دیر ثبت شده بود
+        return True
+    if _job_procs.get(job_id):
+        _kill_job_procs(job_id)
         return True
     if job_id in _waiting:
         _waiting.remove(job_id)
         return True
     return False
+
+
+async def reset_stale_web_jobs() -> int:
+    """جاب‌های وبِ نیمه‌کاره‌ی قبل از ری‌استارت رو FAILED می‌کنه.
+
+    صف/پیشرفت وب درون‌حافظه‌ست و با ری‌استارت پروسه گم می‌شه؛ بدون این،
+    جاب‌هایی که موقع ری‌استارت PENDING/DOWNLOADING بودن برای همیشه تو همون
+    وضعیت می‌موندن (فرانت‌اند تا ابد «در حال دانلود» نشون می‌داد). فقط
+    جاب‌های وب (chat_id=0) دست می‌خورن، نه جاب‌های بات که ورکر جدا دارن.
+    موقع startup صدا زده می‌شه، قبل از این‌که درخواستی گرفته بشه.
+    برمی‌گردونه: تعداد جاب‌های ریست‌شده.
+    """
+    from sqlalchemy import select
+
+    from db.models import DownloadJob
+
+    active = (
+        DownloadStatus.PENDING, DownloadStatus.DETECTING,
+        DownloadStatus.DOWNLOADING, DownloadStatus.UPLOADING,
+    )
+    async with async_session_maker() as session:
+        rows = await session.execute(
+            select(DownloadJob.id).where(
+                DownloadJob.chat_id == 0, DownloadJob.status.in_(active)
+            )
+        )
+        job_ids = [r[0] for r in rows.all()]
+    reset = 0
+    for job_id in job_ids:
+        if job_id in _tasks and not _tasks[job_id].done():
+            continue  # واقعاً در حال اجراست (نباید موقع startup پیش بیاد)
+        async with async_session_maker() as session:
+            applied = await DownloadJobCRUD.update_status(
+                session, job_id, DownloadStatus.FAILED,
+                error_msg="سرور وسط دانلود ری‌استارت شد؛ لطفاً دوباره تلاش کن.",
+            )
+        if applied:
+            reset += 1
+            set_progress(job_id, "failed", None, "سرور ری‌استارت شد؛ دوباره تلاش کن.")
+    if reset:
+        logger.warning(f"{reset} جاب وبِ نیمه‌کاره بعد از ری‌استارت FAILED شد")
+    return reset

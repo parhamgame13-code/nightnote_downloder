@@ -12,12 +12,45 @@ from loguru import logger
 _TOKEN_RE = re.compile(r"\d{5,}:[A-Za-z0-9_-]{30,}")
 _REDACTED = "<BOT_TOKEN>"
 
+# توکن لینک مستقیم تو URL/مسیر فایل: /dl/<token>/<filename> — داشتن لینک
+# یعنی دسترسی به فایل، پس توکنش نباید تو لاگ بیفته.
+_DL_TOKEN_RE = re.compile(r"(/dl/)[A-Za-z0-9_-]{8,}(?=/)")
+# کلیدهای API با فرمت شناخته‌شده (OpenAI/Anthropic/Google/GitHub/Slack و...)
+_API_KEY_RE = re.compile(
+    r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,})\b"
+)
+_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}={0,2}")
+# مقدارهای حساس به‌صورت key=value / key: value / "key": "value" / ?key=value
+# (token=... تو لاگ تمدید لینک، api_key تو URL سرویس‌ها، secret/password و...)
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token"
+    r"|token|secret|password|passwd|authorization)"
+    r"(\s*[\"']?\s*[=:]\s*[\"']?)[^\s\"',;&)\]]{4,}"
+)
+
+
+def mask_token(token: str) -> str:
+    """نمایش امن یه توکن تو لاگ: فقط چند کاراکتر اول (برای ردیابی)، نه کلش."""
+    token = str(token or "")
+    if len(token) <= 4:
+        return "***" if token else ""
+    return f"{token[:4]}…***"
+
 
 def redact_secrets(text: str) -> str:
-    """توکن‌های بات تلگرام رو تو یه رشته با <BOT_TOKEN> جایگزین می‌کنه."""
+    """رازها رو تو یه رشته ماسک می‌کنه: توکن بات تلگرام، توکن لینک مستقیم
+    (/dl/<token>/...)، کلیدهای API شناخته‌شده، Bearer و مقدارهای
+    token=/api_key=/secret= و مشابهش."""
     if not text:
         return text
-    return _TOKEN_RE.sub(_REDACTED, text)
+    text = _TOKEN_RE.sub(_REDACTED, text)
+    text = _DL_TOKEN_RE.sub(r"\g<1><DL_TOKEN>", text)
+    text = _API_KEY_RE.sub("<API_KEY>", text)
+    text = _BEARER_RE.sub(r"\g<1><TOKEN>", text)
+    text = _KV_SECRET_RE.sub(r"\g<1>\g<2><REDACTED>", text)
+    return text
 
 
 def _patch_record(record) -> None:

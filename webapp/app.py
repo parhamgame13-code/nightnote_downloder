@@ -34,14 +34,42 @@ def _cors_origins() -> list[str]:
     return [origin.strip() for origin in raw.split(",") if origin.strip()]
 
 
+async def _protected_link_expiries() -> dict:
+    """{token: expiry_epoch} لینک‌هایی که انقضای دیتابیسشون هنوز نرسیده
+    (از جمله تمدیدشده‌ها) تا پاک‌ساز بر اساس سن پوشه حذفشون نکنه."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy import select
+
+    from db.models import DownloadJob
+    from db.session import async_session_maker
+
+    now = datetime.utcnow()
+    async with async_session_maker() as session:
+        rows = await session.execute(
+            select(DownloadJob.direct_link_token, DownloadJob.direct_link_expires_at).where(
+                DownloadJob.direct_link_token.is_not(None),
+                DownloadJob.direct_link_expires_at.is_not(None),
+                DownloadJob.direct_link_expires_at > now,
+            )
+        )
+        return {
+            token: expires.replace(tzinfo=timezone.utc).timestamp()
+            for token, expires in rows.all() if token and expires
+        }
+
+
 async def _cleanup_loop() -> None:
-    """پاک‌سازی دوره‌ای پوشه‌های منقضیِ لینک وب (هر ساعت)."""
+    """پاک‌سازی دوره‌ای پوشه‌های منقضیِ لینک وب + کش وب (اول بلافاصله، بعد هر ساعت)."""
     while True:
-        await asyncio.sleep(3600)
         try:
-            storage.cleanup_expired()
+            # اگه دیتابیس در دسترس نبود این دور پاک‌سازی رد می‌شه: بدون لیست
+            # لینک‌های تمدیدشده، حذف بر اساس سن پوشه لینک معتبر رو می‌کشه.
+            protected = await _protected_link_expiries()
+            storage.cleanup_expired(protected_until=protected)
         except Exception as e:
             logger.warning(f"پاک‌سازی دوره‌ای وب ناموفق بود: {e}")
+        await asyncio.sleep(3600)
 
 
 def create_app() -> FastAPI:
@@ -90,6 +118,13 @@ def create_app() -> FastAPI:
         Path(settings.TEMP_DIR).mkdir(parents=True, exist_ok=True)
         storage.base_dir()
         await init_db()
+        # جاب‌های وبِ نیمه‌کاره‌ی قبل از ری‌استارت (صف درون‌حافظه گم شده)
+        try:
+            from webapp.downloader import reset_stale_web_jobs
+
+            await reset_stale_web_jobs()
+        except Exception as e:
+            logger.warning(f"ریست جاب‌های وبِ نیمه‌کاره ناموفق بود: {e}")
         logger.info("🌐 وب‌اپ آماده شد (دیتابیس + پوشه‌های فایل)")
         app.state.cleanup_task = asyncio.create_task(_cleanup_loop())
 

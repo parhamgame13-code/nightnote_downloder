@@ -25,6 +25,7 @@ from db.models import DownloadJob, DownloadStatus, FileType
 from utils.cache_key import get_cache_hash
 from utils.filename import content_disposition, safe_upload_filename
 from utils.link_detector import LinkDetector, SiteType
+from utils.logger import mask_token
 from utils.metadata import MetadataExtractor
 from utils.texts import get_text
 from utils.url_safety import url_is_safe_to_fetch
@@ -605,7 +606,7 @@ async def serve_download(
         try:
             await DownloadJobCRUD.increment_direct_link_hit(session, token)
         except Exception as e:
-            logger.warning(f"افزایش شمارنده‌ی بازدید لینک وب {token} ناموفق بود: {e}")
+            logger.warning(f"افزایش شمارنده‌ی بازدید لینک وب {mask_token(token)} ناموفق بود: {e}")
 
     media_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
     disposition = "inline" if preview else "attachment"

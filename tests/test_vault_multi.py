@@ -373,6 +373,7 @@ def test_heartbeat_refreshes_song_lock_during_long_job(env):
     async def main():
         await env.r.set(vj.LOCK_PREFIX + "k", "a:j1", ex=5)
         w.busy_key = "k"
+        w.busy_job = "j1"  # واقعاً وسط job ـه؛ بدون این heartbeat قفل رو تمدید نمی‌کنه
         await w.beat()
     asyncio.run(main())
     assert env.r.ttl[vj.LOCK_PREFIX + "k"] - time.time() > vj.LOCK_TTL - 5
