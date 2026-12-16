@@ -200,3 +200,20 @@ def test_bad_posts_never_reused_and_purged(monkeypatch):
     assert r2.purged == {"595", "596"}
     bot3 = Bot()
     assert asyncio.run(vj.purge_bad_posts(bot3)) == 0 and bot3.calls == []  # یه بار
+
+
+def test_ranked_candidates_fall_back_past_geo_blocked_official_upload():
+    from utils.music_sources import rank_youtube_matches
+    ids = [e["id"] for e in rank_youtube_matches(ONE_OF_THESE, "One Of These", "Ella Mai", 224)]
+    assert ids[0] == "MzSErQEuK6E" and set(ids) == {"MzSErQEuK6E", "zkm94ZyMHSk", "3OSfNt0KuxE"}
+    src = (Path(__file__).resolve().parent.parent / "worker" / "tasks.py").read_text()
+    assert "for _pick in _ranked[:3]:" in src and 'if e["id"] not in _tried' in src
+
+
+def test_geo_block_detection_and_reason():
+    from worker import tasks
+    err = ("ERROR: [youtube] MzSErQEuK6E: The uploader has not made this video available in your country\n"
+           "This video is available in Albania, Zimbabwe.")
+    assert tasks._is_geo_block(err) and tasks._yt_err_reason(err) == "قفل کشوری"
+    assert not tasks._is_geo_block("ERROR: Sign in to confirm you're not a bot")
+    assert tasks._yt_err_reason("ERROR: Sign in to confirm you’re not a bot") == "بات‌چک"

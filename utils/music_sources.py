@@ -951,22 +951,28 @@ def score_youtube_entry(entry: dict, title: str, artist: Optional[str], duration
     return score
 
 
-def pick_youtube_match(entries: list[dict], title: str, artist: Optional[str],
-                       duration: Optional[int], tol: int = 10,
-                       allow_variants: bool = False) -> Optional[dict]:
-    """بهترین نتیجه از لیستِ تختِ جست‌وجوی یوتیوب (بدون باز کردن تک‌تک ویدیوها).
+def rank_youtube_matches(entries: list[dict], title: str, artist: Optional[str],
+                         duration: Optional[int], tol: int = 10,
+                         allow_variants: bool = False) -> list[dict]:
+    """همه‌ی نتیجه‌های قبول‌شده از لیستِ تختِ جست‌وجوی یوتیوب، بهترین اول.
     ترتیب نتیجه‌ی یوتیوب فقط تساوی رو می‌شکنه."""
-    best, best_s = None, None
+    scored = []
     for i, e in enumerate(entries or []):
         if not isinstance(e, dict):
             continue
         s = score_youtube_entry(e, title, artist, duration, tol=tol, allow_variants=allow_variants)
-        if s is None:
-            continue
-        s -= 0.5 * i
-        if best_s is None or s > best_s:
-            best, best_s = e, s
-    return best
+        if s is not None:
+            scored.append((s - 0.5 * i, i, e))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [e for _, _, e in scored]
+
+
+def pick_youtube_match(entries: list[dict], title: str, artist: Optional[str],
+                       duration: Optional[int], tol: int = 10,
+                       allow_variants: bool = False) -> Optional[dict]:
+    """بهترین نتیجه از لیستِ تختِ جست‌وجوی یوتیوب (بدون باز کردن تک‌تک ویدیوها)."""
+    r = rank_youtube_matches(entries, title, artist, duration, tol=tol, allow_variants=allow_variants)
+    return r[0] if r else None
 
 
 # ---------------------------------------------------------------- تگ و کاور

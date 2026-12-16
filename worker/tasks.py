@@ -402,7 +402,38 @@ async def _yt_download_audio_by_id(job_id: int, video_id: str, temp_dir, outtmpl
     rc, err = await _run_ytdlp_with_progress(
         base, status, settings.DOWNLOAD_TIMEOUT, details=details, max_size_mb=max_size_mb,
         watch_dir=Path(temp_dir))
-    return (0, err) if _ok(rc) else (rc or 1, err)
+    if _ok(rc):
+        return 0, err
+    # لفافه WARP رو فقط برای بات‌چک امتحان می‌کنه؛ برای قفل کشوری هم یه بار از پشت WARP
+    px = (os.environ.get("YT_FALLBACK_PROXY") or "").strip()
+    if px and _is_geo_block(err):
+        logger.info(f"job {job_id}: {video_id} تو کشور سرور بسته‌ست؛ تلاش از پشت WARP")
+        rc, err = await _run_ytdlp_with_progress(
+            base[:-1] + ["--proxy", px, url], status, settings.DOWNLOAD_TIMEOUT, details=details,
+            max_size_mb=max_size_mb, watch_dir=Path(temp_dir))
+        if _ok(rc):
+            return 0, err
+    return rc or 1, err
+
+
+_GEO_MARKERS = ("not made this video available in your country", "not available in your country",
+                "blocked it in your country", "available in your country")
+
+
+def _is_geo_block(stderr_text: Optional[str]) -> bool:
+    t = (stderr_text or "").lower()
+    return any(m in t for m in _GEO_MARKERS)
+
+
+def _yt_err_reason(stderr_text: Optional[str]) -> str:
+    """دلیل کوتاه خطای yt-dlp برای لاگ (نه لیست کشورها)."""
+    t = (stderr_text or "").replace("’", "'")
+    if _is_geo_block(t):
+        return "قفل کشوری"
+    if "not a bot" in t:
+        return "بات‌چک"
+    errs = [ln for ln in t.splitlines() if "ERROR" in ln]
+    return (errs[-1] if errs else t.strip()[-120:])[:160]
 
 
 async def _notify_capacity_timeout(job_id: int):
@@ -2586,10 +2617,14 @@ def download_file(self, job_id: int, quality: str = "best"):
                         # دانلود همون یه ویدیو از مسیر لینک مستقیم یوتیوب (info-json → WARP)
                         _match_id = None
                         _flat = await _yt_flat_search(f"{search_query} audio")
-                        _pick = _ms.pick_youtube_match(
+                        _ranked = _ms.rank_youtube_matches(
                             _flat, track.title, track.artist, getattr(track, "duration", None))
+                        _tried: set = set()
                         returncode, stderr_text = 1, ""
-                        if _pick:
+                        # چند نامزد به ترتیب: آپلود رسمی خواننده گاهی تو کشورِ IP سرور
+                        # بسته‌ست («not made this video available in your country»)
+                        for _pick in _ranked[:3]:
+                            _tried.add(_pick["id"])
                             logger.info(
                                 f"job {job_id}: تطبیق یوتیوب {_pick['id']} «{str(_pick.get('title'))[:80]}» "
                                 f"{_pick.get('duration')}s کانال={str(_pick.get('channel') or _pick.get('uploader'))[:40]} "
@@ -2601,10 +2636,10 @@ def download_file(self, job_id: int, quality: str = "best"):
                             )
                             if returncode == 0:
                                 _match_id = f"yt:{_pick['id']}"
-                            else:
-                                logger.warning(f"job {job_id}: دانلود {_pick['id']} ناموفق "
-                                               f"({(stderr_text or '')[-160:]})؛ جست‌وجوی عادی")
-                        else:
+                                break
+                            logger.warning(f"job {job_id}: دانلود {_pick['id']} ناموفق "
+                                           f"({_yt_err_reason(stderr_text)})؛ نامزد بعدی")
+                        if not _ranked:
                             logger.info(f"job {job_id}: تو {len(_flat)} نتیجه‌ی تخت یوتیوب تطبیق دقیق نبود")
                         if returncode != 0:
                             returncode, stderr_text = await _run_ytdlp_with_progress(
@@ -2703,10 +2738,10 @@ def download_file(self, job_id: int, quality: str = "best"):
                         # آخرین راه قبل از فال‌بک قدیمی: نسخه‌ی جایگزین (instrumental/live/...) از
                         # همون لیست تخت، با همون فیلتر اسم آهنگ و مدت؛ با برچسب واضح تو عنوان
                         if returncode != 0 and _flat:
-                            _vpick = _ms.pick_youtube_match(
+                            _vpick = next((e for e in _ms.rank_youtube_matches(
                                 _flat, track.title, track.artist, getattr(track, "duration", None),
-                                allow_variants=True)
-                            if _vpick and (not _pick or _vpick["id"] != _pick["id"]):
+                                allow_variants=True) if e["id"] not in _tried), None)
+                            if _vpick:
                                 logger.info(f"job {job_id}: نسخه‌ی اصلی نبود؛ نسخه‌ی جایگزین یوتیوب "
                                             f"{_vpick['id']} «{str(_vpick.get('title'))[:80]}»")
                                 returncode, stderr_text = await _yt_download_audio_by_id(
