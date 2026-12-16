@@ -730,6 +730,8 @@ QUALITY_LABELS = {
     "1080p": "1080p",
     "720p": "720p",
     "480p": "480p",
+    "360p": "360p",
+    "240p": "240p",
     "audio": "🎵 فقط صدا",
     "mp3v": "🎵 فقط آهنگ (MP3 192k)",
     "video_note": "⭕️ پیام ویدیویی (گرد)",
@@ -737,19 +739,62 @@ QUALITY_LABELS = {
 
 
 def _quality_keyboard(job_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=QUALITY_LABELS["best"], callback_data=f"quality:{job_id}:best", style="primary")],
-        [
-            InlineKeyboardButton(text=QUALITY_LABELS["1080p"], callback_data=f"quality:{job_id}:1080p", style="primary"),
-            InlineKeyboardButton(text=QUALITY_LABELS["720p"], callback_data=f"quality:{job_id}:720p", style="primary"),
-        ],
-        [
-            InlineKeyboardButton(text=QUALITY_LABELS["480p"], callback_data=f"quality:{job_id}:480p", style="primary"),
-            InlineKeyboardButton(text=QUALITY_LABELS["audio"], callback_data=f"quality:{job_id}:audio", style="success"),
-        ],
-        [InlineKeyboardButton(text=QUALITY_LABELS["video_note"], callback_data=f"quality:{job_id}:video_note", style="success")],
-        [InlineKeyboardButton(text="❌ لغو", callback_data=f"cancel_dl:{job_id}", style="danger")],
-    ])
+    from utils import size_estimate
+
+    table = size_estimate.hints(job_id)
+    if not table:
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=QUALITY_LABELS["best"], callback_data=f"quality:{job_id}:best", style="primary")],
+            [
+                InlineKeyboardButton(text=QUALITY_LABELS["1080p"], callback_data=f"quality:{job_id}:1080p", style="primary"),
+                InlineKeyboardButton(text=QUALITY_LABELS["720p"], callback_data=f"quality:{job_id}:720p", style="primary"),
+            ],
+            [
+                InlineKeyboardButton(text=QUALITY_LABELS["480p"], callback_data=f"quality:{job_id}:480p", style="primary"),
+                InlineKeyboardButton(text=QUALITY_LABELS["audio"], callback_data=f"quality:{job_id}:audio", style="success"),
+            ],
+            [InlineKeyboardButton(text=QUALITY_LABELS["video_note"], callback_data=f"quality:{job_id}:video_note", style="success")],
+            [InlineKeyboardButton(text="❌ لغو", callback_data=f"cancel_dl:{job_id}", style="danger")],
+        ])
+    # حجم تخمینی هر کیفیت (از --dump-json) کنار دکمه؛ بالاتر از سقف = ⛔ (زدنش توضیح می‌ده)
+    cap = int(settings.MAX_FILE_SIZE_MB) * 1024 * 1024
+
+    def _btn(code: str, style: str = "primary") -> InlineKeyboardButton:
+        b = table.get(code)
+        label = QUALITY_LABELS[code]
+        if b is not None:
+            label = f"{'⛔ ' if b > cap else ''}{label} (~{size_estimate.human_mb(b)})"
+        return InlineKeyboardButton(text=label, callback_data=f"quality:{job_id}:{code}", style=style)
+
+    rows = [[_btn("best")], [_btn("1080p"), _btn("720p")]]
+    low = [c for c in ("480p", "360p", "240p")
+           if table.get(c) is not None and (c == "240p" or table.get(c) != table.get({"480p": "360p", "360p": "240p"}[c]))]
+    rows.append([_btn(c) for c in (low or ["480p"])])
+    rows.append([_btn("audio", "success")])
+    rows.append([InlineKeyboardButton(text=QUALITY_LABELS["video_note"], callback_data=f"quality:{job_id}:video_note", style="success")])
+    rows.append([InlineKeyboardButton(text="❌ لغو", callback_data=f"cancel_dl:{job_id}", style="danger")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _too_big_keyboard(job_id: int, fitting: list[str], cap_bytes: Optional[int] = None) -> InlineKeyboardMarkup:
+    from utils import size_estimate
+
+    table = size_estimate.hints(job_id) or {}
+    rows = []
+    for code in fitting:
+        b = table.get(code)
+        rows.append([InlineKeyboardButton(
+            text=f"{QUALITY_LABELS.get(code, code)} (~{size_estimate.human_mb(b)})",
+            callback_data=f"quality:{job_id}:{code}", style="primary",
+        )])
+    a = table.get("audio")
+    if a is not None and a <= (cap_bytes or int(settings.MAX_FILE_SIZE_MB) * 1024 * 1024):
+        rows.append([InlineKeyboardButton(
+            text=f"{QUALITY_LABELS['audio']} (~{size_estimate.human_mb(a)})",
+            callback_data=f"quality:{job_id}:audio", style="success",
+        )])
+    rows.append([InlineKeyboardButton(text="❌ لغو", callback_data=f"cancel_dl:{job_id}", style="danger")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 _CAPTION_TITLE_MAX_CHARS = 80
@@ -3019,6 +3064,15 @@ async def handle_message(message: types.Message):
         else:
             msg_text += f"<b>📌 لینک:</b> {html.escape(text[:80])}{'...' if len(text) > 80 else ''}\n"
 
+        if metadata and metadata.raw_data:
+            # حجم تخمینی هر کیفیت (فقط عدد، تو حافظه) برای چک قبل از شروع دانلود
+            try:
+                from utils import size_estimate as _se
+
+                _se.remember(job.id, metadata.raw_data)
+            except Exception as _e:
+                logger.warning(f"تخمین حجم برای job {job.id} ناموفق: {type(_e).__name__}")
+
         if file_type == FileType.VIDEO and site not in (SiteType.TWITTER, SiteType.PINTEREST):
             if metadata and metadata.raw_data:
                 # کارت اطلاعات (پلتفرم/صاحب پست/تاریخ/کپشن/آمار/مدت) با دو دکمه:
@@ -3491,6 +3545,46 @@ async def quality_callback(callback: CallbackQuery):
         if not await _assert_job_owner(session, job, callback):
             return
     if not await _assert_callback_can_download(callback, job):
+        return
+
+    # چک حجم قبل از شروع: اگه کیفیت انتخابی (تخمین از --dump-json) از سقف بزرگ‌تره، اصلاً
+    # شروع نکن (قبلاً تا وسط دانلود ۳ گیگی می‌رفت و کانتینر رو می‌کشت) و کیفیت‌های مناسب رو نشون بده
+    try:
+        from utils import size_estimate as _se
+        from db.crud import BotConfigCRUD
+
+        from utils.disk_guard import budget_from_settings
+
+        async with async_session_maker() as session:
+            _cap_mb = await BotConfigCRUD.get_int(session, "max_file_size_mb", settings.MAX_FILE_SIZE_MB)
+        _room = None
+        if _se.hints(job_id) and int(getattr(settings, "DISK_BUDGET_MB", 0) or 0) > 0:
+            _room = await asyncio.to_thread(lambda: budget_from_settings(settings).room_bytes())
+        _ok, _est, _fit = _se.check(job_id, code, _cap_mb, _room)
+        _eff_mb = _se.effective_cap_bytes(_cap_mb, _room) >> 20
+    except Exception as _e:
+        logger.warning(f"چک حجم قبل از دانلود job {job_id} ناموفق: {type(_e).__name__}")
+        _ok, _est, _fit, _eff_mb = True, None, [], 0
+    if not _ok:
+        await callback.answer()
+        _label = QUALITY_LABELS.get(code) or html.escape(str(code))
+        if _eff_mb < _cap_mb:
+            _limit_txt = f"جای خالی فعلی سرور (فایل تا حدود <b>{_eff_mb} مگ</b> جا می‌شه)"
+        else:
+            _limit_txt = f"سقف مجاز (<b>{_cap_mb} مگ</b>)"
+        _txt = (
+            f"📦 کیفیت <b>{_label}</b> حدود <b>{_se.human_mb(_est)}</b> می‌شه که از {_limit_txt} "
+            f"بیشتره، برای همین دانلودش شروع نشد.\n\n"
+        )
+        _txt += (
+            "🎚 این کیفیت‌ها زیر سقف‌ان، یکی رو انتخاب کن:" if _fit
+            else "هیچ کیفیت ویدیویی‌ای از این لینک زیر سقف نیست."
+        )
+        try:
+            await callback.message.edit_text(_txt, reply_markup=_too_big_keyboard(job_id, _fit, _eff_mb * 1024 * 1024))
+        except Exception as _e:
+            logger.warning(f"نمایش پیام حجم زیاد برای job {job_id} ناموفق: {type(_e).__name__}")
+        logger.info(f"job {job_id}: کیفیت {code} (~{(_est or 0) >> 20}MB) > سقف {_cap_mb}MB، شروع نشد")
         return
 
     async with async_session_maker() as session:
@@ -4361,6 +4455,13 @@ async def main():
     # حالت سبک: تسک‌های Celery داخل همین پروسه (بدون worker/beat/Redis)
     from worker import lite as _lite
     _lite.install()
+    try:
+        from utils import lowmem as _lowmem
+
+        if _lowmem.start_watchdog():
+            _lowmem.log_mem("startup")
+    except Exception as e:
+        logger.warning(f"lowmem watchdog: {type(e).__name__}")
 
     global _bot_username
     if settings.USE_LOCAL_BOT_API_SERVER:
@@ -4389,6 +4490,14 @@ async def main():
     try:
         await init_db()
         logger.info("✅ دیتابیس آماده شد")
+        if _lite.enabled():
+            # دانلودهای نیمه‌کاره‌ی قبل از ری‌استارت: FAILED + خبر به کاربر (نه نوار پیشرفت گیرکرده)
+            try:
+                from worker.tasks import recover_interrupted_jobs
+
+                await recover_interrupted_jobs()
+            except Exception as e:
+                logger.warning(f"بازیابی جاب‌های نیمه‌کاره ناموفق: {type(e).__name__}")
     except Exception as e:
         logger.error(f"خطا در آماده‌سازی دیتابیس: {e}")
         return
@@ -4429,6 +4538,7 @@ async def main():
     try:
         from bot import selftest as _selftest
         _bg_tasks.append(asyncio.create_task(_selftest.run(bot, dp, _start_download_job)))
+        _bg_tasks.append(asyncio.create_task(_selftest.busy_loop()))
     except Exception as e:
         logger.warning(f"صف selftest شروع نشد: {type(e).__name__}")
 

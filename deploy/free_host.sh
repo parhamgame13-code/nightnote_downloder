@@ -83,11 +83,13 @@ free_hostless() {
     else
         export WARP_PROXY="${WARP_PROXY:-0}"
     fi
-    # رانتایم JS سبک برای yt-dlp (QuickJS، ۲ مگ)
-    if curl -fsSL --retry 3 -o "$B/bin/qjs" "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-linux-$(uname -m | sed 's/aarch64/aarch64/;s/x86_64/x86_64/')" && chmod +x "$B/bin/qjs"; then
-        printf '%s\n' "--js-runtimes quickjs:$B/bin/qjs" '--remote-components ejs:github' > "$B/home/.config/yt-dlp/config"
-        log "qjs-ok"
-    fi
+    # رانتایم JS یوتیوب: Node رسمی (run_all/utils/js_runtime نصب و کش player رو گرم می‌کنه).
+    # QuickJS نه: ~۲۵۰ مگ RAM سر هر چالش → OOM کانتینر ۵۱۲ مگی. کانفیگ qjs قدیمی پاک می‌شه.
+    rm -f "$B/home/.config/yt-dlp/config" "$B/bin/qjs"
+    export JS_RUNTIME_INSTALL="${JS_RUNTIME_INSTALL:-1}"
+    # کم‌حافظه/کم‌دیسک: ffmpeg تک‌ترد با سقف حافظه، سهمیه‌ی دیسک (df اینجا دروغ می‌گه)، exec تک‌پروسه
+    export LOWMEM="${LOWMEM:-1}" DISK_BUDGET_MB="${DISK_BUDGET_MB:-480}" DISK_BUDGET_ROOT="${DISK_BUDGET_ROOT:-$B}"
+    export RUN_ALL_EXEC_SINGLE="${RUN_ALL_EXEC_SINGLE:-1}"
     fetch_code "$B/app"
     cd "$B/app" || exit 1
     pip install --user -q -r requirements.txt || log "pip-failed"

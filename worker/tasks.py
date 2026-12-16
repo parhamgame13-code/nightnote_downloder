@@ -1070,7 +1070,13 @@ async def _run_ytdlp_with_progress(
     """
     max_bytes = _effective_max_size_mb(max_size_mb) * 1024 * 1024
     baseline = snapshot_file_sizes(watch_dir) if watch_dir else {}
-    too_large = {"hit": False}
+    too_large = {"hit": False, "disk": False, "mem": False}
+    # دیسک/RAM واقعی کانتینر (هاست رایگان): قبل از این‌که هاست کانتینر رو بکشه، خودمون
+    # دانلود رو با پیام فارسی متوقف می‌کنیم (نه نوار پیشرفتی که تا ابد گیر می‌مونه)
+    from utils.disk_guard import budget_from_settings, dir_bytes
+    from utils import lowmem as _lowmem
+    disk_budget = budget_from_settings(settings, job_dir=watch_dir) if watch_dir else None
+    mem_abort_mb = int(getattr(settings, "LOWMEM_ABORT_MB", 0) or 0) if _lowmem.is_low_memory() else 0
     full_cmd = [
         *cmd,
         *ytdlp_max_filesize_args(_effective_max_size_mb(max_size_mb)),
@@ -1140,6 +1146,21 @@ async def _run_ytdlp_with_progress(
         # نشون می‌دیم که هنوز در حال کاره - با آخرین درصدی که داشتیم.
         while True:
             await asyncio.sleep(1.0)
+            if disk_budget is not None and disk_budget.enabled and disk_budget.exceeded(dir_bytes(watch_dir)):
+                too_large["disk"] = True
+                logger.warning(
+                    f"دانلود متوقف شد: دیسک سرور پر می‌شد (سهمیه {settings.DISK_BUDGET_MB}MB، "
+                    f"حاشیه {settings.DISK_MARGIN_MB}MB)"
+                )
+                proc.kill()
+                return
+            if mem_abort_mb:
+                _hard = _lowmem.hard_available_mb()
+                if _hard is not None and _hard < mem_abort_mb:
+                    too_large["mem"] = True
+                    logger.warning(f"دانلود متوقف شد: RAM آزاد کانتینر {_hard}MB (< {mem_abort_mb}MB)")
+                    proc.kill()
+                    return
             if watch_dir and download_dir_exceeds(watch_dir, baseline, max_bytes):
                 too_large["hit"] = True
                 logger.warning(
@@ -1173,6 +1194,10 @@ async def _run_ytdlp_with_progress(
             await watchdog_task
 
     stderr_text = b"".join(stderr_chunks).decode(errors="ignore")
+    if too_large["disk"]:
+        return 1, stderr_text + "\nERROR: NN_DISK_BUDGET: not enough server disk for this file. Aborting."
+    if too_large["mem"]:
+        return 1, stderr_text + "\nERROR: NN_LOW_MEMORY: server memory exhausted. Aborting."
     if too_large["hit"]:
         return 1, (
             stderr_text
@@ -1502,6 +1527,14 @@ async def _download_hls_with_ffmpeg(
     return None
 
 
+def _ff_threads() -> list[str]:
+    """['-threads','1'] روی هاست کم‌حافظه: ffmpeg وگرنه به تعداد CPUهای *میزبان* (مثلاً ۱۲) ترد
+    دیکود می‌سازه؛ تامبنیل یه 1080p با ۱۲ ترد ~۱۲۰ مگ، با ۱ ترد ~۴۰ مگ (OOM کانتینر ۵۱۲ مگی)."""
+    from utils import lowmem
+
+    return lowmem.thread_args()
+
+
 def _generate_thumbnail(video_path: Path, temp_dir: Path) -> Optional[Path]:
     """
     ساخت تامبنیل (عکس پیش‌نمایش) از ویدیو با ffmpeg، تا تلگرام صفحه‌ی سیاه
@@ -1516,9 +1549,11 @@ def _generate_thumbnail(video_path: Path, temp_dir: Path) -> Optional[Path]:
                 [
                     'ffmpeg', '-y',
                     '-ss', seek_time,
+                    *_ff_threads(),
                     '-i', str(video_path),
                     '-vframes', '1',
                     '-vf', 'scale=320:-2',
+                    *_ff_threads(),
                     str(thumb_path),
                 ],
                 capture_output=True,
@@ -1584,11 +1619,12 @@ def _prepare_video_note(video_path: Path, temp_dir: Path) -> Optional[Path]:
         result = subprocess.run(
             [
                 'ffmpeg', '-y',
+                *_ff_threads(),
                 '-i', str(video_path),
                 '-t', '60',
                 '-vf', "crop='min(iw,ih)':'min(iw,ih)',scale=384:384",
                 '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
-                '-c:a', 'aac', '-b:a', '128k',
+                '-c:a', 'aac', '-b:a', '128k', *_ff_threads(),
                 '-movflags', '+faststart',
                 str(output_path),
             ],
@@ -2873,6 +2909,8 @@ def download_file(self, job_id: int, quality: str = "best"):
                             "1080p": "bv*[height<=1080]+ba/b[height<=1080]",
                             "720p": "bv*[height<=720]+ba/b[height<=720]",
                             "480p": "bv*[height<=480]+ba/b[height<=480]",
+                            "360p": "bv*[height<=360]+ba/b[height<=360]",
+                            "240p": "bv*[height<=240]+ba/b[height<=240]",
                             # پیام ویدیویی به‌هرحال به 384x384 ریسایز می‌شه، پس دانلود با
                             # کیفیت بالاتر لازم نیست و فقط دانلود رو کند می‌کنه
                             "video_note": "bv*[height<=720]+ba/b[height<=720]",
@@ -4614,6 +4652,56 @@ def poll_playlist_progress(playlist_job_id: int, playlist_batch_id: str, _tick: 
         poll_playlist_progress.apply_async(
             args=[playlist_job_id, playlist_batch_id, _tick + 1], countdown=8
         )
+
+
+INTERRUPTED_REASON = (
+    "🔄 سرور وسط کار ری‌استارت شد (به‌روزرسانی یا کمبود منابع) و این دانلود نیمه‌کاره موند. "
+    "دکمه‌ی «تلاش دوباره» رو بزن یا لینک رو دوباره بفرست."
+)
+
+
+async def recover_interrupted_jobs(max_age_hours: int = 24) -> int:
+    """بعد از ری‌استارت پروسه‌ی بات در LITE_MODE (دانلودها داخل همین پروسه‌ان) هیچ جابی
+    نمی‌تونه واقعاً در حال اجرا باشه؛ جاب‌های DETECTING/DOWNLOADING/UPLOADING (که با
+    اسنپ‌شات دیتابیس برگشتن) نیمه‌کاره‌ان: FAILED + پیام وضعیت گیرکرده پاک + پیام فارسی
+    با «تلاش دوباره» به کاربر. محتوای ۱۸+ تو پیام نمیاد (فقط متن عمومی)."""
+    from datetime import datetime, timedelta
+    from sqlalchemy import select
+    from db.models import DownloadJob
+
+    cutoff = datetime.utcnow() - timedelta(hours=max_age_hours)
+    async with async_session_maker() as session:
+        res = await session.execute(
+            select(DownloadJob).where(
+                DownloadJob.status.in_(
+                    (DownloadStatus.DETECTING, DownloadStatus.DOWNLOADING, DownloadStatus.UPLOADING)
+                ),
+                DownloadJob.created_at >= cutoff,
+            )
+        )
+        jobs = list(res.scalars().all())
+    n = 0
+    for job in jobs:
+        try:
+            async with async_session_maker() as session:
+                ok = await DownloadJobCRUD.update_status(
+                    session, job.id, DownloadStatus.FAILED, error_msg="interrupted: server restarted"
+                )
+            if not ok:
+                continue
+            n += 1
+            try:
+                # پیام وضعیت (نوار پیشرفت گیرکرده) - خود _delete_status_message چک لغو رو داره
+                if job.status_message_id:
+                    await bot.delete_message(job.chat_id, job.status_message_id)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"حذف پیام وضعیت گیرکرده‌ی job {job.id}: {type(e).__name__}")
+            await _notify_failure(job.chat_id, job.id, INTERRUPTED_REASON, message_id=job.message_id)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"بازیابی job {job.id} بعد از ری‌استارت ناموفق: {type(e).__name__}")
+    if n:
+        logger.info(f"{n} جاب نیمه‌کاره بعد از ری‌استارت FAILED شد و به کاربر خبر داده شد")
+    return n
 
 
 async def _fail_stale_jobs_async(older_than_minutes: int = 180) -> int:

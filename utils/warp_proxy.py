@@ -103,6 +103,8 @@ def ensure(data_dir: str | None = None) -> str | None:
         subprocess.Popen(
             [str(wp), "-s", "-c", str(conf)], cwd=base,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            # Go: GC تهاجمی‌تر تا رو هاست ۵۱۲ مگی RAM کمتری بگیره
+            env={**os.environ, "GOGC": os.environ.get("WARP_GOGC", "25"), "GOMEMLIMIT": os.environ.get("WARP_GOMEMLIMIT", "24MiB")},
         )
         deadline = time.time() + 25
         while time.time() < deadline:

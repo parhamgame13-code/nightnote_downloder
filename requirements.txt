@@ -3,6 +3,7 @@ aiogram==3.34.0  # پین‌شده - بات از style دکمه‌ها/Rich Mess
 
 # دانلود
 yt-dlp==2026.12.12
+yt-dlp-ejs==0.9.0  # حل‌کننده‌ی چالش JS یوتیوب (EJS) برای Node/Deno؛ بدون دانلود از گیت‌هاب سر هر اجرا
 # POT provider یوتیوب (پلاگین yt-dlp) - با سرویس bgutil-ytdlp-pot-provider (پورت 4416)
 # کار می‌کنه؛ آدرسش YTDLP_POT_PROVIDER_URL. بدون سرویس فقط هشدار می‌ده، خطا نه.
 bgutil-ytdlp-pot-provider==2.0.2

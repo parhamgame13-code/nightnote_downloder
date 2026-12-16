@@ -88,6 +88,18 @@ def classify_download_error(err: Union[Exception, str]) -> Optional[str]:
     low = re.sub(r"please report this issue.*$", "", low, flags=re.DOTALL)
     low = re.sub(r"confirm you are on the latest version.*$", "", low, flags=re.DOTALL)
 
+    # نگهبان‌های خودمون حین دانلود (worker/tasks._run_ytdlp_with_progress)
+    if "nn_disk_budget" in low:
+        return (
+            "💾 فضای دیسک سرور برای این فایل کافی نیست و دانلود متوقف شد. "
+            "کیفیت پایین‌تری رو امتحان کن (فایل کوچیک‌تر)."
+        )
+    if "nn_low_memory" in low:
+        return (
+            "🧠 حافظه‌ی سرور برای این دانلود کم اومد و دانلود متوقف شد (کانتینر سالم موند). "
+            "چند دقیقه‌ی دیگه یا با کیفیت پایین‌تر دوباره امتحان کن."
+        )
+
     # yt-dlp با --max-filesize: «File is larger than max-filesize ... Aborting»
     # و پیام‌های فارسیِ سقف حجم خودمون که به‌صورت متن برگشتن.
     if (

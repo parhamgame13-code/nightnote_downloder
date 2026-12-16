@@ -228,6 +228,16 @@ class Settings(BaseSettings):
     # تلگرام موقع seek پرش/کرش دارن؛ اگه re-encode تخمینی کمتر از این‌قدر ثانیه‌ی CPU باشه
     # با keyframe هر ۲ ثانیه دوباره encode می‌شن. 0 = خاموش (فقط remux تمیز بدون re-encode).
     VIDEO_REGOP_BUDGET_SECONDS: int = 150
+    # سقف کل دیسکی که بات می‌تونه پر کنه (مگ؛ 0 = خاموش). روی هاستی که df حجم واقعی رو
+    # نشون نمی‌ده (Hostless: df می‌گه ۲۰۰ گیگ آزاده ولی سهمیه‌ی کانتینر ~۵۱۲ مگه) df بی‌فایده‌ست:
+    # مصرف پوشه‌ی DISK_BUDGET_ROOT (پیش‌فرض والد TEMP_DIR) + حجم دانلود جاری نباید از
+    # «سقف منهای DISK_MARGIN_MB» رد بشه، وگرنه دانلود با پیام فارسی متوقف می‌شه.
+    DISK_BUDGET_MB: int = 0
+    DISK_BUDGET_ROOT: str = ""
+    DISK_MARGIN_MB: int = 40
+    # حالت کم‌حافظه: اگه حین دانلود RAM آزاد cgroup از این کمتر شد، yt-dlp کشته می‌شه
+    # (پیام فارسی) قبل از این‌که OOM کل کانتینر رو ری‌استارت کنه. 0 = خاموش
+    LOWMEM_ABORT_MB: int = 24
     
     @field_validator("DATABASE_URL", mode="after")
     @classmethod

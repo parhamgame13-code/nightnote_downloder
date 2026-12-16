@@ -222,8 +222,40 @@ def main() -> int:
     except Exception as e:
         print(f"[run_all] WARP ناموفق: {type(e).__name__}", flush=True)
 
+    # حالت کم‌حافظه (هاست رایگان ۵۱۲ مگ): ffmpeg لفافه‌دار (تک‌ترد + سقف حافظه) اول PATH
+    try:
+        from utils import lowmem as _lowmem
+
+        _shim = _lowmem.install_ffmpeg_shim(Path(os.environ.get("DATA_DIR") or "/tmp") / "lowmem-bin")
+        if _shim:
+            os.environ["PATH"] = _shim + os.pathsep + os.environ.get("PATH", "")
+        _lim = _lowmem.memory_limit_bytes()
+        print(f"[run_all] lowmem={_lowmem.is_low_memory()} limit={(_lim >> 20) if _lim else '-'}MB "
+              f"ffmpeg-shim={'on' if _shim else 'off'}", flush=True)
+    except Exception as e:
+        print(f"[run_all] lowmem ناموفق: {type(e).__name__}: {e}", flush=True)
+
+    # رانتایم JS برای yt-dlp (چالش n/sig یوتیوب): deno/node/bun موجود، یا نصب Node
+    # (JS_RUNTIME_INSTALL=1) + گرم کردن کش player تا اولین دانلود سبک باشه
+    try:
+        from utils import js_runtime as _jsr
+
+        print(f"[run_all] JS runtime: {_jsr.ensure_for_launcher(os.environ.get('DATA_DIR'))}", flush=True)
+    except Exception as e:
+        print(f"[run_all] JS runtime ناموفق: {type(e).__name__}: {e}", flush=True)
+
     run_logs_dir = _writable_logs_dir()
     processes = _build_process_list()
+    # تک پروسه (LITE_MODE روی هاست رایگان) و بدون فایل لاگ/گاورنر: به‌جای نگه‌داشتن یه پروسه‌ی
+    # ناظر (~۴۰ مگ RAM) مستقیم exec می‌کنیم؛ Local Bot API/WARP مستقل می‌مونن و بار بعد reuse می‌شن
+    if (
+        len(processes) == 1 and run_logs_dir is None and _flag("RUN_ALL_EXEC_SINGLE", False)
+        and not _flag("CPU_GOV_ENABLED", False)
+    ):
+        name, cmd = processes[0]
+        print(f"[run_all] exec {name}: {' '.join(cmd)}", flush=True)
+        os.chdir(ROOT)
+        os.execv(cmd[0], cmd)
     if not processes:
         print("[run_all] هیچ پردازشی برای اجرا انتخاب نشده (همه‌ی RUN_* خاموشن).")
         return 0

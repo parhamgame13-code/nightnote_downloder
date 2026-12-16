@@ -235,3 +235,43 @@ async def run(bot, dp, start_job) -> None:
         except Exception as e:
             logger.warning(f"[selftest] حلقه: {type(e).__name__}: {e}")
             await asyncio.sleep(10)
+
+
+BUSY_KEY = "nn:busy"
+
+
+async def busy_loop(interval: float = 10.0) -> None:
+    """تعداد دانلودهای در حال اجرا رو هر ۱۰ ثانیه تو Redis ابری (nn:busy، TTL ۳۰ ثانیه)
+    می‌ذاره تا اسکریپت دیپلوی قبل از ری‌استارت صبر کنه تا کار کاربرها تموم شه (drain).
+    هیچ لینک/عنوانی ذخیره نمی‌شه، فقط یه عدد."""
+    url = _url()
+    if not url or os.environ.get("BUSY_PUBLISH", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    import redis.asyncio as aioredis
+    from sqlalchemy import func, select
+
+    from db.models import DownloadJob, DownloadStatus
+    from db.session import async_session_maker
+
+    kw = {"decode_responses": True, "socket_timeout": 20, "socket_connect_timeout": 15}
+    if url.startswith("rediss://"):
+        kw["ssl_cert_reqs"] = None
+    r = aioredis.from_url(url, **kw)
+    last = None
+    while True:
+        try:
+            async with async_session_maker() as s:
+                n = (await s.execute(
+                    select(func.count()).select_from(DownloadJob).where(DownloadJob.status.in_(
+                        (DownloadStatus.DETECTING, DownloadStatus.DOWNLOADING, DownloadStatus.UPLOADING)
+                    ))
+                )).scalar() or 0
+            # فقط وقتی کاری هست یا تازه تموم شده بنویس (فرمان‌های Upstash رایگان محدوده)
+            if n or last:
+                await r.set(BUSY_KEY, str(n), ex=int(interval * 3))
+            last = n
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug(f"[busy] {type(e).__name__}")
+        await asyncio.sleep(interval)

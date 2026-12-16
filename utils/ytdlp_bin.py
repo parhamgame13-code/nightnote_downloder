@@ -12,7 +12,11 @@ import shutil
 import sys
 from pathlib import Path
 
-_DIRECT: list[str] = ["yt-dlp"] if shutil.which("yt-dlp") else [sys.executable, "-m", "yt_dlp"]
+_BOOT = Path(__file__).resolve().parent / "ytdlp_boot.py"
+_DIRECT: list[str] = (
+    [sys.executable, str(_BOOT)] if _BOOT.exists()
+    else (["yt-dlp"] if shutil.which("yt-dlp") else [sys.executable, "-m", "yt_dlp"])
+)
 _WRAP = str(Path(__file__).resolve().parent / "ytdlp_wrap.py")
 
 if os.environ.get("YTDLP_WRAP", "1").strip().lower() in ("0", "false", "no", "off"):

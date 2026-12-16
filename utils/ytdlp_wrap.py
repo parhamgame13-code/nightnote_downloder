@@ -27,8 +27,55 @@ _YT_HINTS = ("youtube.com", "youtu.be", "ytsearch", "youtube-nocookie.com")
 _CLIENTS = "youtube:player_client=tv,android_vr,mweb,web_safari"
 
 
+_BOOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ytdlp_boot.py")
+
+
 def base_cmd() -> list[str]:
+    # ytdlp_boot = خود yt-dlp + کش player پیش‌پردازش‌شده‌ی EJS (RAM حل چالش JS: ~۲۲۰ → ~۵۶ مگ)
+    if os.path.exists(_BOOT):
+        return [sys.executable, _BOOT]
     return ["yt-dlp"] if shutil.which("yt-dlp") else [sys.executable, "-m", "yt_dlp"]
+
+
+def runtime_args(args: list[str]) -> list[str]:
+    """--js-runtimes از YTDLP_JS_RUNTIMES (utils/js_runtime) اگه caller خودش نداده."""
+    rt = (os.environ.get("YTDLP_JS_RUNTIMES") or "").strip()
+    if not rt or any(a.startswith("--js-runtimes") for a in args):
+        return []
+    out = ["--js-runtimes", rt]
+    try:
+        import importlib.util
+
+        if importlib.util.find_spec("yt_dlp_ejs") is None and not any(
+            a.startswith("--remote-components") for a in args
+        ):
+            out += ["--remote-components", "ejs:github"]
+    except Exception:
+        pass
+    return out
+
+
+def child_env() -> dict:
+    """NODE_OPTIONS با سقف heap بر اساس RAM آزاد کانتینر (حالت کم‌حافظه): اگه حل چالش JS
+    جا نشه، خود Node با «heap out of memory» خطا می‌ده نه این‌که کل کانتینر OOM بشه."""
+    env = dict(os.environ)
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from utils import lowmem
+
+        heap = lowmem.node_heap_mb()
+    except Exception:
+        heap = None
+    finally:
+        try:
+            sys.path.pop(0)
+        except Exception:
+            pass
+    if heap:
+        opts = env.get("NODE_OPTIONS", "")
+        if "--max-old-space-size" not in opts:
+            env["NODE_OPTIONS"] = (opts + f" --max-old-space-size={heap} --max-semi-space-size=1").strip()
+    return env
 
 
 def is_youtube_target(args: list[str]) -> bool:
@@ -49,11 +96,12 @@ def variants(args: list[str], proxy: str | None) -> list[list[str]]:
         return out
     has_client = any("player_client" in a for a in args)
     has_proxy = "--proxy" in args
-    if not has_client:
-        out.append(["--extractor-args", _CLIENTS])
+    # اول از پشت WARP (IP دیگه = شانس بیشتر از عوض کردن کلاینت روی همون IP سوخته)
     if proxy and not has_proxy:
         out.append(["--proxy", proxy])
-        if not has_client:
+    if not has_client:
+        out.append(["--extractor-args", _CLIENTS])
+        if proxy and not has_proxy:
             out.append(["--proxy", proxy, "--extractor-args", _CLIENTS])
     return out
 
@@ -70,6 +118,8 @@ def _pdeathsig():
 def run(args: list[str]) -> int:
     proxy = (os.environ.get("YT_FALLBACK_PROXY") or "").strip() or None
     tries = variants(args, proxy)
+    rt_extra = runtime_args(args) if is_youtube_target(args) else []
+    env = child_env() if rt_extra else None
     rc = 1
     child: dict = {}
 
@@ -90,8 +140,8 @@ def run(args: list[str]) -> int:
     for i, extra in enumerate(tries):
         # آرگومان‌های اضافه قبل از آرگومان‌های اصلی؛ yt-dlp ترتیب گزینه‌ها رو مهم نمی‌دونه
         # ولی برای --extractor-args تکراری آخری برنده‌ست، پس آرگومان اصلی caller ارجحه
-        cmd = base_cmd() + extra + args
-        p = subprocess.Popen(cmd, stdout=None, stderr=subprocess.PIPE, preexec_fn=_pdeathsig)
+        cmd = base_cmd() + rt_extra + extra + args
+        p = subprocess.Popen(cmd, stdout=None, stderr=subprocess.PIPE, preexec_fn=_pdeathsig, env=env)
         child["p"] = p
         tail: list[str] = []
         assert p.stderr is not None
@@ -108,7 +158,10 @@ def run(args: list[str]) -> int:
         if rc == 0 or i == len(tries) - 1 or not is_bot_check("".join(tail)):
             return rc
         try:
-            sys.stderr.write(f"[ytdlp-wrap] youtube bot-check; retry {i + 2}/{len(tries)}\n")
+            nxt = " ".join(tries[i + 1])
+            via = "WARP" if "--proxy" in nxt else "direct"
+            sys.stderr.write(f"[ytdlp-wrap] youtube bot-check; retry {i + 2}/{len(tries)} via {via}"
+                             f"{' + other clients' if 'player_client' in nxt else ''}\n")
             sys.stderr.flush()
         except Exception:
             pass

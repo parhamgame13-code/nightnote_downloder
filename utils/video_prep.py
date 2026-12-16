@@ -26,6 +26,16 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+
+def _thr() -> list[str]:
+    """['-threads','1'] تو حالت کم‌حافظه (utils/lowmem)؛ ffmpeg وگرنه به تعداد CPUهای میزبان ترد می‌سازه."""
+    try:
+        from utils import lowmem
+
+        return lowmem.thread_args()
+    except Exception:  # noqa: BLE001
+        return []
+
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".3gp", ".ts", ".flv", ".wmv", ".mpg", ".mpeg")
 _MP4_FAMILY = ("mov", "mp4", "m4a", "3gp", "3g2", "mj2")
 _VIDEO_FORMATS = _MP4_FAMILY + ("matroska", "webm", "avi", "mpegts", "flv", "asf", "mpeg")
@@ -287,6 +297,13 @@ REGOP_TARGET_GOP_SECONDS = 2
 REGOP_COST_PER_SECOND_1080P = 2.2   # ثانیه‌ی CPU به ازای هر ثانیه ویدیوی 1080p (superfast، مستر)
 
 
+def regop_memory_mb(info: "VideoInfo") -> int:
+    """RAM تخمینی re-encode تک‌ترد (x264 superfast): اندازه‌گیری 1080p≈۱۸۰ مگ، 4K≈۶۱۰ مگ."""
+    if not info or not info.width or not info.height:
+        return 400
+    return int(40 + 145 * (info.width * info.height) / (1920 * 1080))
+
+
 def regop_cost_estimate(info: "VideoInfo") -> Optional[float]:
     if not info or not info.duration or not info.width or not info.height:
         return None
@@ -296,9 +313,9 @@ def regop_cost_estimate(info: "VideoInfo") -> Optional[float]:
 def _ffmpeg_regop(src: Path, dst: Path, fps_hint: Optional[float], timeout: int) -> bool:
     g = int(round((fps_hint or 30) * REGOP_TARGET_GOP_SECONDS)) or 60
     cmd = [
-        "ffmpeg", "-y", "-v", "error", "-i", str(src),
+        "ffmpeg", "-y", "-v", "error", *_thr(), "-i", str(src),
         "-map", "0:v:0", "-map", "0:a?",
-        "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-pix_fmt", "yuv420p", *_thr(),
         "-g", str(g), "-keyint_min", str(max(1, g // 2)), "-sc_threshold", "40",
         "-c:a", "copy", "-avoid_negative_ts", "make_zero",
         "-movflags", "+faststart", "-f", "mp4", str(dst),
@@ -443,7 +460,17 @@ def prepare_for_telegram(path, content_type: Optional[str] = None, regop_budget:
             keyint = t.max_keyframe_interval if t else None
         if regop_budget > 0 and path.suffix.lower() == ".mp4" and keyint and keyint > REGOP_MAX_KEYINT:
             cost = regop_cost_estimate(info)
-            if cost is not None and cost <= regop_budget:
+            need_mb = regop_memory_mb(info)
+            try:
+                from utils import lowmem
+
+                mem_ok = lowmem.can_afford(need_mb)
+            except Exception:  # noqa: BLE001
+                mem_ok = True
+            if not mem_ok:
+                # re-encode جا نمی‌شه: فایل همون‌طور (remux + stss) می‌ره، کانتینر OOM نمی‌شه
+                logger.info(f"long GOP ({keyint:.1f}s) left as-is: re-encode needs ~{need_mb}MB RAM, not available")
+            elif cost is not None and cost <= regop_budget:
                 tmp = path.with_name(path.stem + ".gop.tmp.mp4")
                 if _ffmpeg_regop(path, tmp, _fps(path), timeout=int(regop_budget * 3) + 60):
                     path.unlink(missing_ok=True)
@@ -468,8 +495,8 @@ def make_thumbnail(video_path, out_path, duration: Optional[int] = None) -> Opti
     for ss in seeks:
         try:
             r = subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-ss", ss, "-i", str(video_path), "-frames:v", "1",
-                 "-vf", "scale=320:-2", str(out_path)],
+                ["ffmpeg", "-y", "-v", "error", "-ss", ss, *_thr(), "-i", str(video_path), "-frames:v", "1",
+                 "-vf", "scale=320:-2", *_thr(), str(out_path)],
                 capture_output=True, timeout=60,
             )
             if r.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
