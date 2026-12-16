@@ -3070,6 +3070,9 @@ async def handle_message(message: types.Message):
                 from utils import size_estimate as _se
 
                 _se.remember(job.id, metadata.raw_data)
+                from utils import yt_info_cache as _yic
+
+                _yic.remember(job.id, text, metadata.raw_data)
             except Exception as _e:
                 logger.warning(f"تخمین حجم برای job {job.id} ناموفق: {type(_e).__name__}")
 
@@ -3528,6 +3531,45 @@ async def _claim_retry(session, job_id: int, callback: CallbackQuery) -> bool:
     )
 
 
+async def _size_gate(job_id: int, code: str):
+    """چک حجم کیفیت انتخابی قبل از دانلود. None یعنی جا می‌شه/نامعلومه (شروع کن)؛
+    وگرنه (متن فارسی، کیبورد کیفیت‌های زیر سقف)."""
+    from db.session import async_session_maker
+    try:
+        from utils import size_estimate as _se
+        from db.crud import BotConfigCRUD
+
+        from utils.disk_guard import budget_from_settings
+
+        async with async_session_maker() as session:
+            _cap_mb = await BotConfigCRUD.get_int(session, "max_file_size_mb", settings.MAX_FILE_SIZE_MB)
+        _room = None
+        if _se.hints(job_id) and int(getattr(settings, "DISK_BUDGET_MB", 0) or 0) > 0:
+            _room = await asyncio.to_thread(lambda: budget_from_settings(settings).room_bytes())
+        _ok, _est, _fit = _se.check(job_id, code, _cap_mb, _room)
+        _eff_mb = _se.effective_cap_bytes(_cap_mb, _room) >> 20
+    except Exception as _e:
+        logger.warning(f"چک حجم قبل از دانلود job {job_id} ناموفق: {type(_e).__name__}")
+        return None
+    if _ok:
+        return None
+    _label = QUALITY_LABELS.get(code) or html.escape(str(code))
+    if _eff_mb < _cap_mb:
+        _limit_txt = f"جای خالی فعلی سرور (فایل تا حدود <b>{_eff_mb} مگ</b> جا می‌شه)"
+    else:
+        _limit_txt = f"سقف مجاز (<b>{_cap_mb} مگ</b>)"
+    _txt = (
+        f"📦 کیفیت <b>{_label}</b> حدود <b>{_se.human_mb(_est)}</b> می‌شه که از {_limit_txt} "
+        f"بیشتره، برای همین دانلودش شروع نشد.\n\n"
+    )
+    _txt += (
+        "🎚 این کیفیت‌ها زیر سقف‌ان، یکی رو انتخاب کن:" if _fit
+        else "هیچ کیفیت ویدیویی‌ای از این لینک زیر سقف نیست."
+    )
+    logger.info(f"job {job_id}: کیفیت {code} (~{(_est or 0) >> 20}MB) > سقف {_cap_mb}MB، شروع نشد")
+    return _txt, _too_big_keyboard(job_id, _fit, _eff_mb * 1024 * 1024)
+
+
 @dp.callback_query(F.data.startswith("quality:"))
 async def quality_callback(callback: CallbackQuery):
     from db.session import async_session_maker
@@ -3548,43 +3590,15 @@ async def quality_callback(callback: CallbackQuery):
         return
 
     # چک حجم قبل از شروع: اگه کیفیت انتخابی (تخمین از --dump-json) از سقف بزرگ‌تره، اصلاً
-    # شروع نکن (قبلاً تا وسط دانلود ۳ گیگی می‌رفت و کانتینر رو می‌کشت) و کیفیت‌های مناسب رو نشون بده
-    try:
-        from utils import size_estimate as _se
-        from db.crud import BotConfigCRUD
-
-        from utils.disk_guard import budget_from_settings
-
-        async with async_session_maker() as session:
-            _cap_mb = await BotConfigCRUD.get_int(session, "max_file_size_mb", settings.MAX_FILE_SIZE_MB)
-        _room = None
-        if _se.hints(job_id) and int(getattr(settings, "DISK_BUDGET_MB", 0) or 0) > 0:
-            _room = await asyncio.to_thread(lambda: budget_from_settings(settings).room_bytes())
-        _ok, _est, _fit = _se.check(job_id, code, _cap_mb, _room)
-        _eff_mb = _se.effective_cap_bytes(_cap_mb, _room) >> 20
-    except Exception as _e:
-        logger.warning(f"چک حجم قبل از دانلود job {job_id} ناموفق: {type(_e).__name__}")
-        _ok, _est, _fit, _eff_mb = True, None, [], 0
-    if not _ok:
+    # شروع نکن و کیفیت‌های مناسب رو نشون بده (همین تابع تو selftest هم صدا زده می‌شه)
+    _gate = await _size_gate(job_id, code)
+    if _gate is not None:
         await callback.answer()
-        _label = QUALITY_LABELS.get(code) or html.escape(str(code))
-        if _eff_mb < _cap_mb:
-            _limit_txt = f"جای خالی فعلی سرور (فایل تا حدود <b>{_eff_mb} مگ</b> جا می‌شه)"
-        else:
-            _limit_txt = f"سقف مجاز (<b>{_cap_mb} مگ</b>)"
-        _txt = (
-            f"📦 کیفیت <b>{_label}</b> حدود <b>{_se.human_mb(_est)}</b> می‌شه که از {_limit_txt} "
-            f"بیشتره، برای همین دانلودش شروع نشد.\n\n"
-        )
-        _txt += (
-            "🎚 این کیفیت‌ها زیر سقف‌ان، یکی رو انتخاب کن:" if _fit
-            else "هیچ کیفیت ویدیویی‌ای از این لینک زیر سقف نیست."
-        )
+        _txt, _kb = _gate
         try:
-            await callback.message.edit_text(_txt, reply_markup=_too_big_keyboard(job_id, _fit, _eff_mb * 1024 * 1024))
+            await callback.message.edit_text(_txt, reply_markup=_kb)
         except Exception as _e:
             logger.warning(f"نمایش پیام حجم زیاد برای job {job_id} ناموفق: {type(_e).__name__}")
-        logger.info(f"job {job_id}: کیفیت {code} (~{(_est or 0) >> 20}MB) > سقف {_cap_mb}MB، شروع نشد")
         return
 
     async with async_session_maker() as session:
@@ -4537,7 +4551,7 @@ async def main():
         logger.warning(f"اسنپ‌شات دیتابیس شروع نشد: {type(e).__name__}")
     try:
         from bot import selftest as _selftest
-        _bg_tasks.append(asyncio.create_task(_selftest.run(bot, dp, _start_download_job)))
+        _bg_tasks.append(asyncio.create_task(_selftest.run(bot, dp, _start_download_job, _size_gate)))
         _bg_tasks.append(asyncio.create_task(_selftest.busy_loop()))
     except Exception as e:
         logger.warning(f"صف selftest شروع نشد: {type(e).__name__}")

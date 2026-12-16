@@ -108,7 +108,7 @@ async def _final_status(job_id: int, timeout: float = 900) -> str:
     return f"timeout({status})"
 
 
-async def _run_one(bot, dp, payload: dict, start_job) -> dict:
+async def _run_one(bot, dp, payload: dict, start_job, size_gate=None) -> dict:
     from aiogram import types
     from bot.config import settings
     from db.session import async_session_maker
@@ -160,6 +160,26 @@ async def _run_one(bot, dp, payload: dict, start_job) -> dict:
     if adult:
         probe["before_press"] = _disk_probe(job.id)
         probe["db_before_press"] = await _db_privacy_probe(job.id)
+    if job.status == DownloadStatus.PENDING and size_gate is not None:
+        # همون چکِ حجمِ دکمه‌ی کیفیت (quality_callback): کیفیت بزرگ‌تر از سقف اصلاً شروع نمی‌شه
+        gate = await size_gate(job.id, quality)
+        if gate is not None:
+            txt, kb = gate
+            shown = False
+            try:
+                await bot.edit_message_text(txt, chat_id=chat_id, message_id=job.status_message_id,
+                                            reply_markup=kb, parse_mode="HTML")
+                shown = True
+            except Exception as e:
+                logger.warning(f"[selftest] نمایش پیام حجم زیاد: {type(e).__name__}")
+            fitting = [b.callback_data.rsplit(":", 1)[-1] for row in kb.inline_keyboard for b in row
+                       if (b.callback_data or "").startswith("quality:")]
+            if purge:
+                await _safe_delete(bot, chat_id, head.message_id)
+                _PURGE.discard(job.id)
+            return {"ok": True, "job_id": job.id, "status": "refused_too_big", "shown": shown,
+                    "fitting": fitting, "site": job.detected_site,
+                    "text": "" if adult else txt[:300]}
     if job.status == DownloadStatus.PENDING:
         await start_job(chat_id, job.status_message_id, job.id, quality, False)
     final = await _final_status(job.id)
@@ -198,7 +218,7 @@ async def _safe_delete(bot, chat_id: int, message_id: int) -> None:
         pass
 
 
-async def run(bot, dp, start_job) -> None:
+async def run(bot, dp, start_job, size_gate=None) -> None:
     if not _enabled():
         return
     url = _url()
@@ -223,7 +243,7 @@ async def run(bot, dp, start_job) -> None:
                 continue
             tid = str(payload.get("id") or int(time.time()))
             try:
-                result = await _run_one(bot, dp, payload, start_job)
+                result = await _run_one(bot, dp, payload, start_job, size_gate)
             except Exception as e:
                 logger.exception("[selftest] خطا")
                 result = {"ok": False, "error": f"{type(e).__name__}: {e}"[:500]}

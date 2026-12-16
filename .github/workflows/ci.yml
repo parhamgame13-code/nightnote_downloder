@@ -12,6 +12,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -25,10 +26,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
-          pip install ruff
+          pip install ruff pytest-timeout
 
       - name: تست‌ها (pytest)
-        run: pytest tests/ -v
+        # هر تست حداکثر ۱۲۰ ثانیه: تست گیرکرده اسم خودش رو با traceback نشون می‌ده نه این‌که CI ساعت‌ها بمونه
+        run: pytest tests/ -v --timeout=120 -o faulthandler_timeout=110
 
       - name: لینت (ruff)
         run: ruff check .

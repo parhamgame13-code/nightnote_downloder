@@ -3066,6 +3066,41 @@ def download_file(self, job_id: int, quality: str = "best"):
                             if result.returncode == 0:
                                 break
 
+                    # بات‌چک یوتیوب موقع دانلود (هر ۴ تلاش لفافه رد شد) در حالی که چند ثانیه
+                    # قبل متادیتا گرفته شده: از همون --dump-json (لینک‌های googlevideo معتبر)
+                    # با --load-info-json دانلود کن، بدون درخواست دوباره به player یوتیوب
+                    if (
+                        result.returncode != 0
+                        and _is_youtube_url(job.url)
+                        and not is_adult_url(job.url)
+                        and "not a bot" in (result.stderr or "").replace("’", "'")
+                    ):
+                        from utils import yt_info_cache as _yic
+
+                        _info_path = _yic.write_for(job_id, temp_dir)
+                        if _info_path:
+                            _tries = [[]]
+                            _px = (os.environ.get("YT_FALLBACK_PROXY") or "").strip()
+                            if _px and "--proxy" not in cmd:
+                                _tries.append(["--proxy", _px])
+                            for _extra in _tries:
+                                logger.warning(
+                                    f"job {job_id}: بات‌چک یوتیوب؛ دانلود از info-json متادیتا"
+                                    f"{' از پشت WARP' if _extra else ''}"
+                                )
+                                retry_cmd = _yic.load_info_cmd(cmd[:-1] + _extra + [cmd[-1]], _info_path)
+                                returncode, stderr_text = await _run_ytdlp_with_progress(
+                                    retry_cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details,
+                                    max_size_mb=max_size_mb, watch_dir=temp_dir
+                                )
+                                result = type("_Result", (), {"returncode": returncode, "stderr": stderr_text})()
+                                if returncode == 0:
+                                    break
+                            try:
+                                os.remove(_info_path)
+                            except OSError:
+                                pass
+
                     if result.returncode != 0:
                         tiktok_fallback_ok = False
                         tiktok_fallback_detail = None

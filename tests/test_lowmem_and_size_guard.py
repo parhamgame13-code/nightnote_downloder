@@ -226,8 +226,24 @@ def test_quality_callback_has_precheck_before_claim():
     src = (ROOT / "bot" / "main.py").read_text()
     i = src.index("async def quality_callback")
     body = src[i:i + 9000]
-    assert body.index("_se.check(") < body.index("claim_for_processing")
-    assert "_too_big_keyboard" in body
+    assert body.index("_size_gate(") < body.index("claim_for_processing")
+    g = src.index("async def _size_gate")
+    gate = src[g:i]
+    assert "_se.check(" in gate and "_too_big_keyboard" in gate
+
+
+def test_selftest_uses_size_gate():
+    src = (ROOT / "bot" / "main.py").read_text()
+    assert "_selftest.run(bot, dp, _start_download_job, _size_gate)" in src
+    st = (ROOT / "bot" / "selftest.py").read_text()
+    assert st.index("await size_gate(") < st.index("await start_job(")
+    assert "refused_too_big" in st
+
+
+def test_mirror_redis_has_timeouts_and_reset():
+    src = (ROOT / "worker" / "vault_jobs.py").read_text()
+    g = src[src.index("async def _mirror_r"):src.index("def _reset_mirror_r")]
+    assert "socket_timeout" in g and "health_check_interval" in g and "retry_on_error" in g
 
 
 # ------------------------------------------------------------------ mid-download guards
@@ -386,3 +402,29 @@ def test_size_check_respects_disk_room():
     ok, est, fit = se.check(4343, "480p", 200, room_bytes=250 << 20)
     assert ok is False and fit == ["240p"]
     assert se.effective_cap_bytes(200, None) == 200 << 20
+
+
+# ------------------------------------------------------------------ youtube info-json fallback
+def test_yt_info_cache(tmp_path):
+    from utils import yt_info_cache as yic
+
+    info = {"id": "x", "formats": [{"format_id": "18", "url": "https://rr.googlevideo.com/x"}]}
+    assert yic.remember(501, "https://www.youtube.com/watch?v=x", info) is True
+    assert yic.remember(502, "https://example.com/v.mp4", info) is False        # فقط یوتیوب
+    assert yic.remember(503, "https://www.youtube.com/watch?v=y", {"id": "y"}) is False  # بدون formats
+    p = yic.write_for(501, tmp_path)
+    assert p and (tmp_path / ".yt-info.json").exists()
+    cmd = ["yt-dlp", "-f", "best", "-o", "o.%(ext)s", "https://www.youtube.com/watch?v=x"]
+    assert yic.load_info_cmd(cmd, p) == ["yt-dlp", "-f", "best", "-o", "o.%(ext)s", "--load-info-json", p]
+    for i in range(10):
+        yic.remember(600 + i, "https://youtu.be/z", info)
+    assert not yic.has(501) and len(yic._STORE) <= yic._MAX
+    yic.forget(609)
+    assert not yic.has(609)
+
+
+def test_download_has_info_json_fallback():
+    src = (ROOT / "worker" / "tasks.py").read_text()
+    i = src.index("_yic.write_for(job_id, temp_dir)")
+    assert src.rfind("not is_adult_url(job.url)", 0, i) > src.rfind("if (", 0, i)
+    assert "os.remove(_info_path)" in src[i:i + 2500]

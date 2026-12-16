@@ -721,8 +721,24 @@ async def _mirror_r():
         url = _env("VAULT_REDIS_URL") or settings.REDIS_URL
         if not url or "localhost" in url or "127.0.0.1" in url:
             return None
-        _mirror_redis = aioredis.from_url(url, decode_responses=True)
+        from redis.asyncio.retry import Retry
+        from redis.backoff import ExponentialBackoff
+        from redis.exceptions import ConnectionError as _RCE, TimeoutError as _RTE
+        # Upstash اتصال بیکار رو می‌بنده: بدون timeout/health-check اولین آینه بعد از
+        # چند دقیقه بیکاری یا گیر می‌کرد یا ConnectionError می‌داد و پست انبار گم می‌شد
+        kw = dict(decode_responses=True, socket_timeout=20, socket_connect_timeout=15,
+                  socket_keepalive=True, health_check_interval=25,
+                  retry=Retry(ExponentialBackoff(cap=4, base=0.5), 3), retry_on_error=[_RCE, _RTE])
+        ka = _keepalive_opts()
+        if ka:
+            kw["socket_keepalive_options"] = ka
+        _mirror_redis = aioredis.from_url(url, **kw)
     return _mirror_redis
+
+
+def _reset_mirror_r() -> None:
+    global _mirror_redis
+    _mirror_redis = None
 
 
 VPOST_KEY = "vault:post"  # hash: «u:<file_unique_id>» / «k:<خواننده|عنوان>» → message_id پست انبار
@@ -833,8 +849,14 @@ async def _vault_chat(r) -> str:
         if hit and time.time() - hit[0] < 300:
             vault = hit[1]
         else:
-            vault = await r.get("vault:chat_id") or ""
-            _mirror_cfg["chat"] = (time.time(), vault)
+            try:
+                vault = await r.get("vault:chat_id") or ""
+                _mirror_cfg["chat"] = (time.time(), vault)
+            except Exception:
+                _reset_mirror_r()
+                if not hit:
+                    raise
+                vault = hit[1]  # مقدار قبلی (کانال انبار عوض نمی‌شه)
     return vault or ""
 
 
@@ -908,8 +930,16 @@ async def mirror_media(bot, message, info: Optional[dict] = None) -> bool:
             legacy.append(nk)
         await enrich_user(bot, info)
         cid = int(vault)
+        posted = []
         if r is not None:
-            posted = await r.hmget(VPOST_KEY, keys)
+            try:
+                posted = await r.hmget(VPOST_KEY, keys)
+            except Exception as e:
+                # Redis در دسترس نیست: پست انبار گم نشه (فقط تشخیص تکراری از دست می‌ره)
+                logger.warning(f"[vault] Redis برای تشخیص تکراری در دسترس نبود: {type(e).__name__}")
+                _reset_mirror_r()
+                r = None
+        if r is not None:
             post_id = next((p for p in posted if p), None)
             if post_id:
                 await bot.send_message(
@@ -942,12 +972,18 @@ async def mirror_media(bot, message, info: Optional[dict] = None) -> bool:
         else:
             sent = await bot.send_document(cid, media.file_id, **kw)
         if r is not None and sent is not None:
-            await r.hset(VPOST_KEY, mapping={k: str(sent.message_id) for k in keys})
-            if kind == "audio":
-                await r.sadd(MIRROR_SET, *legacy)
+            try:
+                await r.hset(VPOST_KEY, mapping={k: str(sent.message_id) for k in keys})
+                if kind == "audio":
+                    await r.sadd(MIRROR_SET, *legacy)
+            except Exception as e:
+                logger.warning(f"[vault] ثبت پست {sent.message_id} تو Redis ناموفق: {type(e).__name__}")
+                _reset_mirror_r()
         logger.info(f"[vault] {kind} به انبار رفت (پست {getattr(sent, 'message_id', '?')})")
         return True
     except Exception as e:
+        if type(e).__name__ in ("ConnectionError", "TimeoutError"):
+            _reset_mirror_r()
         logger.warning(f"[vault] آینه ناموفق: {type(e).__name__}: {str(e)[:150]}")
         return False
 
