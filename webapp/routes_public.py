@@ -600,6 +600,25 @@ async def serve_download(
     if job and job.direct_link_expires_at and job.direct_link_expires_at < datetime.utcnow():
         raise HTTPException(status_code=410, detail="این لینک منقضی شده است.")
 
+    if job and is_adult_url(job.url):
+        # ۱۸+: لینک یک‌بار مصرف - همین درخواست فایل رو از دیسک برمی‌داره
+        from utils.adult_privacy import consume_one_shot, iter_and_close
+
+        f, size = consume_one_shot(file_path)
+        try:
+            await DownloadJobCRUD.clear_direct_link(session, job.id)
+        except Exception as e:
+            logger.warning(f"پاک‌کردن رکورد لینک یک‌بار مصرف {mask_token(token)} ناموفق بود: {e}")
+        return StreamingResponse(
+            iter_and_close(f),
+            media_type=mimetypes.guess_type(str(file_path))[0] or "application/octet-stream",
+            headers={
+                "Content-Disposition": content_disposition("attachment", filename),
+                "Content-Length": str(size),
+                "Cache-Control": "no-store",
+            },
+        )
+
     range_header = request.headers.get("Range", "")
     is_fresh_request = not range_header or range_header.strip().startswith("bytes=0-")
     if is_fresh_request:

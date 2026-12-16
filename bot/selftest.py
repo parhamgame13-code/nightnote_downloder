@@ -24,6 +24,61 @@ from loguru import logger
 
 QUEUE = "nn:selftest"
 
+# jobهایی که بعد از ارسال، پیام فایلشون فوراً از چت پاک می‌شه (payload «purge»،
+# و همیشه برای ۱۸+) - worker/tasks.send_to_telegram چکش می‌کنه
+_PURGE: set[int] = set()
+
+
+def should_purge(job_id: int) -> bool:
+    return int(job_id) in _PURGE
+
+
+def _disk_probe(job_id: int) -> dict:
+    """ردپای فایل‌های job روی دیسک/RAM: پوشه‌ی job، کل فایل‌های TEMP_DIR،
+    /dev/shm/nn-adult و پوشه‌ی لینک مستقیم."""
+    from pathlib import Path
+    from bot.config import settings
+
+    def count(p) -> int:
+        try:
+            p = Path(p)
+            return sum(1 for f in p.rglob("*") if f.is_file()) if p.exists() else 0
+        except Exception:
+            return -1
+
+    jd = Path(settings.TEMP_DIR) / str(job_id)
+    shm = Path(os.environ.get("ADULT_RAM_DIR") or "/dev/shm") / "nn-adult"
+    return {
+        "job_dir": jd.exists() or jd.is_symlink(),
+        "job_files": count(jd),
+        "temp_files": count(settings.TEMP_DIR),
+        "ram_files": count(shm),
+        "direct_link_files": count(getattr(settings, "DIRECT_LINK_DIR", "") or "/nonexistent"),
+    }
+
+
+async def _db_privacy_probe(job_id: int) -> dict:
+    """مقدار خامِ ستون‌ها تو دیتابیس (بدون رمزگشایی): رمزشده‌ان یا نه."""
+    from sqlalchemy import text
+    from db.session import async_session_maker
+    from utils.adult_privacy import is_sealed
+
+    async with async_session_maker() as s:
+        row = (await s.execute(text(
+            "SELECT url, title, raw_domain, thumbnail_url, telegram_file_id, error_msg "
+            "FROM download_jobs WHERE id = :i"), {"i": job_id})).first()
+    if not row:
+        return {}
+    url, title, dom, thumb, fid, err = row
+    return {
+        "url_sealed": is_sealed(url),
+        "title_sealed": title is None or is_sealed(title),
+        "domain_sealed": dom is None or is_sealed(dom),
+        "thumb_sealed": thumb is None or is_sealed(thumb),
+        "error_sealed": err is None or is_sealed(err),
+        "file_id_stored": bool(fid),
+    }
+
 
 def _enabled() -> bool:
     return os.environ.get("SELFTEST_QUEUE", "").strip().lower() in ("1", "true", "yes", "on")
@@ -67,7 +122,13 @@ async def _run_one(bot, dp, payload: dict, start_job) -> dict:
     if not url or chat_id not in set(settings.ADMIN_IDS):
         return {"ok": False, "error": "bad payload or chat not admin"}
 
-    head = await bot.send_message(chat_id, f"🧪 تست خودکار سرور جدید:\n{url}", disable_web_page_preview=True)
+    from utils.adult_sites import is_adult_url
+    adult = is_adult_url(url)
+    purge = adult or bool(payload.get("purge"))
+    head_text = "🧪 تست خودکار (۱۸+؛ لینک مخفی، فایل بعد از ارسال پاک می‌شه)" if adult else f"🧪 تست خودکار سرور جدید:\n{url}"
+    head = await bot.send_message(
+        chat_id, head_text, disable_web_page_preview=True, disable_notification=adult,
+    )
     me = await bot.get_me()
     from datetime import timedelta
     started_at = datetime.utcnow() - timedelta(seconds=2)
@@ -90,12 +151,37 @@ async def _run_one(bot, dp, payload: dict, start_job) -> dict:
         )
         job = res.scalars().first()
     if job is None:
+        if purge:
+            await _safe_delete(bot, chat_id, head.message_id)
         return {"ok": False, "error": "no job created (cache hit or rejected)", "bot_me": me.username}
+    if purge:
+        _PURGE.add(job.id)
+    probe = {}
+    if adult:
+        probe["before_press"] = _disk_probe(job.id)
+        probe["db_before_press"] = await _db_privacy_probe(job.id)
     if job.status == DownloadStatus.PENDING:
         await start_job(chat_id, job.status_message_id, job.id, quality, False)
     final = await _final_status(job.id)
     async with async_session_maker() as s:
         job = await DownloadJobCRUD.get_by_id(s, job.id)
+    if adult:
+        await asyncio.sleep(2)
+        probe["after_send"] = _disk_probe(job.id)
+        probe["db_after"] = await _db_privacy_probe(job.id)
+    if purge:
+        await _safe_delete(bot, chat_id, head.message_id)
+        _PURGE.discard(job.id)
+    if adult:
+        from utils.adult_privacy import redact_text
+        return {
+            "ok": final.lower() == "done",
+            "job_id": job.id,
+            "status": final,
+            "site": job.detected_site,
+            "error": redact_text(getattr(job, "error_msg", None) or "")[:500],
+            "privacy": probe,
+        }
     return {
         "ok": final.lower() == "done",
         "job_id": job.id,
@@ -103,6 +189,13 @@ async def _run_one(bot, dp, payload: dict, start_job) -> dict:
         "site": job.detected_site,
         "error": (getattr(job, "error_msg", None) or "")[:500],
     }
+
+
+async def _safe_delete(bot, chat_id: int, message_id: int) -> None:
+    try:
+        await bot.delete_message(chat_id, message_id)
+    except Exception:
+        pass
 
 
 async def run(bot, dp, start_job) -> None:

@@ -151,6 +151,19 @@ class UserCRUD:
             await session.commit()
 
 
+async def _seal_adult_values(session: AsyncSession, job_id: int, values: dict) -> dict:
+    """۱۸+: اگه job بزرگساله، فیلدهای حساس (عنوان/توضیحات/خطا/...) قبل از
+    UPDATE سطح Core رمز می‌شن (utils/adult_privacy). برای بقیه دست‌نخورده."""
+    from utils import adult_privacy as ap
+    if not any(isinstance(values.get(k), str) and values.get(k) for k in ap.SENSITIVE_JOB_FIELDS):
+        return values
+    try:
+        url = (await session.execute(select(DownloadJob.url).where(DownloadJob.id == job_id))).scalar()
+    except Exception:
+        return values
+    return ap.seal_job_values(values, ap.is_adult_value(url))
+
+
 class DownloadJobCRUD:
     """عملیات کار دانلود"""
     
@@ -179,6 +192,31 @@ class DownloadJobCRUD:
         return job
     
     @staticmethod
+    async def seal_legacy_adult_rows(session: AsyncSession, batch: int = 500) -> int:
+        """ردیف‌های قدیمیِ ۱۸+ که قبل از قانون رمزنگاری clear ذخیره شدن رو رمز
+        می‌کنه، و file_id تلگرامشون رو پاک می‌کنه. (یه‌بار موقع استارت؛ idempotent)"""
+        from sqlalchemy.orm.attributes import flag_modified
+        from utils import adult_privacy as ap
+        from utils.adult_sites import ADULT_DOMAINS
+
+        conds = [DownloadJob.url.like(f"%{d}%") for d in ADULT_DOMAINS]
+        rows = (await session.execute(
+            select(DownloadJob).where(or_(*conds)).limit(batch)
+        )).scalars().all()
+        n = 0
+        for job in rows:
+            for name in ap.SENSITIVE_JOB_FIELDS:
+                v = getattr(job, name, None)
+                if isinstance(v, str) and v:
+                    setattr(job, name, ap.SealedStr(v))
+                    flag_modified(job, name)  # مقدار برابره؛ بدون این UPDATE نمی‌ره
+            job.telegram_file_id = None
+            n += 1
+        if n:
+            await session.commit()
+        return n
+
+    @staticmethod
     async def get_by_id(session: AsyncSession, job_id: int) -> DownloadJob | None:
         """دریافت کار با ID"""
         stmt = select(DownloadJob).where(DownloadJob.id == job_id)
@@ -195,6 +233,7 @@ class DownloadJobCRUD:
         values = {k: v for k, v in kwargs.items() if k in columns}
         if not values:
             return False
+        values = await _seal_adult_values(session, job_id, values)
         result = await session.execute(
             update(DownloadJob).where(DownloadJob.id == job_id).values(**values)
             .execution_options(synchronize_session=False)
@@ -332,6 +371,7 @@ class DownloadJobCRUD:
         if status in DownloadJobCRUD._TERMINAL_STATUSES and "finished_at" not in values:
             values["finished_at"] = now
 
+        values = await _seal_adult_values(session, job_id, values)
         conditions = [DownloadJob.id == job_id]
         if status == DownloadStatus.DONE:
             # DONE فقط روی DONE/CANCELLED نمی‌نویسه (FAILED مجازه، بالا)

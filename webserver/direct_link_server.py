@@ -56,6 +56,52 @@ mimetypes.add_type("audio/mpeg", ".mp3")
 mimetypes.add_type("audio/mp4", ".m4a")
 
 
+async def _is_adult_token(token: str) -> bool:
+    try:
+        from db.session import async_session_maker
+        from db.crud import DownloadJobCRUD
+        from utils.adult_sites import is_adult_url
+
+        async with async_session_maker() as session:
+            job = await DownloadJobCRUD.get_by_direct_link_token(session, token)
+        return bool(job and is_adult_url(job.url))
+    except Exception:
+        return False
+
+
+async def _serve_one_shot(request: web.Request, token: str, file_path: Path, filename: str):
+    from utils.adult_privacy import consume_one_shot
+
+    f, size = consume_one_shot(file_path)
+    try:
+        from db.session import async_session_maker
+        from db.crud import DownloadJobCRUD
+
+        async with async_session_maker() as session:
+            job = await DownloadJobCRUD.get_by_direct_link_token(session, token)
+            if job:
+                await DownloadJobCRUD.clear_direct_link(session, job.id)
+    except Exception as e:
+        logger.warning(f"پاک‌کردن رکورد لینک یک‌بار مصرف {mask_token(token)} ناموفق بود: {e}")
+    try:
+        resp = web.StreamResponse(headers={
+            "Content-Disposition": content_disposition("attachment", filename),
+            "Content-Type": mimetypes.guess_type(filename)[0] or "application/octet-stream",
+            "Content-Length": str(size),
+            "Cache-Control": "no-store",
+        })
+        await resp.prepare(request)
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            await resp.write(chunk)
+        await resp.write_eof()
+        return resp
+    finally:
+        f.close()
+
+
 @routes.get("/dl/{token}/{filename}")
 async def handle_download(request: web.Request) -> web.StreamResponse:
     token = request.match_info["token"]
@@ -82,6 +128,10 @@ async def handle_download(request: web.Request) -> web.StreamResponse:
 
     if await _link_expired(token):
         raise web.HTTPGone(text="این لینک منقضی شده است.")
+
+    # ۱۸+: لینک یک‌بار مصرف - با اولین درخواست فایل از دیسک پاک می‌شه
+    if await _is_adult_token(token):
+        return await _serve_one_shot(request, token, file_path, filename)
 
     # ثبت بازدید - فقط برای درخواست‌های «شروع دانلود» (بدون Range یا Range از بایت
     # ۰)، نه برای هر تیکه‌ی جداگونه‌ی یه دانلود چندتکه (IDM و مدیرهای دانلود مشابه

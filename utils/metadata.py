@@ -125,7 +125,14 @@ class MetadataExtractor:
 
             if cookie_file:
                 cmd += ytdlp_cookie_args(cookie_file)
-            
+            try:
+                from utils.adult_sites import is_adult_url
+                if is_adult_url(url):
+                    # ۱۸+: کارت اطلاعات فقط از متادیتا؛ هیچ کش yt-dlp روی دیسک
+                    cmd += ['--no-cache-dir']
+            except Exception:
+                pass
+
             cmd.append(url)
 
             # subprocess.run بلاکینگه؛ اگه مستقیم await بشه، کل event loop بات (یعنی

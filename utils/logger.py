@@ -50,11 +50,29 @@ def redact_secrets(text: str) -> str:
     text = _API_KEY_RE.sub("<API_KEY>", text)
     text = _BEARER_RE.sub(r"\g<1><TOKEN>", text)
     text = _KV_SECRET_RE.sub(r"\g<1>\g<2><REDACTED>", text)
+    # ۱۸+: URL سایت‌های بزرگسال → adult#<hash>، عنوان‌های دیده‌شده → [redacted]
+    try:
+        from utils.adult_privacy import redact_text
+        text = redact_text(text)
+    except Exception:
+        pass
     return text
 
 
 def _patch_record(record) -> None:
     record["message"] = redact_secrets(record["message"])
+    # متن exception (traceback) هم ممکنه URL/عنوان بزرگسال یا توکن داشته باشه
+    exc = record.get("exception")
+    if exc is not None and getattr(exc, "value", None) is not None:
+        try:
+            raw = str(exc.value)
+            clean = redact_secrets(raw)
+            if clean != raw:
+                record["exception"] = exc._replace(
+                    type=RuntimeError, value=RuntimeError(f"{exc.type.__name__}: {clean}")
+                )
+        except Exception:
+            pass
 
 
 class _RedactingFilter(logging.Filter):

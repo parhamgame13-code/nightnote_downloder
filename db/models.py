@@ -5,6 +5,46 @@ from sqlalchemy import (
     ForeignKey, Enum, Text, Date, Index
 )
 from sqlalchemy.orm import declarative_base, relationship
+from sqlalchemy.types import TypeDecorator
+
+
+class SealableString(TypeDecorator):
+    """ستون رشته‌ای که مقدارهای حساسِ بخش ۱۸+ رو رمزشده (nnx1:...) ذخیره می‌کنه
+    (utils/adult_privacy). مقدار معمولی دست‌نخورده می‌مونه، پس برای بقیه‌ی
+    سایت‌ها هیچ فرقی نداره. auto_adult=True یعنی خودِ مقدار اگه URL/دامنه‌ی
+    بزرگسال بود (ستون url/raw_domain) بدون نیاز به علامت رمز می‌شه."""
+
+    impl = String
+    cache_ok = True
+
+    def __init__(self, length=None, auto_adult: bool = False, **kw):
+        self.auto_adult = auto_adult
+        self._max_len = length
+        super().__init__(length, **kw)
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        from utils import adult_privacy as ap
+        if ap.is_sealed(value):
+            return str(value)
+        if isinstance(value, ap.SealedStr) or (self.auto_adult and ap.is_adult_value(value)):
+            return ap.seal(value, self._max_len)
+        return value
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        from utils import adult_privacy as ap
+        return ap.unseal(value)
+
+
+class SealableText(SealableString):
+    impl = Text
+    cache_ok = True
+
+    def __init__(self, auto_adult: bool = False, **kw):
+        super().__init__(None, auto_adult=auto_adult, **kw)
 
 Base = declarative_base()
 
@@ -82,31 +122,31 @@ class DownloadJob(Base):
     message_id = Column(Integer, nullable=True)  # پیام اصلی
     status_message_id = Column(Integer, nullable=True)  # پیام «در حال دانلود» بات که بعد از اتمام کار (موفق یا ناموفق) پاک می‌شه تا چت شلوغ نشه
     
-    url = Column(String(2048), nullable=False, index=True)
+    url = Column(SealableString(2048, auto_adult=True), nullable=False, index=True)
     detected_site = Column(String(100), nullable=False)  # youtube, spotify, soundcloud, ...
-    raw_domain = Column(String(255), nullable=True, index=True)  # netloc واقعی URL (مثلاً "cdn123.example.com")
+    raw_domain = Column(SealableString(255, auto_adult=True), nullable=True, index=True)  # netloc واقعی URL (مثلاً "cdn123.example.com")
     # صرف‌نظر از این‌که detected_site چی تشخیص داده بشه؛ برای آمار ادمین
     # (خصوصاً پیداکردن دامنه‌هایی که مدام "unknown" می‌شن) نگه‌داشته می‌شه
     
     file_type = Column(Enum(FileType), default=FileType.VIDEO)
     
     # متادیتا
-    title = Column(String(500), nullable=True)
-    artist = Column(String(255), nullable=True)
-    album = Column(String(255), nullable=True)
+    title = Column(SealableString(500), nullable=True)
+    artist = Column(SealableString(255), nullable=True)
+    album = Column(SealableString(255), nullable=True)
     duration = Column(Integer, nullable=True)  # ثانیه
-    thumbnail_url = Column(String(2048), nullable=True)
-    description = Column(Text, nullable=True)  # کپشن/توضیحات کامل پست (قبلاً فقط title ذخیره می‌شد که خلاصه‌ست)
+    thumbnail_url = Column(SealableString(2048), nullable=True)
+    description = Column(SealableText(), nullable=True)  # کپشن/توضیحات کامل پست (قبلاً فقط title ذخیره می‌شد که خلاصه‌ست)
     
     # کیفیت و تنظیمات
     selected_quality = Column(String(50), nullable=True)  # best, 1080p, 720p, audio, ...
     want_direct_link = Column(Boolean, default=False)  # کاربر علاوه بر آپلود تلگرام، لینک دانلود مستقیم هم خواسته
-    direct_link_filename = Column(String(255), nullable=True)  # اسم انگلیسیِ دلخواه کاربر برای لینک مستقیم (اختیاری)
+    direct_link_filename = Column(SealableString(255), nullable=True)  # اسم انگلیسیِ دلخواه کاربر برای لینک مستقیم (اختیاری)
 
     # لینک مستقیم - توکن/URL/انقضا/آمار (برای تمدید دستی و شمارش بازدید؛
     # قبلاً این‌ها فقط تو حافظه‌ی همون تسک celery بودن و بعدش گم می‌شدن)
     direct_link_token = Column(String(64), nullable=True, unique=True, index=True)
-    direct_link_url = Column(String(2048), nullable=True)
+    direct_link_url = Column(SealableString(2048), nullable=True)
     direct_link_expires_at = Column(DateTime, nullable=True)
     direct_link_hit_count = Column(Integer, default=0)
     
@@ -114,7 +154,7 @@ class DownloadJob(Base):
     status = Column(Enum(DownloadStatus), default=DownloadStatus.PENDING, index=True)
     
     # فایل
-    file_name = Column(String(500), nullable=True)
+    file_name = Column(SealableString(500), nullable=True)
     file_size_mb = Column(Float, nullable=True)
     # بدون unique: file_id تلگرام برای یه فایل ثابته و دو job مختلف که همزمان
     # همون مدیا رو می‌فرستن file_id یکسان می‌گیرن؛ با UNIQUE، آپدیتِ DONE دومی
@@ -123,7 +163,7 @@ class DownloadJob(Base):
     telegram_file_id = Column(String(255), nullable=True)
     
     # خطا
-    error_msg = Column(Text, nullable=True)
+    error_msg = Column(SealableText(), nullable=True)
     
     # Celery
     celery_task_id = Column(String(255), nullable=True, unique=True, index=True)
@@ -238,3 +278,24 @@ class DownloadStats(Base):
     most_used_site = Column(String(100), nullable=True)
     
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+# ---------------------------------------------------------------- ۱۸+
+# مسیر ORM (job.title = ...؛ session.add(DownloadJob(...))): اگه URL خودِ job
+# بزرگساله، همه‌ی فیلدهای حساس قبل از نوشتن رمز می‌شن (مسیر Core/update تو
+# db/crud.py جدا همین کار رو می‌کنه).
+from sqlalchemy import event as _sa_event  # noqa: E402
+
+
+def _seal_adult_job_attrs(mapper, connection, target) -> None:
+    from utils import adult_privacy as ap
+    if not ap.is_adult_value(getattr(target, "url", None)):
+        return
+    for name in ap.SENSITIVE_JOB_FIELDS:
+        v = getattr(target, name, None)
+        if isinstance(v, str) and v and not isinstance(v, ap.SealedStr) and not ap.is_sealed(v):
+            setattr(target, name, ap.SealedStr(v))
+
+
+_sa_event.listen(DownloadJob, "before_insert", _seal_adult_job_attrs)
+_sa_event.listen(DownloadJob, "before_update", _seal_adult_job_attrs)

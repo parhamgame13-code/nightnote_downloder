@@ -3878,6 +3878,10 @@ async def cb_renew_direct_link(callback: CallbackQuery):
         # یا callback جعل کنه می‌تونست لینک/فایل کاربر دیگه رو تمدید کنه
         if not await _assert_job_owner(session, job, callback):
             return
+        if is_adult_url(job.url):
+            # ۱۸+: لینک کوتاه‌عمر و یک‌بار مصرفه؛ تمدید نداره
+            await callback.answer("لینک‌های ۱۸+ تمدید نمی‌شن.", show_alert=True)
+            return
         new_expiry = datetime.utcnow() + timedelta(seconds=settings.DIRECT_LINK_EXPIRE_SECONDS)
         job = await DownloadJobCRUD.renew_direct_link(session, job.id, new_expiry)
 
@@ -4388,6 +4392,17 @@ async def main():
         _vault_task = vault_jobs.start(bot)  # noqa: F841 - رفرنس نگه داشته می‌شه تا task جمع نشه
     except Exception as e:
         logger.warning(f"صف NightNote Vault شروع نشد: {type(e).__name__}")
+
+    # ۱۸+: ردیف‌های قدیمیِ clear رو یه‌بار رمز کن (قانون حریم خصوصی)
+    try:
+        from db.session import async_session_maker as _asm
+        from db.crud import DownloadJobCRUD as _DJC
+        async with _asm() as _s:
+            _n = await _DJC.seal_legacy_adult_rows(_s)
+        if _n:
+            logger.info(f"۱۸+: {_n} ردیف قدیمی رمز شد")
+    except Exception as e:
+        logger.warning(f"رمز ردیف‌های قدیمی ۱۸+ ناموفق: {type(e).__name__}")
 
     # اسنپ‌شات دوره‌ای دیتابیس تو Redis (DB_SNAPSHOT=1) + صف تست از راه دور (SELFTEST_QUEUE=1)
     _bg_tasks = []

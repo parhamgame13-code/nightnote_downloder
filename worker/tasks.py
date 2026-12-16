@@ -142,6 +142,9 @@ def _extra_args(url: str) -> list[str]:
     """Referer (origin خودِ لینک) + POT provider یوتیوب + کوکی عمومیِ آپلودی
     ادمین (فقط برای سایت‌هایی که منطق کوکی اختصاصی خودشون رو ندارن)."""
     args = extra_ytdlp_args(url, pot_base_url=settings.YTDLP_POT_PROVIDER_URL)
+    if is_adult_url(url):
+        # ۱۸+: هیچ کش yt-dlp (~/.cache/yt-dlp) روی دیسک
+        args += ["--no-cache-dir"]
     is_special = any(h in url for h in _IMPERSONATE_EXCLUDED_HOSTS)
     generic_cookie = resolve_cookie_file(None, settings.COOKIES_FILE)
     if generic_cookie and not is_special:
@@ -215,9 +218,10 @@ def _remove_job_dir(job_id: int):
     تا فضای دیسک سرور با تجمع فایل‌های دانلودشده پر نشه"""
     try:
         temp_dir = Path(settings.TEMP_DIR) / str(job_id)
-        if temp_dir.exists():
-            import shutil
-            shutil.rmtree(temp_dir)
+        if temp_dir.is_symlink() or temp_dir.exists():
+            # symlink یعنی پوشه‌ی RAM‌دیسکِ job بزرگسال: مقصد و لینک هر دو پاک می‌شن
+            from utils.adult_privacy import remove_job_dir_path
+            remove_job_dir_path(temp_dir)
             logger.info(f"پوشه مؤقت job {job_id} پاک شد")
     except Exception as e:
         logger.error(f"خطا در پاک‌سازی پوشه مؤقت job {job_id}: {e}")
@@ -432,12 +436,15 @@ async def _pop_tracked_extra_messages(session, job_id: int) -> list:
 
 async def _send_direct_link_message(
     job_id: int, chat_id: int, reply_to: int | None, token: str, url: str,
-    track: bool = False,
+    track: bool = False, ttl_seconds: int | None = None,
 ):
     """ارسال پیام لینک دانلود مستقیم همراه با دکمه‌های تمدید/آمار/QR (تابع مشترک،
     جایگزین کد تکراری تو download_file و download_uploaded_file).
     track=True یعنی شناسه‌ی پیام برای حذف خودتخریب ثبت می‌شه."""
+    short_lived = ttl_seconds is not None  # فقط ۱۸+ ttl جدا می‌ده
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🗑 حذف فایل از سرور", callback_data=f"dl_delete:{token}")],
+    ]) if short_lived else InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="🔄 تمدید", callback_data=f"dl_renew:{token}"),
             InlineKeyboardButton(text="📊 آمار بازدید", callback_data=f"dl_stats:{token}"),
@@ -449,7 +456,12 @@ async def _send_direct_link_message(
         sent = await bot.send_message(
             chat_id,
             f"🔗 <b>لینک دانلود مستقیم:</b>\n<code>{html.escape(url)}</code>\n\n"
-            f"⏳ این لینک تا <b>{settings.DIRECT_LINK_EXPIRE_SECONDS // 3600} ساعت</b> دیگه معتبره.",
+            + (
+                f"⏳ این لینک فقط <b>{max(1, ttl_seconds // 60)} دقیقه</b> معتبره و با "
+                f"<b>اولین دانلود</b> از سرور پاک می‌شه."
+                if short_lived else
+                f"⏳ این لینک تا <b>{settings.DIRECT_LINK_EXPIRE_SECONDS // 3600} ساعت</b> دیگه معتبره."
+            ),
             parse_mode="HTML",
             reply_to_message_id=reply_to,
             disable_web_page_preview=True,
@@ -1681,6 +1693,12 @@ def download_file(self, job_id: int, quality: str = "best"):
                 max_size_mb = await BotConfigCRUD.get_int(
                     session, "max_file_size_mb", settings.MAX_FILE_SIZE_MB
                 )
+                if is_adult_url(job.url):
+                    # ۱۸+: پوشه‌ی کار اگه جا بشه روی RAM (tmpfs)، وگرنه دیسک؛
+                    # در هر دو حالت بلافاصله بعد از ارسال/شکست پاک می‌شه
+                    from utils.adult_privacy import prepare_job_dir
+                    temp_dir, _in_ram = prepare_job_dir(settings.TEMP_DIR, job_id, max_size_mb)
+                    logger.info(f"job {job_id}: ۱۸+ - پوشه‌ی کار {'RAM' if _in_ram else 'دیسک موقت'}")
 
                 # این متغیر رو هر شاخه (توییتر/پینترست/اینستاگرام/تیک‌تاک/yt-dlp
                 # عمومی) موقع موفقیت پر می‌کنه، تا تو لاگ نهایی دقیقاً معلوم باشه
@@ -3433,13 +3451,19 @@ def download_file(self, job_id: int, quality: str = "best"):
                     )
                     if link_result:
                         token, url = link_result
-                        expires_at = datetime.utcnow() + timedelta(seconds=settings.DIRECT_LINK_EXPIRE_SECONDS)
+                        _ttl = settings.DIRECT_LINK_EXPIRE_SECONDS
+                        if is_adult_url(job.url):
+                            # ۱۸+: کوتاه‌عمر، تمدیدناپذیر، با اولین دانلود هم پاک می‌شه
+                            from utils.adult_privacy import direct_link_ttl
+                            _ttl = direct_link_ttl(_ttl)
+                        expires_at = datetime.utcnow() + timedelta(seconds=_ttl)
                         await DownloadJobCRUD.set_direct_link(session, job_id, token, url, expires_at)
                         await _send_direct_link_message(
-                            job_id, job.chat_id, job.message_id or None, token, url, track=True
+                            job_id, job.chat_id, job.message_id or None, token, url, track=True,
+                            ttl_seconds=_ttl if is_adult_url(job.url) else None,
                         )
                         cleanup_direct_link.apply_async(
-                            args=[token], countdown=settings.DIRECT_LINK_EXPIRE_SECONDS
+                            args=[token], countdown=_ttl
                         )
                     else:
                         try:
@@ -4081,7 +4105,8 @@ def send_to_telegram(self, job_id: int, file_path: str):
                         ),
                         thumbnail=audio_thumb,
                     )
-                    if message:
+                    if message and not is_adult_url(job.url):
+                        # ۱۸+ هیچ‌وقت به انبار/هیچ کانالی آینه نمی‌شه
                         from worker.vault_jobs import mirror_audio_bg
                         mirror_audio_bg(bot, message, job.title or "", job.artist or "")
                 elif force_document or (job.file_type == FileType.DOCUMENT and not is_direct_video_file):
@@ -4280,6 +4305,9 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     # نوع واقعیِ فایل (چون برای Pinterest تا قبل از دانلود واقعی
                     # نمی‌شه مطمئن بود پین عکسه یا ویدیو)
                     actual_file_type = FileType.PHOTO if is_image else job.file_type
+                    if is_adult_url(job.url):
+                        # ۱۸+: file_id تلگرام هیچ‌جا نگه داشته نمی‌شه (نه job نه کش)
+                        file_id = None
 
                     # بروزرسانی کار
                     try:
@@ -4333,6 +4361,17 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     
                     logger.info(f"✅ فایل ارسال شد (job {job_id})")
                     await _delete_status_message(job)
+                    try:
+                        # تست خودکار (selftest با purge): هیچ فایلی تو چت ادمین نمونه
+                        from bot import selftest as _st
+                        if _st.should_purge(job_id):
+                            for _mid in {message.message_id, *extra_message_ids}:
+                                try:
+                                    await bot.delete_message(job.chat_id, _mid)
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
                     return file_id
             
             except _JobCancelled:
@@ -4604,7 +4643,8 @@ def cleanup_temp_files():
             mtime = datetime.fromtimestamp(folder.stat().st_mtime)
             if mtime < cutoff_time:
                 try:
-                    shutil.rmtree(folder)
+                    from utils.adult_privacy import remove_job_dir_path
+                    remove_job_dir_path(folder)
                     logger.info(f"حذف شد: {folder.name}")
                 except Exception as e:
                     logger.error(f"خطا در حذف {folder.name}: {e}")

@@ -62,7 +62,12 @@ def remove_entries(entries: Iterable[Path]) -> tuple[int, int]:
     removed, freed = 0, 0
     for entry in entries:
         try:
-            if entry.is_dir():
+            if entry.is_symlink():
+                # پوشه‌ی RAM‌دیسکِ job بزرگسال (TEMP_DIR/<job> -> /dev/shm/nn-adult/<job>)
+                from utils.adult_privacy import remove_job_dir_path
+                size = 0
+                remove_job_dir_path(entry)
+            elif entry.is_dir():
                 size = sum(f.stat().st_size for f in entry.rglob("*") if f.is_file())
                 shutil.rmtree(entry)
             else:
