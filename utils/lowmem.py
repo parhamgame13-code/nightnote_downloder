@@ -240,6 +240,22 @@ def install_ffmpeg_shim(shim_dir) -> Optional[str]:
 _watch_started = False
 
 
+def _safe_cmd(argv: list[str]) -> str:
+    """اسم برنامه + حداکثر دو آرگومان بی‌خطر: آرگومانی که مسیر/لینک باشه (ممکنه عنوان یا
+    لینک ۱۸+ توش باشه) حذف می‌شه؛ فقط اسم اسکریپت پایتون (.py) نگه داشته می‌شه."""
+    if not argv or not argv[0]:
+        return ""
+    out = [os.path.basename(argv[0])[:30]]
+    for a in argv[1:]:
+        if not a:
+            continue
+        if a.endswith(".py") and "://" not in a:
+            out.append(os.path.basename(a)[:30])
+        elif "/" not in a and "\\" not in a and "." not in a.strip("-")[:1] and len(a) <= 24:
+            out.append(a)
+    return " ".join(out)
+
+
 def _top_processes(n: int = 4) -> str:
     rows = []
     try:
@@ -249,7 +265,9 @@ def _top_processes(n: int = 4) -> str:
             try:
                 st = Path(f"/proc/{pid}/status").read_text()
                 rss = int(st.split("VmRSS:")[1].split()[0]) >> 10
-                cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")[:60].decode(errors="ignore")
+                # فقط اسم برنامه + اولین آرگومان (basename): هیچ لینک/عنوان/مسیر فایلی (مثلاً ۱۸+) تو لاگ نره
+                argv = [a.decode(errors="ignore") for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:3]]
+                cmd = _safe_cmd(argv)
                 rows.append((rss, cmd.strip()))
             except Exception:  # noqa: BLE001
                 continue

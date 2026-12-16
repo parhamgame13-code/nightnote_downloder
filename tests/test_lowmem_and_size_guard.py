@@ -428,3 +428,10 @@ def test_download_has_info_json_fallback():
     i = src.index("_yic.write_for(job_id, temp_dir)")
     assert src.rfind("not is_adult_url(job.url)", 0, i) > src.rfind("if (", 0, i)
     assert "os.remove(_info_path)" in src[i:i + 2500]
+
+
+def test_watchdog_process_names_never_leak_paths_or_urls():
+    assert lowmem._safe_cmd(["/usr/bin/ffmpeg", "-i", "/dev/shm/nn-adult/1/Secret Title.mp4"]) == "ffmpeg -i"
+    assert lowmem._safe_cmd(["yt-dlp", "https://adult.example/v/123"]) == "yt-dlp"
+    assert lowmem._safe_cmd(["/usr/local/bin/python", "/tmp/nn/app/utils/ytdlp_boot.py", "--js-runtimes"]) \
+        == "python ytdlp_boot.py --js-runtimes"
