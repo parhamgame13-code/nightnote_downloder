@@ -52,6 +52,9 @@ class FakeRedis:
     async def get(self, key):
         return "-100123"
 
+    async def set(self, key, val, ex=None):
+        self.h["__set__" + key] = (val, ex)
+
 
 class FakeBot:
     def __init__(self):
@@ -97,6 +100,10 @@ def test_first_send_posts_full_caption_then_reuse_replies(monkeypatch):
     assert kind == "video" and cid == -100123 and fid == "FILEID"
     assert "@parham" in kw["caption"] and len(kw["caption"]) <= 1024
     assert r.h["u:AgADxyz"] == "501"
+    import json as _json
+    last, ex = r.h["__set__" + vj.LAST_POST_KEY]
+    last = _json.loads(last)
+    assert last["message_id"] == 501 and "@parham" in last["caption"] and ex == 3600
 
     other = dict(INFO, user_id=42, username="ali", first_name="Ali", last_name=None, reuse=True)
     assert asyncio.run(vj.mirror_media(bot, VidMsg(), other)) is True

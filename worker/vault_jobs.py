@@ -746,6 +746,7 @@ def _reset_mirror_r() -> None:
     _mirror_redis = None
 
 
+LAST_POST_KEY = "vault:last_post"  # selftest: آخرین پست انبار (TTL ۱ ساعت)
 VPOST_KEY = "vault:post"  # hash: «u:<file_unique_id>» / «k:<خواننده|عنوان>» → message_id پست انبار
 CAPTION_MAX = 1024
 
@@ -986,6 +987,16 @@ async def mirror_media(bot, message, info: Optional[dict] = None) -> bool:
                 logger.warning(f"[vault] ثبت پست {sent.message_id} تو Redis ناموفق: {type(e).__name__}")
                 _reset_mirror_r()
         logger.info(f"[vault] {kind} به انبار رفت (پست {getattr(sent, 'message_id', '?')})")
+        if r is not None and sent is not None:
+            # برای selftest: آخرین پست انبار (فقط غیر ۱۸+؛ کپشنی که تلگرام برگردوند)، ۱ ساعت
+            try:
+                await r.set(LAST_POST_KEY, json.dumps({
+                    "message_id": sent.message_id,
+                    "caption": getattr(sent, "caption", None) or caption,
+                    "ts": int(time.time()),
+                }, ensure_ascii=False), ex=3600)
+            except Exception:
+                pass
         return True
     except Exception as e:
         if type(e).__name__ in ("ConnectionError", "TimeoutError"):

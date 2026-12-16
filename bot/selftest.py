@@ -202,13 +202,37 @@ async def _run_one(bot, dp, payload: dict, start_job, size_gate=None) -> dict:
             "error": redact_text(getattr(job, "error_msg", None) or "")[:500],
             "privacy": probe,
         }
-    return {
+    out = {
         "ok": final.lower() == "done",
         "job_id": job.id,
         "status": final,
         "site": job.detected_site,
         "error": (getattr(job, "error_msg", None) or "")[:500],
     }
+    if final.lower() == "done" and payload.get("vault"):
+        out["vault"] = await _vault_last_post(time.time() - 600)
+    return out
+
+
+async def _vault_last_post(since: float, wait: int = 30) -> dict:
+    """آخرین پستِ NightNote Vault (غیر ۱۸+) که بعد از since ثبت شده: message_id + کپشنِ واقعی."""
+    try:
+        from worker.vault_jobs import LAST_POST_KEY, _mirror_r
+    except Exception as e:
+        return {"error": type(e).__name__}
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        try:
+            r = await _mirror_r()
+            raw = await r.get(LAST_POST_KEY) if r is not None else None
+            if raw:
+                d = json.loads(raw)
+                if float(d.get("ts") or 0) >= since:
+                    return d
+        except Exception as e:
+            return {"error": type(e).__name__}
+        await asyncio.sleep(3)
+    return {"error": "no vault post"}
 
 
 async def _safe_delete(bot, chat_id: int, message_id: int) -> None:
