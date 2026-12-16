@@ -22,6 +22,7 @@ import json
 import os
 import shutil
 import time
+import weakref
 from pathlib import Path
 from typing import Optional
 
@@ -691,7 +692,7 @@ def start(bot) -> Optional[asyncio.Task]:
 MIRROR_SET = "vault:mirrored"  # file_unique_id ها و کلید «خواننده|عنوان» نرمال‌شده
 MIRROR_MIN_SEC = 45
 MIRROR_MAX_SEC = 15 * 60
-_mirror_redis = None
+_mirror_redis = weakref.WeakKeyDictionary()  # event loop → کلاینت Redis
 _mirror_cfg: dict[str, tuple[float, str]] = {}
 
 
@@ -717,8 +718,14 @@ def is_song(audio, title: str, performer: str) -> bool:
 
 
 async def _mirror_r():
-    global _mirror_redis
-    if _mirror_redis is None:
+    # کلاینت Redis به لوپ asyncio‌ای که توش ساخته شده وابسته‌ست؛ thread دانلود/ارسال
+    # (LITE_MODE) لوپ جدا داره، پس هر لوپ کلاینت خودش رو می‌گیره (وگرنه RuntimeError)
+    try:
+        _lk = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    cli = _mirror_redis.get(_lk)
+    if cli is None:
         import redis.asyncio as aioredis
         from bot.config import settings
         url = _env("VAULT_REDIS_URL") or settings.REDIS_URL
@@ -737,13 +744,16 @@ async def _mirror_r():
         ka = _keepalive_opts()
         if ka:
             kw["socket_keepalive_options"] = ka
-        _mirror_redis = aioredis.from_url(url, **kw)
-    return _mirror_redis
+        cli = aioredis.from_url(url, **kw)
+        _mirror_redis[_lk] = cli
+    return cli
 
 
 def _reset_mirror_r() -> None:
-    global _mirror_redis
-    _mirror_redis = None
+    try:
+        _mirror_redis.pop(asyncio.get_running_loop(), None)
+    except RuntimeError:
+        _mirror_redis.clear()
 
 
 LAST_POST_KEY = "vault:last_post"  # selftest: آخرین پست انبار (TTL ۱ ساعت)
@@ -1016,6 +1026,20 @@ def mirror_media_bg(bot, message, info: Optional[dict] = None) -> None:
         t.add_done_callback(_BG_TASKS.discard)
     except Exception:
         pass
+
+
+MIRROR_WAIT_SEC = 45
+
+
+async def mirror_media_now(bot, message, info: Optional[dict] = None, timeout: float = MIRROR_WAIT_SEC) -> bool:
+    """نسخه‌ی await‌شده برای thread دانلود/ارسال (LITE_MODE): لوپ اون thread با
+    run_until_complete فقط تا آخر همون جاب می‌چرخه، پس تسک پس‌زمینه تا جاب بعدی
+    معطل می‌موند (پست انبار دیر/با Redis کهنه). حداکثر timeout ثانیه؛ هیچ‌وقت خطا بالا نمی‌ده."""
+    try:
+        return await asyncio.wait_for(mirror_media(bot, message, info), timeout)
+    except Exception as e:
+        logger.warning(f"[vault] آینه تموم نشد: {type(e).__name__}")
+        return False
 
 
 async def mirror_audio(bot, message, title: str = "", performer: str = "", info: Optional[dict] = None) -> bool:

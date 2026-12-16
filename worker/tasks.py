@@ -1998,8 +1998,8 @@ def download_file(self, job_id: int, quality: str = "best"):
                                             caption=music_caption,
                                             parse_mode="HTML" if music_caption else None,
                                         )
-                                        from worker.vault_jobs import mirror_audio_bg
-                                        mirror_audio_bg(bot, _ig_msg, ig_post.music_title or "", info=await _vault_info(
+                                        from worker.vault_jobs import mirror_media_now
+                                        await mirror_media_now(bot, _ig_msg, await _vault_info(
                                             session, job, title=ig_post.music_title or "", quality="audio",
                                             size_mb=None, duration=None))
                                 except Exception as e:
@@ -2055,8 +2055,8 @@ def download_file(self, job_id: int, quality: str = "best"):
                                         caption=music_caption,
                                         parse_mode="HTML" if music_caption else None,
                                     )
-                                    from worker.vault_jobs import mirror_audio_bg
-                                    mirror_audio_bg(bot, _ig_msg, ig_post.music_title or "", info=await _vault_info(
+                                    from worker.vault_jobs import mirror_media_now
+                                    await mirror_media_now(bot, _ig_msg, await _vault_info(
                                         session, job, title=ig_post.music_title or "", quality="audio",
                                         size_mb=None, duration=None))
                             except Exception as e:
@@ -4454,8 +4454,9 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     if not is_adult_url(job.url):
                         # آینه‌ی انبار (کش) با کپشن کامل اطلاعات - ۱۸+ هیچ‌وقت به انبار/هیچ کانالی نمی‌ره
                         try:
-                            from worker.vault_jobs import mirror_media_bg
-                            mirror_media_bg(bot, message, await _vault_info(session, job))
+                            # await (نه تسک پس‌زمینه): لوپ این thread بعد از جاب دیگه نمی‌چرخه
+                            from worker.vault_jobs import mirror_media_now
+                            await mirror_media_now(bot, message, await _vault_info(session, job))
                         except Exception as e:
                             logger.warning(f"آینه‌ی انبار برای job {job_id} شروع نشد: {e}")
                     await _delete_status_message(job)

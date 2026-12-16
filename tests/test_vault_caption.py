@@ -150,3 +150,66 @@ def test_vault_post_survives_redis_outage(monkeypatch):
     assert asyncio.run(vj.mirror_media(bot, VidMsg(), dict(INFO))) is True
     kind, cid, fid, kw = bot.calls[0]
     assert kind == "video" and cid == -100777 and "@parham" in kw["caption"]
+
+
+def test_worker_thread_loop_posts_before_job_returns(monkeypatch):
+    """LITE_MODE: لوپ thread جاب با run_until_complete فقط تا آخر جاب می‌چرخه؛
+    پست انبار باید قبل از برگشتن جاب انجام بشه (نه تسک پس‌زمینه‌ی معطل)."""
+    r = FakeRedis()
+    bot = FakeBot()
+
+    async def fake_r():
+        return r
+
+    monkeypatch.setattr(vj, "_mirror_r", fake_r)
+    monkeypatch.setattr(vj, "mirror_enabled", lambda: True)
+    monkeypatch.delenv("VAULT_CHAT_ID", raising=False)
+    vj._mirror_cfg.clear()
+
+    async def job():
+        return await vj.mirror_media_now(bot, VidMsg(), dict(INFO))
+
+    loop = asyncio.new_event_loop()
+    try:
+        assert loop.run_until_complete(job()) is True
+    finally:
+        loop.close()
+    assert bot.calls and bot.calls[0][0] == "video"
+
+
+def test_mirror_media_now_times_out_quietly(monkeypatch):
+    async def slow(*a, **k):
+        await asyncio.sleep(5)
+        return True
+
+    monkeypatch.setattr(vj, "mirror_media", slow)
+    assert asyncio.run(vj.mirror_media_now(None, None, {}, timeout=0.05)) is False
+
+
+def test_mirror_redis_client_per_event_loop(monkeypatch):
+    """کلاینت Redis بین لوپ‌های threadهای مختلف شریک نمی‌شه (RuntimeError different loop)."""
+    import threading
+    monkeypatch.setenv("VAULT_REDIS_URL", "redis://example.invalid:6379/0")
+    vj._mirror_redis.clear()
+    got = []
+
+    loops = []
+
+    def run_new():
+        lp = asyncio.new_event_loop()
+        loops.append(lp)  # لوپ زنده بمونه (مثل لوپ thread جاب)
+        got.append(lp.run_until_complete(vj._mirror_r()))
+        got.append(lp.run_until_complete(vj._mirror_r()))
+
+    def in_thread():
+        run_new()
+
+    run_new()
+    t = threading.Thread(target=in_thread)
+    t.start()
+    t.join()
+    assert all(g is not None for g in got)
+    assert got[0] is got[1] and got[2] is got[3] and got[0] is not got[2]
+    for lp in loops:
+        lp.close()
+    vj._mirror_redis.clear()
