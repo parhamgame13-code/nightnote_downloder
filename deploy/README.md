@@ -35,7 +35,7 @@ Free-host tricks live only in `deploy/free_host.sh` and run only with an explici
 | `BOT_TOKEN` | ✅ | از [@BotFather](https://t.me/BotFather) ← `/newbot` (یا `/token` برای بات موجود). همون لحظه با تلگرام چک می‌شه. |
 | `ADMIN_IDS` | ✅ | آی‌دی عددی تلگرامت از [@userinfobot](https://t.me/userinfobot)؛ چندتا با کاما |
 | Local Bot API Server؟ | پیش‌فرض: بله | آپلود تا ۲ گیگ (بدونش سقف ۵۰ مگه) |
-| `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` | برای Local Bot API | [my.telegram.org](https://my.telegram.org) ← با شماره‌ی تلگرامت وارد شو ← **API development tools** ← یه اپ بساز (اسم/توضیح دلخواه) ← `App api_id` (عدد) و `App api_hash` (۳۲ کاراکتر). Enter خالی = جفت عمومی Telegram Desktop (کار می‌کنه، ولی جفت اختصاصی امن‌تره). |
+| `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` | برای Local Bot API | [my.telegram.org](https://my.telegram.org) ← با شماره‌ی تلگرامت وارد شو ← **API development tools** ← یه اپ بساز (اسم/توضیح دلخواه) ← `App api_id` (عدد) و `App api_hash` (۳۲ کاراکتر). Enter خالی = جفت عمومی کلاینت‌های رسمی تلگرام (اول Telegram Android `4`، اگه تلگرام لاگین بات رو رد کنه خودکار iOS `8` ← Desktop `17349` ← Web K ← Webogram). کار می‌کنه، ولی چون هزاران نفر ازش استفاده می‌کنن ممکنه گاهی موقتاً محدود بشه (`API_ID_PUBLISHED_FLOOD`)؛ جفت اختصاصی مطمئن‌تره. / Leave empty = public pair of Telegram's official open-source apps with automatic rotation on refusal; a personal pair is more reliable. |
 | کانال معرفی / گروه‌های مجاز | اختیاری | — |
 | کوکی اینستاگرام / یوتیوب | اختیاری | مسیر یه فایل کوکی Netscape روی همون سرور (مثلاً با افزونه‌ی «Get cookies.txt LOCALLY» export کن و با `scp` بفرست). خودش کپی می‌کنه به `cookies/` با دسترسی 600. |
 | PostgreSQL یا SQLite | پیش‌فرض: SQLite | Postgres رو انتخاب کنی، خودش نصب و کاربر/دیتابیس/رمز تصادفی می‌سازه |

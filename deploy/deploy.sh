@@ -70,10 +70,20 @@ POT_PORT="${POT_PORT:-4416}"
 NONINTERACTIVE="${NONINTERACTIVE:-0}"
 DRY_RUN="${DRY_RUN:-0}"
 SKIP_TOKEN_CHECK="${SKIP_TOKEN_CHECK:-0}"
-# جفت عمومی Telegram Desktop (تو سورس باز تلگرام منتشر شده) - فقط وقتی
-# کاربر جفت اختصاصی خودش رو نده استفاده می‌شه.
-PUBLIC_API_ID="17349"
-PUBLIC_API_HASH="344583e45741c457fe1862106095a5eb"
+# جفت‌های عمومی api_id/api_hash که خود تلگرام تو سورس باز کلاینت‌های رسمیش منتشر کرده
+# (همون utils/bot_api_server.py:PUBLIC_API_PAIRS) - فقط وقتی کاربر جفت اختصاصی خودش رو
+# نده. اگه تلگرام لاگین بات رو با یکی رد کنه (401، مثلاً API_ID_PUBLISHED_FLOOD)، بعدی.
+#   Android (DrKLO/Telegram)، iOS (Telegram-iOS)، Desktop (tdesktop)، Web K (tweb)، Webogram
+PUBLIC_API_PAIRS=(
+    "4:014b35b6184100b085b0d0572f9b5103:Telegram Android"
+    "8:7245de8e747a0d6fbe11f7cc14fcc0bb:Telegram iOS"
+    "17349:344583e45741c457fe1862106095a5eb:Telegram Desktop"
+    "1025907:452b0359b988148995f22ff0f4229750:Telegram Web K"
+    "2496:8da85b0d5bfe62527e5b244c209159c3:Webogram"
+)
+PUBLIC_API_ID="${PUBLIC_API_PAIRS[0]%%:*}"
+_p="${PUBLIC_API_PAIRS[0]#*:}"; PUBLIC_API_HASH="${_p%%:*}"; unset _p
+is_public_api_id() { local p; for p in "${PUBLIC_API_PAIRS[@]}"; do [ "${p%%:*}" = "$1" ] && return 0; done; return 1; }
 
 # حالت نصب: normal (پیش‌فرض) | free-hostless | serv00 — ترفندهای هاست رایگان فقط
 # با فلگ صریح؛ سرور معمولی هیچ‌وقت LITE_MODE/سقف ۱۵۰ مگ/رله‌ی توکن/WARP نمی‌گیره
@@ -443,21 +453,22 @@ TELEGRAM_API_ID="${TELEGRAM_API_ID:-${TG_API_ID:-$(envget TELEGRAM_API_ID)}}"
 TELEGRAM_API_HASH="${TELEGRAM_API_HASH:-${TG_API_HASH:-$(envget TELEGRAM_API_HASH)}}"
 if [ "$USE_LOCAL" = "1" ]; then
     API_DEF_ID="$TELEGRAM_API_ID"; API_DEF_HASH="$TELEGRAM_API_HASH"
-    if [ "$API_DEF_ID" = "$PUBLIC_API_ID" ]; then API_DEF_ID=""; API_DEF_HASH=""; fi
+    if is_public_api_id "$API_DEF_ID"; then API_DEF_ID=""; API_DEF_HASH=""; fi
     if [ "$NONINTERACTIVE" != "1" ]; then
         echo ""
         echo "   برای Local Bot API یه api_id/api_hash لازمه (رایگان):"
         echo "     ۱) برو https://my.telegram.org و با شماره‌ی تلگرامت وارد شو"
         echo "     ۲) API development tools → یه اپ بساز (اسم/توضیح دلخواه)"
         echo "     ۳) App api_id (عدد) و App api_hash (۳۲ کاراکتر) رو این‌جا وارد کن"
-        echo "   (Enter خالی = جفت عمومی Telegram Desktop؛ کار می‌کنه ولی جفت اختصاصی امن‌تره)"
+        echo "   (Enter خالی = جفت عمومی کلاینت رسمی تلگرام (اول Android، اگه تلگرام رد کرد بعدی‌ها)؛"
+        echo "    کار می‌کنه ولی ممکنه یه وقتایی تلگرام موقتاً محدودش کنه — جفت اختصاصی مطمئن‌تره)"
     fi
     while :; do
         ask "TELEGRAM_API_ID" "$API_DEF_ID"
         TELEGRAM_API_ID="$ANSWER"
         if [ -z "$TELEGRAM_API_ID" ]; then
             TELEGRAM_API_ID="$PUBLIC_API_ID"; TELEGRAM_API_HASH="$PUBLIC_API_HASH"
-            warn "از جفت عمومی Telegram Desktop استفاده می‌شه — بعداً با اجرای دوباره‌ی همین دستور عوضش کن."
+            warn "جفت شخصی نداری؛ از جفت عمومی Telegram Android (api_id $PUBLIC_API_ID) استفاده می‌شه و اگه تلگرام ردش کنه خودکار جفت عمومی بعدی امتحان می‌شه. هر وقت جفت خودت رو از my.telegram.org گرفتی همین دستور رو دوباره بزن."
             break
         fi
         if [[ ! "$TELEGRAM_API_ID" =~ ^[0-9]{3,12}$ ]]; then
@@ -824,6 +835,32 @@ WantedBy=multi-user.target
                 info "منتظر آماده شدن سرور محلی روی 127.0.0.1:${BOT_API_PORT} ..."
                 if wait_bot_api; then LOCAL_READY=1; ok "Local Bot API Server بالاست (سرویس systemd: $BOT_API_UNIT)."
                 else fail "سرور محلی جواب نداد:"; journalctl -u "$BOT_API_UNIT" -n 15 --no-pager 2>/dev/null | sed 's/^/     /' || true; fi
+                # لاگین بات روی سرور محلی (قبل از هر logOut از ابر). با جفت عمومی، اگه رد شد بعدی.
+                if [ "$LOCAL_READY" = "1" ] && [ -n "$BOT_TOKEN" ] && [ "$SKIP_TOKEN_CHECK" != "1" ]; then
+                    LOGIN_OK=0
+                    if is_public_api_id "$TELEGRAM_API_ID"; then ROT=("${PUBLIC_API_PAIRS[@]}"); else ROT=("$TELEGRAM_API_ID:$TELEGRAM_API_HASH:personal"); fi
+                    for pair in "${ROT[@]}"; do
+                        pid="${pair%%:*}"; rest="${pair#*:}"; phash="${rest%%:*}"; pname="${rest#*:}"
+                        if [ "$pid" != "$TELEGRAM_API_ID" ]; then
+                            info "امتحان جفت عمومی $pname (api_id $pid) ..."
+                            TELEGRAM_API_ID="$pid"; TELEGRAM_API_HASH="$phash"
+                            umask 077; printf 'TELEGRAM_API_ID=%s\nTELEGRAM_API_HASH=%s\n' "$TELEGRAM_API_ID" "$TELEGRAM_API_HASH" > /etc/downloader_bot/bot-api.env; umask 022
+                            systemctl stop "$BOT_API_UNIT" || true
+                            rm -rf "${BOT_API_DIR:?}/${BOT_TOKEN%%:*}:"* 2>/dev/null || true
+                            systemctl start "$BOT_API_UNIT" || true
+                            wait_bot_api || continue
+                        fi
+                        code="$(curl -s -o /dev/null -w '%{http_code}' -m 60 "http://127.0.0.1:${BOT_API_PORT}/bot${BOT_TOKEN}/getMe" || true)"
+                        if [ "$code" = "200" ]; then LOGIN_OK=1; ok "بات روی سرور محلی لاگین شد (api_id $TELEGRAM_API_ID)."
+                            upsert_env TELEGRAM_API_ID "$TELEGRAM_API_ID"; upsert_env TELEGRAM_API_HASH "$TELEGRAM_API_HASH"; break; fi
+                        warn "سرور محلی لاگین بات رو با api_id $pid رد کرد (HTTP $code)."
+                        [ "$code" = "401" ] || break
+                    done
+                    if [ "$LOGIN_OK" != "1" ]; then
+                        LOCAL_READY=0
+                        fail "لاگین بات روی Local Bot API نشد — بات روی سرور ابری می‌مونه (logOut نمی‌شه). جفت شخصی از my.telegram.org بذار و دوباره اجرا کن."
+                    fi
+                fi
             else
                 warn "systemd نیست — سرویس Local Bot API ساخته نشد."
             fi

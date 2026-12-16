@@ -8,8 +8,10 @@
      ← دانلود از ایمیج رسمی aiogram/telegram-bot-api روی Docker Hub (بدون Docker و
      بدون root: فقط لایه‌ها با HTTP گرفته می‌شن و باینری + کتابخونه‌های musl‌ش
      استخراج می‌شه و با لودر musl خودش اجرا می‌شه، روی Debian/Ubuntu/glibc هم کار می‌کنه).
-  ۲) با api_id/api_hash عمومی Telegram Desktop (قابل بازنویسی با TELEGRAM_API_ID /
-     TELEGRAM_API_HASH) در حالت --local روی پورت LOCAL_BOT_API_URL اجراش می‌کنه.
+  ۲) با api_id/api_hash شخصی (TELEGRAM_API_ID / TELEGRAM_API_HASH) یا اگه نباشه با
+     جفت‌های عمومی کلاینت‌های رسمی تلگرام (PUBLIC_API_PAIRS، از سورس باز خودشون) در حالت
+     --local روی پورت LOCAL_BOT_API_URL اجراش می‌کنه. اگه تلگرام لاگین بات رو با یه جفت
+     عمومی رد کنه (401، مثلاً API_ID_PUBLISHED_FLOOD) جفت عمومی بعدی رو امتحان می‌کنه.
   ۳) صبر می‌کنه تا سالم بشه، بعد ادامه.
   ۴) یه نخ ناظر هر چند ثانیه سلامتش رو چک می‌کنه و اگه مرد دوباره بالا میارتش.
 اگه هر کدوم از این‌ها نشد (معماری ناشناخته، دانلود ناموفق، ...)، با یه لاگ واضح به
@@ -44,9 +46,36 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlparse
 
-# جفت عمومی Telegram Desktop (تو سورس باز تلگرام منتشر شده) - همون deploy.sh
-PUBLIC_API_ID = "17349"
-PUBLIC_API_HASH = "344583e45741c457fe1862106095a5eb"
+# جفت‌های عمومی api_id/api_hash که خود تلگرام تو سورس باز کلاینت‌های رسمیش منتشر کرده
+# (برای وقتی کاربر جفت شخصی از my.telegram.org نداره). همه 2026-12-16 با
+# telegram-bot-api 10.5 لاگین بات رو قبول کردن. ترتیب = ترتیب امتحان.
+#   Android:  DrKLO/Telegram  TMessagesProj/.../messenger/BuildVars.java (APP_ID/APP_HASH)
+#   iOS:      TelegramMessenger/Telegram-iOS  build-system/appstore-configuration.json
+#   Desktop:  telegramdesktop/tdesktop  Telegram/SourceFiles/config.h (ApiId/ApiHash)
+#   Web K:    morethanwords/tweb  .env (VITE_API_ID/VITE_API_HASH)
+#   Webogram: zhukov/webogram  app/js/lib/config.js
+PUBLIC_API_PAIRS = (
+    ("4", "014b35b6184100b085b0d0572f9b5103", "Telegram Android"),
+    ("8", "7245de8e747a0d6fbe11f7cc14fcc0bb", "Telegram iOS"),
+    ("17349", "344583e45741c457fe1862106095a5eb", "Telegram Desktop"),
+    ("1025907", "452b0359b988148995f22ff0f4229750", "Telegram Web K"),
+    ("2496", "8da85b0d5bfe62527e5b244c209159c3", "Webogram"),
+)
+PUBLIC_API_ID, PUBLIC_API_HASH = PUBLIC_API_PAIRS[0][:2]
+_PUBLIC_IDS = {p[0] for p in PUBLIC_API_PAIRS}
+
+
+def api_pairs(env) -> list[tuple[str, str, str]]:
+    """جفت‌هایی که باید به ترتیب امتحان بشن: جفت شخصی کاربر به‌تنهایی، وگرنه همه‌ی عمومی‌ها
+    (اگه کاربر یکی از عمومی‌ها رو گذاشته باشه، اون اول و بقیه بعدش)."""
+    uid = (env.get("TELEGRAM_API_ID") or "").strip()
+    uhash = (env.get("TELEGRAM_API_HASH") or "").strip()
+    if uid and uhash and uid not in _PUBLIC_IDS:
+        return [(uid, uhash, "personal")]
+    pairs = list(PUBLIC_API_PAIRS)
+    if uid in _PUBLIC_IDS:
+        pairs.sort(key=lambda p: p[0] != uid)
+    return pairs
 DEFAULT_IMAGE = "aiogram/telegram-bot-api:latest"
 REGISTRY = "https://registry-1.docker.io"
 AUTH_URL = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
@@ -257,8 +286,10 @@ class LocalBotApiServer:
 
     def __init__(self, env, url: str, cache: Path, prefix: list[str],
                  popen: Callable[..., subprocess.Popen] = subprocess.Popen,
-                 health: Callable[[str], bool] = is_healthy):
+                 health: Callable[[str], bool] = is_healthy,
+                 api_pair: Optional[tuple] = None):
         self.env = env
+        self.api_pair = api_pair or api_pairs(env)[0]
         self.url = url
         self.port = parse_url(url)[1]
         self.cache = cache
@@ -275,9 +306,31 @@ class LocalBotApiServer:
 
     def _child_env(self) -> dict:
         e = {k: v for k, v in os.environ.items() if k not in ("BOT_TOKEN",)}
-        e["TELEGRAM_API_ID"] = (self.env.get("TELEGRAM_API_ID") or "").strip() or PUBLIC_API_ID
-        e["TELEGRAM_API_HASH"] = (self.env.get("TELEGRAM_API_HASH") or "").strip() or PUBLIC_API_HASH
+        e["TELEGRAM_API_ID"], e["TELEGRAM_API_HASH"] = self.api_pair[0], self.api_pair[1]
         return e
+
+    def kill(self) -> None:
+        try:
+            if self.proc is not None:
+                self.proc.kill()
+                try:
+                    self.proc.wait(timeout=10)
+                except Exception:  # noqa: BLE001
+                    pass
+        except OSError:
+            pass
+
+    def wipe_bot_state(self, token: str) -> None:
+        """دیتابیس TDLib بات (پوشه‌ی <work>/<token>) رو پاک کن تا جفت بعدی تمیز لاگین کنه."""
+        bot_id = (token or "").split(":", 1)[0]
+        if not bot_id:
+            return
+        try:
+            for d in Path(self.work_dir).iterdir():
+                if d.is_dir() and not d.is_symlink() and d.name.split(":", 1)[0] == bot_id:
+                    shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
 
     def start(self) -> None:
         self.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -415,23 +468,28 @@ def ensure_local_bot_api(env=None, *, supervise: bool = True,
             return _fallback(env, f"دانلود باینری ناموفق: {type(e).__name__}: {str(e)[:120]}")
         if not prefix:
             return _fallback(env, f"معماری پشتیبانی‌نشده: {platform.system()}/{platform.machine()}")
-        srv = LocalBotApiServer(env, url, cache, prefix, popen=popen, health=health)
-        srv.start()
-        if not srv.wait_healthy(wait_seconds):
-            try:
-                if srv.proc is not None:
-                    srv.proc.kill()
-            except OSError:
-                pass
-            return _fallback(env, "سرور بالا نیومد (لاگ: telegram-bot-api/server.log زیر پوشه‌ی داده)")
-        if check(url, token):
-            # قبل از هر logOut از ابر: اگه سرور محلی بات رو قبول نکرد، همون ابری می‌مونیم
-            try:
-                if srv.proc is not None:
-                    srv.proc.kill()
-            except OSError:
-                pass
-            return _fallback(env, "سرور محلی لاگین بات رو رد کرد (401؛ مثلاً API_ID_PUBLISHED_FLOOD روی api_id عمومی - TELEGRAM_API_ID/HASH شخصی بذار)")
+        pairs = api_pairs(env)
+        srv = None
+        for i, pair in enumerate(pairs):
+            srv = LocalBotApiServer(env, url, cache, prefix, popen=popen, health=health, api_pair=pair)
+            if i:
+                srv.wipe_bot_state(token)
+            srv.start()
+            if not srv.wait_healthy(wait_seconds):
+                srv.kill()
+                return _fallback(env, "سرور بالا نیومد (لاگ: telegram-bot-api/server.log زیر پوشه‌ی داده)")
+            if not check(url, token):
+                break
+            # قبل از هر logOut از ابر: اگه سرور محلی بات رو قبول نکرد، جفت بعدی؛ آخرش ابری
+            srv.kill()
+            _log(f"لاگین بات با api_id {pair[0]} ({pair[2]}) رد شد (401، مثلاً API_ID_PUBLISHED_FLOOD)")
+            if i + 1 == len(pairs):
+                return _fallback(env, "سرور محلی لاگین بات رو با همه‌ی جفت‌های api_id رد کرد (401) - TELEGRAM_API_ID/HASH شخصی بذار")
+            for _ in range(20):  # تا پورت آزاد بشه
+                if not health(url):
+                    break
+                time.sleep(0.5)
+        _log(f"api_id {srv.api_pair[0]} ({srv.api_pair[2]})")
         env["BOT_API_LOCAL_FILES_DIR"] = str(srv.work_dir)
         env[_ENSURED_ENV] = "1"
         _server = srv

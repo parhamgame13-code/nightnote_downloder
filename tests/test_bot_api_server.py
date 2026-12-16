@@ -289,3 +289,40 @@ def test_login_refused_only_on_401(monkeypatch):
         monkeypatch.setattr(bas.urllib.request, "build_opener", lambda *a, e=exc: Op(e))
         assert bas.login_refused("http://127.0.0.1:8081", "1:x") is want
     assert bas.login_refused("http://127.0.0.1:8081", "") is False
+
+
+def test_public_pair_rotation_on_refused_login(tmp_path):
+    # جفت اول (Android) رد شد → جفت دوم امتحان می‌شه و همون می‌مونه، بدون fallback
+    env = {"DATA_DIR": str(tmp_path), "BOT_TOKEN": "123:abc", "MAX_FILE_SIZE_MB": "400"}
+    stale = tmp_path / "w" / "123:abc"
+    stale.mkdir(parents=True)
+    env["BOT_API_LOCAL_FILES_DIR"] = str(tmp_path / "w")
+    answers = iter([True, False])
+    pop = Recorder()
+    health = iter([False, True, False, True])  # اول خالی، بالا، بعد kill آزاد، دوباره بالا
+    res = bas.ensure_local_bot_api(env, arch="amd64", downloader=_fake_downloader([]), popen=pop,
+                                   health=lambda u: next(health, True), supervise=False,
+                                   wait_seconds=1, login_check=lambda u, t: next(answers))
+    assert res == "started"
+    ids = [kw["env"]["TELEGRAM_API_ID"] for _, kw in pop.calls]
+    assert ids == [bas.PUBLIC_API_PAIRS[0][0], bas.PUBLIC_API_PAIRS[1][0]]
+    assert not stale.exists()  # دیتابیس TDLib جفت قبلی پاک شد
+    assert env["MAX_FILE_SIZE_MB"] == "400" and env.get("USE_LOCAL_BOT_API_SERVER") != "false"
+
+
+def test_personal_pair_is_not_rotated(tmp_path):
+    env = {"DATA_DIR": str(tmp_path), "BOT_TOKEN": "123:abc",
+           "TELEGRAM_API_ID": "999", "TELEGRAM_API_HASH": "h" * 32}
+    pop = Recorder()
+    health = iter([False, True])
+    res = bas.ensure_local_bot_api(env, arch="amd64", downloader=_fake_downloader([]), popen=pop,
+                                   health=lambda u: next(health, True), supervise=False,
+                                   wait_seconds=1, login_check=lambda u, t: True)
+    assert res == "fallback" and len(pop.calls) == 1
+
+
+def test_api_pairs_order():
+    assert [p[0] for p in bas.api_pairs({})] == [p[0] for p in bas.PUBLIC_API_PAIRS]
+    assert bas.api_pairs({"TELEGRAM_API_ID": "17349", "TELEGRAM_API_HASH": "x"})[0][0] == "17349"
+    assert len(bas.api_pairs({"TELEGRAM_API_ID": "17349", "TELEGRAM_API_HASH": "x"})) == len(bas.PUBLIC_API_PAIRS)
+    assert bas.api_pairs({"TELEGRAM_API_ID": "5", "TELEGRAM_API_HASH": "y"}) == [("5", "y", "personal")]
