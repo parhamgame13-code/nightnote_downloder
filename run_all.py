@@ -211,6 +211,17 @@ def main() -> int:
     except Exception as e:
         print(f"[run_all] چک Local Bot API ناموفق: {type(e).__name__}", flush=True)
 
+    # مسیر جایگزین یوتیوب (بات‌چک روی IP دیتاسنتر): SOCKS5 محلی روی Cloudflare WARP (WARP_PROXY=1)
+    try:
+        from utils.warp_proxy import ensure as _warp_ensure
+
+        _warp = _warp_ensure(os.environ.get("DATA_DIR"))
+        if _warp and not os.environ.get("YT_FALLBACK_PROXY"):
+            os.environ["YT_FALLBACK_PROXY"] = _warp
+        print(f"[run_all] WARP: {_warp or 'off'}", flush=True)
+    except Exception as e:
+        print(f"[run_all] WARP ناموفق: {type(e).__name__}", flush=True)
+
     run_logs_dir = _writable_logs_dir()
     processes = _build_process_list()
     if not processes:

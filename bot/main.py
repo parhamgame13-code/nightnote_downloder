@@ -4326,6 +4326,15 @@ async def _check_instagram_cookie_freshness():
 async def main():
     logger.info("🚀 بات شروع می‌شود...")
 
+    # هاست بدون دیسک دائمی (Hostless رایگان): دیتابیس + کوکی‌ها از اسنپ‌شات Redis (DB_SNAPSHOT=1)
+    try:
+        from utils import db_snapshot as _dbsnap
+        _r = _dbsnap.restore()
+        if _r != "skip":
+            logger.info(f"اسنپ‌شات دیتابیس: {_r}")
+    except Exception as e:
+        logger.warning(f"برگردوندن اسنپ‌شات دیتابیس: {type(e).__name__}")
+
     # حالت سبک: تسک‌های Celery داخل همین پروسه (بدون worker/beat/Redis)
     from worker import lite as _lite
     _lite.install()
@@ -4376,6 +4385,19 @@ async def main():
     except Exception as e:
         logger.warning(f"صف NightNote Vault شروع نشد: {type(e).__name__}")
 
+    # اسنپ‌شات دوره‌ای دیتابیس تو Redis (DB_SNAPSHOT=1) + صف تست از راه دور (SELFTEST_QUEUE=1)
+    _bg_tasks = []
+    try:
+        from utils import db_snapshot as _dbsnap
+        _bg_tasks.append(asyncio.create_task(_dbsnap.loop()))
+    except Exception as e:
+        logger.warning(f"اسنپ‌شات دیتابیس شروع نشد: {type(e).__name__}")
+    try:
+        from bot import selftest as _selftest
+        _bg_tasks.append(asyncio.create_task(_selftest.run(bot, dp, _start_download_job)))
+    except Exception as e:
+        logger.warning(f"صف selftest شروع نشد: {type(e).__name__}")
+
     logger.info("🔄 polling شروع شد...")
     try:
         await dp.start_polling(
@@ -4386,6 +4408,11 @@ async def main():
     except KeyboardInterrupt:
         logger.info("⏹️ بات متوقف شد")
     finally:
+        try:
+            from utils import db_snapshot as _dbsnap
+            await asyncio.to_thread(_dbsnap.snapshot_now)
+        except Exception:
+            pass
         await close_db()
         await bot.session.close()
 
