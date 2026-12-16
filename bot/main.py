@@ -2945,6 +2945,10 @@ async def handle_message(message: types.Message):
                     file_type = (
                         FileType.VIDEO if instagram_post.items[0].type == "video" else FileType.PHOTO
                     )
+                # کاروسل (چند آیتم، حتی همه ویدیو): مسیر آلبوم/اسلایدشو که همه‌ی آیتم‌ها
+                # رو می‌فرسته؛ مسیر yt-dlp فقط یه فایل تحویل می‌ده
+                if instagram_post and len(instagram_post.items) > 1:
+                    file_type = FileType.PHOTO
                 # اگه هم yt-dlp هم instagram_post هیچی ندادن، همون پیش‌فرض
                 # اولیه (VIDEO) می‌مونه - امن‌تره چون اکثر لینک‌های اینستاگرامی
                 # که کاربرا می‌فرستن ویدیو/ریل هستن.

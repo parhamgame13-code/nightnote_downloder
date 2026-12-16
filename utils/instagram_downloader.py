@@ -192,7 +192,9 @@ def _largest(candidates) -> Optional[str]:
     ]
     if not usable:
         return None
-    best = max(usable, key=lambda c: _num(c.get("width")) * _num(c.get("height")))
+    # پاسخ GraphQL جدید (xig_polaris_media) عرض/ارتفاع نداره؛ اون‌وقت نوع کمتر
+    # (101 = بالاترین کیفیت، 102/103 = پایین‌تر) ملاکه
+    best = max(usable, key=lambda c: (_num(c.get("width")) * _num(c.get("height")), -_num(c.get("type"))))
     return best["url"]
 
 
@@ -224,7 +226,8 @@ def _parse_media_item(item) -> Optional[InstagramMediaItem]:
     return None
 
 
-async def _fetch_via_api(media_id: int, cookie_file: Optional[str]) -> Optional[dict]:
+async def _fetch_via_api(media_id: int, cookie_file: Optional[str], proxy: Optional[str] = None,
+                         state: Optional["_LayerState"] = None) -> Optional[dict]:
     cookies = _load_cookies(cookie_file)
     headers = {
         "User-Agent": USER_AGENT,
@@ -240,11 +243,15 @@ async def _fetch_via_api(media_id: int, cookie_file: Optional[str]) -> Optional[
     # همون endpoint زیر دامنه‌ی www هنوز کار می‌کنه - این دقیقاً همون مسیریه که
     # خودِ yt-dlp هم برای گرفتن JSON metadata ازش استفاده می‌کنه و موفقه.
     url = f"https://www.instagram.com/api/v1/media/{media_id}/info/"
+    client_kwargs = {"proxy": proxy} if proxy else {}
     async with httpx.AsyncClient(
-        headers=headers, cookies=cookies, timeout=20.0, follow_redirects=True, event_hooks=_safe_hooks()
+        headers=headers, cookies=cookies, timeout=20.0, follow_redirects=True, event_hooks=_safe_hooks(),
+        **client_kwargs,
     ) as client:
         resp = await client.get(url)
         if resp.status_code != 200:
+            if state is not None:
+                state.note(resp.status_code, resp.text[:300] if resp.text else "")
             # قبلاً اینجا فقط None برمی‌گشت و هیچ اثری تو لاگ نمی‌ذاشت - وقتی
             # هم yt-dlp و هم این API فیل می‌شدن، هیچ سرنخی نداشتیم که این
             # مسیر چرا رد شده (کوکی منقضی؟ چالش امنیتی؟ ریت‌لیمیت؟). حالا
@@ -443,6 +450,264 @@ async def _fetch_via_embed(url: str, cookie_file: Optional[str] = None) -> Optio
         return result
 
 
+# ---------------------------------------------------------------- لایه‌های جدید (۲۰۲۶-۱۲)
+# از IP دیتاسنتر، API داخلی (media/info) زیاد 401 «Please wait a few minutes» می‌ده و صفحه‌ی
+# embed هم دیگه JSON نداره (رندر سمت کلاینت). لایه‌های زیر به ترتیب امتحان می‌شن و
+# پیش‌نمایش کوچیک (کاور/فریم اول ویدیو) هیچ‌وقت «موفق» حساب نمی‌شه.
+
+_RATE_LIMIT_MARKERS = ("Please wait a few minutes", "rate limit", "Too Many Requests")
+_POLARIS_DOC_ID = "27130156389949648"   # PolarisLoggedOutDesktopWWWPostRootContentQuery (مثل yt-dlp)
+# آینه‌های عمومی InstaFix (بدون لاگین): /videos/<code>/<n> و /images/<code>/<n> به فایل
+# اصلی روی CDN خودِ اینستاگرام ریدایرکت می‌کنن (کیفیت اصلی، نه کپی فشرده)
+_DEFAULT_MIRRORS = ("www.uuinstagram.com", "eeinstagram.com", "toinstagram.com")
+_MEDIA_CDN_DOMAINS = ("cdninstagram.com", "fbcdn.net")
+
+
+class _LayerState:
+    """وضعیت مشترک لایه‌ها تو یه درخواست (فعلاً: آیا ریت‌لیمیت دیدیم)."""
+
+    def __init__(self):
+        self.rate_limited = False
+
+    def note(self, status: int, body: str) -> None:
+        if status == 429 or (status in (401, 403) and any(m in (body or "") for m in _RATE_LIMIT_MARKERS)):
+            self.rate_limited = True
+
+
+def _is_media_cdn(url: str) -> bool:
+    return any(url_host_matches(url or "", d) for d in _MEDIA_CDN_DOMAINS)
+
+
+def _efg_tag(url: str) -> str:
+    """تگ vencode داخل پارامتر efg (base64 JSON) - مثلاً «...video_first_frame_thumbnail...»."""
+    import base64
+    from urllib.parse import parse_qs, urlparse
+
+    try:
+        raw = parse_qs(urlparse(url).query).get("efg", [""])[0]
+        if not raw:
+            return ""
+        raw += "=" * (-len(raw) % 4)
+        return str(json.loads(base64.urlsafe_b64decode(raw)).get("vencode_tag") or "")
+    except Exception:
+        return ""
+
+
+def is_preview_url(url: str) -> bool:
+    """True برای کاور/فریم اول ویدیو یا تامبنیل کوچیک (s150x150، p320x320 و ...)."""
+    tag = _efg_tag(url).lower()
+    if "thumbnail" in tag or "first_frame" in tag or "cover_frame" in tag:
+        return True
+    m = re.search(r"[?&]stp=[^&]*?(?:^|[_=.-])[sp](\d{2,4})x(\d{2,4})", url or "")
+    return bool(m and max(int(m.group(1)), int(m.group(2))) < 600)
+
+
+def _post_is_complete(post: Optional["InstagramPost"], url: str) -> bool:
+    """پست واقعی (نه پیش‌نمایش): ریل حتماً ویدیو داره و هیچ آیتمی کاور/تامبنیل نیست."""
+    if not post or not post.items:
+        return False
+    if _is_reel_url(url) and not any(i.type == "video" for i in post.items):
+        return False
+    return not any(i.type == "photo" and is_preview_url(i.url) for i in post.items)
+
+
+def _fallback_proxies() -> list[str]:
+    """خروجی جایگزین وقتی IP سرور ریت‌لیمیت شده: IG_FALLBACK_PROXY (با کاما)، بعد WARP
+    (YT_FALLBACK_PROXY که run_all.py ست می‌کنه)، بعد GEO_PROXY."""
+    import os
+
+    out: list[str] = []
+    for raw in (os.environ.get("IG_FALLBACK_PROXY", ""), os.environ.get("YT_FALLBACK_PROXY", ""),
+                os.environ.get("GEO_PROXY", "")):
+        for p in (raw or "").split(","):
+            p = p.strip()
+            if p and p not in out:
+                out.append(p)
+    return out
+
+
+async def _fetch_via_polaris(url: str, proxy: Optional[str] = None,
+                             state: Optional[_LayerState] = None) -> Optional[InstagramPost]:
+    """GraphQL عمومی وب (همون که خودِ instagram.com برای بازدیدکننده‌ی لاگین‌نکرده می‌زنه).
+    نیاز به TLS مرورگر واقعی داره (curl_cffi impersonate)؛ بدون curl_cffi رد می‌شه."""
+    shortcode = extract_shortcode(url)
+    media_id = shortcode_to_media_id(shortcode) if shortcode else None
+    if not media_id:
+        return None
+    try:
+        from curl_cffi.requests import AsyncSession
+    except Exception:
+        logger.info("curl_cffi نصب نیست؛ لایه‌ی GraphQL اینستاگرام رد شد")
+        return None
+    api_headers = {
+        "X-IG-App-ID": APP_ID, "X-ASBD-ID": "359341", "X-IG-WWW-Claim": "0",
+        "Origin": "https://www.instagram.com", "Accept": "*/*",
+    }
+    kwargs = {"impersonate": "chrome", "timeout": 25}
+    if proxy:
+        kwargs["proxy"] = proxy
+    async with AsyncSession(**kwargs) as s:
+        r = await s.get("https://www.instagram.com/")
+        m = re.search(r'<script\b[^>]*\bid="__eqmc"[^>]*>(\{.*?\})</script>', r.text or "")
+        lsd = None
+        if m:
+            try:
+                lsd = json.loads(m.group(1)).get("l")
+            except Exception:
+                lsd = None
+        if not lsd:
+            m = re.search(r'\["LSD",\[\],\{"token":"([^"]+)"', r.text or "")
+            lsd = m.group(1) if m else None
+        if not lsd:
+            logger.warning(f"GraphQL اینستاگرام: توکن LSD پیدا نشد (کد {r.status_code})")
+            if state:
+                state.note(r.status_code, r.text[:300])
+            return None
+        rr = await s.get(
+            "https://www.instagram.com/api/v1/web/get_ruling_for_content/",
+            params={"content_type": "MEDIA", "target_id": str(media_id)}, headers=api_headers,
+        )
+        csrf = s.cookies.get("csrftoken")
+        headers = {
+            **api_headers,
+            "X-FB-Friendly-Name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+            "X-FB-LSD": lsd, "X-Requested-With": "XMLHttpRequest",
+            "Referer": f"https://www.instagram.com/p/{shortcode}/",
+        }
+        if csrf and rr.status_code == 200:
+            headers["X-CSRFToken"] = csrf
+        resp = await s.post("https://www.instagram.com/api/graphql", headers=headers, data={
+            "lsd": lsd, "fb_api_caller_class": "RelayModern",
+            "fb_api_req_friendly_name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+            "server_timestamps": "true",
+            "variables": json.dumps({"media_id": str(media_id)}, separators=(",", ":")),
+            "doc_id": _POLARIS_DOC_ID,
+        })
+        if resp.status_code != 200:
+            if state:
+                state.note(resp.status_code, resp.text[:300])
+            logger.warning(f"GraphQL اینستاگرام برای {shortcode} با کد {resp.status_code} رد شد")
+            return None
+        try:
+            media = _as_dict(_as_dict(_as_dict(resp.json()).get("data")).get("xig_polaris_media"))
+        except Exception:
+            media = {}
+    product = _as_dict(media.get("if_not_gated_logged_out"))
+    if not product:
+        logger.warning(f"GraphQL اینستاگرام برای {shortcode} مدیایی نداد (پست خصوصی/محدود یا ریت‌لیمیت)")
+        return None
+    return _parse_api_data({"items": [product]})
+
+
+async def _fetch_via_mirrors(url: str, max_items: int = 20) -> Optional[InstagramPost]:
+    """آینه‌های عمومی InstaFix: هر آیتم کاروسل با /videos/<code>/<n> یا /images/<code>/<n>
+    به فایل اصلی روی CDN اینستاگرام ریدایرکت می‌شه. فقط مقصد CDN خودِ اینستاگرام قبول می‌شه."""
+    import os
+    from urllib.parse import urlparse
+
+    shortcode = extract_shortcode(url)
+    if not shortcode:
+        return None
+    mirrors = [m.strip() for m in (os.environ.get("IG_MIRRORS") or ",".join(_DEFAULT_MIRRORS)).split(",") if m.strip()]
+    headers = {"User-Agent": "TelegramBot (like TwitterBot)"}
+    async with httpx.AsyncClient(headers=headers, timeout=20.0, follow_redirects=False) as client:
+        for host in mirrors:
+            items: list[InstagramMediaItem] = []
+            caption = None
+            try:
+                page = await client.get(f"https://{host}/p/{shortcode}/")
+                if page.status_code == 200:
+                    caption = _extract_og_description_caption(page.text)
+                for n in range(1, max_items + 1):
+                    found = None
+                    for kind, typ in (("videos", "video"), ("images", "photo")):
+                        r = await client.get(f"https://{host}/{kind}/{shortcode}/{n}")
+                        loc = r.headers.get("location", "")
+                        if r.status_code in (301, 302, 303, 307, 308) and _is_media_cdn(loc):
+                            # آینه وقتی ویدیو رو نتونه بگیره، از /videos/ هم به کاور jpg
+                            # ریدایرکت می‌کنه؛ ویدیو فقط وقتی مسیرش .mp4 ـه (کاور = پیش‌نمایش → رد)
+                            is_mp4 = urlparse(loc).path.lower().endswith(".mp4")
+                            found = InstagramMediaItem(type="video" if is_mp4 else "photo", url=loc)
+                            break
+                    if not found:
+                        break
+                    items.append(found)
+            except Exception as e:
+                logger.warning(f"آینه‌ی اینستاگرام {host} ناموفق: {type(e).__name__}: {e}")
+                items = []
+            if items:
+                post = InstagramPost(items=items, caption=caption)
+                if _post_is_complete(post, url):
+                    logger.info(f"اینستاگرام {shortcode}: {len(items)} آیتم از آینه‌ی {host}")
+                    return post
+                logger.warning(f"آینه‌ی {host} برای {shortcode} فقط کاور/پیش‌نمایش داد - آینه‌ی بعدی")
+    return None
+
+
+async def _fetch_via_ytdlp(url: str, cookie_file: Optional[str] = None,
+                           proxy: Optional[str] = None) -> Optional[InstagramPost]:
+    """yt-dlp -J (اکسترکتور خودش؛ کوکی/پراکسی اگه باشه). از هر آیتم فرمت progressive
+    (ویدیو+صدا تو یه فایل mp4، بدون نیاز به ادغام) برداشته می‌شه."""
+    import asyncio
+    import sys
+
+    cmd = [sys.executable, "-m", "yt_dlp", "-J", "--no-warnings", "--socket-timeout", "20"]
+    if cookie_file:
+        cmd += ["--cookies", cookie_file]
+    if proxy:
+        cmd += ["--proxy", proxy]
+    cmd.append(url)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=90)
+    except Exception as e:
+        logger.warning(f"yt-dlp -J اینستاگرام ناموفق: {type(e).__name__}")
+        return None
+    if proc.returncode != 0 or not out:
+        logger.warning(f"yt-dlp -J اینستاگرام: {(err or b'').decode(errors='ignore')[-200:]}")
+        return None
+    try:
+        info = json.loads(out)
+    except Exception:
+        return None
+    entries = info.get("entries") if info.get("_type") == "playlist" else [info]
+    items: list[InstagramMediaItem] = []
+    for e in entries or []:
+        e = _as_dict(e)
+        fmts = [f for f in _as_list(e.get("formats")) if isinstance(f, dict) and f.get("url")]
+        prog = [f for f in fmts if not str(f.get("format_id", "")).startswith("dash-")
+                and f.get("vcodec") != "none" and f.get("ext") == "mp4"]
+        if prog:
+            best = max(prog, key=lambda f: (_num(f.get("height")) * _num(f.get("width")), -_num(f.get("format_id"))))
+            items.append(InstagramMediaItem(type="video", url=best["url"]))
+        elif isinstance(e.get("url"), str) and e.get("ext") in ("jpg", "jpeg", "webp", "png"):
+            items.append(InstagramMediaItem(type="photo", url=e["url"]))
+    if not items:
+        return None
+    caption = info.get("description") if isinstance(info.get("description"), str) else None
+    return InstagramPost(items=items, caption=caption)
+
+
+async def _image_is_low_res(url: str, min_side: int = 600) -> bool:
+    """دانلود سریع عکس (تا ۳ مگ) و چک ابعاد؛ خطا = محافظه‌کارانه «کم‌کیفیت»."""
+    if is_preview_url(url):
+        return True
+    try:
+        import io
+
+        from PIL import Image
+
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as c:
+            r = await c.get(url)
+        if r.status_code != 200 or not r.content:
+            return True
+        w, h = Image.open(io.BytesIO(r.content)).size
+        return max(w, h) < min_side
+    except Exception:
+        return True
+
+
 def _is_reel_url(url: str) -> bool:
     return url_host_matches(url or "", "instagram.com") and bool(
         re.search(r"instagram\.com/(?:[^/]+/)?(?:reel|reels|tv)/", url or "")
@@ -495,110 +760,152 @@ def _parse_api_data(data) -> Optional[InstagramPost]:
     return InstagramPost(items=items, caption=caption, music_title=music_title, music_url=music_url)
 
 
+_POST_CACHE: dict = {}
+_POST_CACHE_TTL = 600.0   # کارت اطلاعات و دانلود همون پست رو پشت‌سرهم می‌خوان؛ لینک‌های CDN ساعت‌ها معتبرن
+
+
 async def fetch_instagram_post(url: str, cookie_file: Optional[str] = None) -> Optional[InstagramPost]:
-    """
-    عکس/کاروسل/ویدیو + موزیک پس‌زمینه‌ی یه پست اینستاگرام رو مستقیم می‌گیره
-    (بدون yt-dlp). برای پست‌های عمومی نیازی به لاگین نیست.
+    """نسخه‌ی کش‌دار (۱۰ دقیقه) از _fetch_instagram_post_uncached - هر درخواست اضافه به
+    اینستاگرام از IP دیتاسنتر ریسک ریت‌لیمیته."""
+    import time
 
-    ترتیب تلاش‌ها: اول کاملاً بدون کوکی (anonymous)، بعد فقط اگه اون تلاش
-    شکست خورد، با کوکی. علتش: وقتی کوکیِ لاگین‌شده توسط اینستاگرام «مشکوک»
-    تشخیص داده بشه (مثلاً چون از IP یه سرور/دیتاسنتر استفاده می‌شه)، هر
-    درخواستی که اون کوکی رو ببره به‌جای داده‌ی واقعی به یه صفحه‌ی چالش
-    امنیتی (`accounts/update_risky_contactpoint`) ریدایرکت می‌شه - با کد
-    ۲۰۰ ولی بدون هیچ داده‌ی مفیدی، که قبلاً بی‌صدا به شکست کل تابع منجر
-    می‌شد. برای پست‌های عمومی (اکثر لینک‌هایی که کاربرا می‌فرستن) اصلاً
-    نیازی به لاگین نیست - دقیقاً همون فرضی که yt-dlp/متادیتای این پروژه هم
-    از قبل داره و باهاش موفقه (نگاه کن به MetadataExtractor.extract_from_url:
-    اول بدون کوکی، بعد با کوکی به‌عنوان تلاش دوم). این تابع هم حالا همون
-    الگو رو دنبال می‌کنه تا کوکیِ چالش‌خورده باعث نشه پست‌های کاملاً عمومی
-    هم fail بشن.
+    key = extract_shortcode(url) or url
+    hit = _POST_CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < _POST_CACHE_TTL:
+        return hit[1]
+    post = await _fetch_instagram_post_uncached(url, cookie_file)
+    if post is not None:
+        if len(_POST_CACHE) > 200:
+            _POST_CACHE.clear()
+        _POST_CACHE[key] = (time.monotonic(), post)
+    return post
+
+
+async def _fetch_instagram_post_uncached(url: str, cookie_file: Optional[str] = None) -> Optional[InstagramPost]:
     """
+    عکس/کاروسل/ویدیو + موزیک پس‌زمینه‌ی یه پست اینستاگرام (بدون لاگین برای پست عمومی).
+
+    لایه‌ها به ترتیب (اولین نتیجه‌ی «کامل» برنده‌ست؛ کامل = ریل حتماً ویدیو داره و هیچ
+    آیتمی کاور/فریم اول/تامبنیل کوچیک نیست):
+      ۱) API داخلی وب (media/info) بدون کوکی
+      ۲) GraphQL عمومی وب (PolarisLoggedOut...؛ TLS مرورگر با curl_cffi) بدون کوکی
+      ۳) API داخلی با کوکی‌ها (pool؛ بهترین مسیر وقتی کوکی سالم هست - /admin ← 🍪)
+      ۴) وقتی IP سرور ریت‌لیمیت شده (401 «Please wait»/429): مکث کوتاه و همون ۲ و ۱ از
+         خروجی دیگه (IG_FALLBACK_PROXY، WARP یا GEO_PROXY)
+      ۵) آینه‌های عمومی InstaFix (فایل اصلی روی CDN اینستاگرام)
+      ۶) yt-dlp -J (اکسترکتور خودش، با کوکی اگه هست)
+      ۷) صفحه‌ی embed قدیمی (contextJSON)
+      ۸) og:image/og:video صفحه - فقط اگه پیش‌نمایش کم‌کیفیت نباشه
+
+    چرا اول بدون کوکی؟ کوکیِ «مشکوک» (لاگین از IP دیتاسنتر) هر درخواست رو به صفحه‌ی چالش
+    می‌بره؛ پست عمومی اصلاً لاگین نمی‌خواد. استوری فقط با کوکی (از مسیر yt-dlp) میاد.
+    """
+    import asyncio
+
+    state = _LayerState()
     shortcode = extract_shortcode(url)
-    data = None
+    media_id = shortcode_to_media_id(shortcode) if shortcode else None
 
-    def _api_first_item(payload):
-        items = _as_list(_as_dict(payload).get("items"))
-        return items[0] if items else None
-
-    if shortcode:
-        media_id = shortcode_to_media_id(shortcode)
-        if media_id:
-            try:
-                data = await _fetch_via_api(media_id, None)
-            except Exception as e:
-                logger.warning(f"گرفتن اطلاعات پست اینستاگرام از API (anonymous) ناموفق بود: {e}")
-
-            # ریل/ویدیویی که anonymous فقط کاور (image_versions2) برگردونده، یعنی
-            # IP دیتاسنتر محدود شده؛ در این حالت هم باید با کوکی دوباره بگیریم.
-            if _api_first_item(data) is not None and _missing_video(_api_first_item(data), url):
-                logger.warning("اینستاگرام anonymous فقط کاور داد (بدون video_versions)، تلاش با کوکی")
-                data = None
-
-            if _api_first_item(data) is None and cookie_file:
-                for cf in ig_pool.ordered(cookie_file):
-                    try:
-                        data = await _fetch_via_api(media_id, cf)
-                    except Exception as e:
-                        logger.warning(f"گرفتن اطلاعات پست اینستاگرام از API (با کوکی) ناموفق بود: {e}")
-                        data = None
-                    if _api_first_item(data) is not None and not _missing_video(_api_first_item(data), url):
-                        ig_pool.mark_good(cf)
-                        break
-                    ig_pool.mark_bad(cf, "API بدون نتیجه/بدون ویدیو")
-                    data = None
-
-    # داده‌ی API اگه خراب/بدون مدیای قابل‌استفاده بود، به‌جای برگردوندن
-    # خطای خام می‌ریم سراغ embed/HTML (audit 24)
-    parsed_post = _parse_api_data(data)
-    if parsed_post is not None:
-        return parsed_post
-
-    # API داخلی از IP سرور معمولاً 401 require_login می‌ده و سشن کوکی هم
-    # روی همین IP چالش می‌خوره؛ صفحه‌ی embed عمومی بدون لاگین همه‌ی
-    # آیتم‌های کاروسل رو تمام‌قد می‌ده، پس قبل از og:image امتحانش می‌کنیم.
-    result = None
-    try:
-        result = await _fetch_via_embed(url, cookie_file=None)
-    except Exception as e:
-        logger.warning(f"گرفتن اطلاعات پست اینستاگرام از embed (anonymous) ناموفق بود: {e}")
-
-    if not result and cookie_file:
-        for cf in ig_pool.ordered(cookie_file):
-            try:
-                result = await _fetch_via_embed(url, cookie_file=cf)
-            except Exception as e:
-                logger.warning(f"گرفتن اطلاعات پست اینستاگرام از embed (با کوکی) ناموفق بود: {e}")
-                result = None
-            if result:
-                break
-
-    # ریل که فقط عکس کاور گیرمون اومده = شکست؛ کاور رو به‌جای ویدیو نفرست.
-    if result and _is_reel_url(url) and not any(i.type == "video" for i in result.items):
-        logger.warning("embed برای ریل فقط کاور داد - می‌ریم سراغ fallback بعدی")
-        result = None
-
-    if result:
-        return result
-
-    try:
-        result = await _fetch_via_html_fallback(url, cookie_file=None)
-    except Exception as e:
-        logger.warning(f"گرفتن اطلاعات پست اینستاگرام از HTML (anonymous) ناموفق بود: {e}")
-        result = None
-
-    if not result and cookie_file:
-        for cf in ig_pool.ordered(cookie_file):
-            try:
-                result = await _fetch_via_html_fallback(url, cookie_file=cf)
-            except Exception as e:
-                logger.warning(f"گرفتن اطلاعات پست اینستاگرام از HTML (با کوکی) ناموفق بود: {e}")
-                result = None
-            if result:
-                break
-
-    # ریل که فقط عکس کاور گیرمون اومده = شکست؛ کاور رو به‌جای ویدیو نفرست.
-    if result and _is_reel_url(url) and not any(i.type == "video" for i in result.items):
-        logger.warning("برای ریل فقط کاور پیدا شد - به‌عنوان شکست برمی‌گردونیم")
+    def _accept(post, layer: str) -> Optional[InstagramPost]:
+        # نتیجه‌ی ناقص (کاور/فریم اول/تامبنیل) هیچ‌وقت موفق حساب نمی‌شه؛ لایه‌ی بعدی
+        if _post_is_complete(post, url):
+            logger.info(f"اینستاگرام {shortcode}: {len(post.items)} آیتم از لایه‌ی {layer}")
+            return post
+        if post and post.items:
+            logger.warning(f"اینستاگرام {shortcode}: لایه‌ی {layer} فقط پیش‌نمایش/ناقص داد - لایه‌ی بعدی")
         return None
-    return result
 
+    async def _api(cf: Optional[str], proxy: Optional[str] = None) -> Optional[InstagramPost]:
+        if not media_id:
+            return None
+        try:
+            data = await _fetch_via_api(media_id, cf, proxy=proxy, state=state)
+        except Exception as e:
+            logger.warning(f"API اینستاگرام ({'کوکی' if cf else 'anonymous'}) ناموفق: {e}")
+            return None
+        items = _as_list(_as_dict(data).get("items"))
+        if items and _missing_video(items[0], url):
+            logger.warning("API اینستاگرام فقط کاور داد (بدون video_versions)")
+            return None
+        return _parse_api_data(data)
+
+    async def _polaris(proxy: Optional[str] = None) -> Optional[InstagramPost]:
+        try:
+            return await _fetch_via_polaris(url, proxy=proxy, state=state)
+        except Exception as e:
+            logger.warning(f"GraphQL اینستاگرام ناموفق: {type(e).__name__}: {e}")
+            return None
+
+    # ۱ و ۲) بدون کوکی
+    for name, layer in (("api", lambda: _api(None)), ("graphql", lambda: _polaris())):
+        got = _accept(await layer(), name)
+        if got:
+            return got
+
+    # ۳) با کوکی‌ها (pool)
+    if cookie_file and media_id:
+        for cf in ig_pool.ordered(cookie_file):
+            got = _accept(await _api(cf), "api+cookie")
+            if got:
+                ig_pool.mark_good(cf)
+                return got
+            ig_pool.mark_bad(cf, "API بدون نتیجه/بدون ویدیو")
+
+    # ۴) خروجی دیگه وقتی ریت‌لیمیت شدیم (با مکث کوتاه)
+    if state.rate_limited:
+        for proxy in _fallback_proxies():
+            await asyncio.sleep(2)
+            for name, layer in (("graphql@proxy", lambda p=proxy: _polaris(p)),
+                                ("api@proxy", lambda p=proxy: _api(None, p))):
+                got = _accept(await layer(), name)
+                if got:
+                    return got
+
+    # ۵) آینه‌های عمومی
+    try:
+        got = _accept(await _fetch_via_mirrors(url), "mirror")
+        if got:
+            return got
+    except Exception as e:
+        logger.warning(f"آینه‌های اینستاگرام ناموفق: {e}")
+
+    # ۶) yt-dlp
+    for cf in ([None] + (ig_pool.ordered(cookie_file) if cookie_file else [])):
+        got = _accept(await _fetch_via_ytdlp(url, cf), "yt-dlp" + ("+cookie" if cf else ""))
+        if got:
+            return got
+
+    # ۷) embed قدیمی
+    for cf in ([None] + (ig_pool.ordered(cookie_file) if cookie_file else [])):
+        try:
+            got = _accept(await _fetch_via_embed(url, cookie_file=cf), "embed")
+        except Exception as e:
+            logger.warning(f"embed اینستاگرام ناموفق: {e}")
+            got = None
+        if got:
+            return got
+
+    # ۸) og:image/og:video - فقط اگه پیش‌نمایش کم‌کیفیت نباشه
+    for cf in ([None] + (ig_pool.ordered(cookie_file) if cookie_file else [])):
+        try:
+            result = await _fetch_via_html_fallback(url, cookie_file=cf)
+        except Exception as e:
+            logger.warning(f"HTML اینستاگرام ناموفق: {e}")
+            result = None
+        if not result:
+            continue
+        if any(i.type == "video" for i in result.items):
+            got = _accept(result, "og:video")
+            if got:
+                return got
+            continue
+        if not _is_reel_url(url) and not await _image_is_low_res(result.items[0].url):
+            got = _accept(result, "og:image")
+            if got:
+                return got
+        logger.warning("og:image اینستاگرام فقط پیش‌نمایش کم‌کیفیت بود - موفق حساب نمی‌شه")
+        break
+
+    if state.rate_limited:
+        logger.warning(f"اینستاگرام {shortcode}: همه‌ی لایه‌ها رد شدن (IP سرور ریت‌لیمیته؛ کوکی از /admin ← 🍪 کمک می‌کنه)")
+    return None

@@ -1955,6 +1955,15 @@ def download_file(self, job_id: int, quality: str = "best"):
                             new_path = file_path.with_suffix(ext)
                             file_path.rename(new_path)
                             file_path = new_path
+                        # پیش‌نمایش کوچیک (کاور/تامبنیل چند کیلوبایتی) موفقیت نیست
+                        if (
+                            main_item.type == "photo" and file_path and file_path.exists()
+                            and file_path.stat().st_size < 20 * 1024
+                        ):
+                            raise RuntimeError(
+                                "اینستاگرام فقط یه پیش‌نمایش کوچیک داد (احتمالاً محدودیت موقت IP)؛ "
+                                "دوباره بفرست یا ادمین کوکی رو از /admin ← 🍪 تازه کنه"
+                            )
 
                         # موزیک پس‌زمینه (اگه پست داشته باشه) - چون یه job فقط یه
                         # فایل اصلی داره، این رو جدا از صفِ آپلود معمولی، همین‌جا
