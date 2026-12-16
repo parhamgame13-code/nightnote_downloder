@@ -802,8 +802,27 @@ async def _send_long_caption_remainder(sent_message, full_caption: str):
         logger.warning(f"ارسال ادامه‌ی کپشنِ بلند (کش) ناموفق بود: {e}")
 
 
-async def _send_cached_file(target, cached):
-    """ارسال فایل از کش - قابل استفاده هم برای پیام معمولی هم برای callback.message"""
+async def _send_cached_file(target, cached, requester=None):
+    """ارسال فایل از کش - قابل استفاده هم برای پیام معمولی هم برای callback.message.
+    requester: کاربری که درخواست داده (برای ثبت «دوباره فرستاده شد به …» تو انبار)."""
+    sent = await _send_cached_file_inner(target, cached)
+    try:
+        from utils.adult_sites import is_adult_url as _adult
+        if sent is not None and requester is not None and not _adult(cached.source_url or ""):
+            from urllib.parse import urlparse as _up
+            from worker.vault_jobs import info_from_tg_user, mirror_media_bg
+            mirror_media_bg(target.bot, sent, info_from_tg_user(
+                requester, reuse=True, url=cached.source_url,
+                site=(_up(cached.source_url or "").hostname or "").removeprefix("www."),
+                title=cached.title, performer=cached.artist, quality=cached.quality,
+                duration=cached.duration,
+            ))
+    except Exception as e:
+        logger.warning(f"ثبت استفاده‌ی دوباره تو انبار ناموفق: {type(e).__name__}")
+    return sent
+
+
+async def _send_cached_file_inner(target, cached):
     safe_title, body = _cached_caption_header_and_body(cached)
     if cached.file_type == FileType.AUDIO:
         full_caption = f"<b>🎵 {safe_title}</b>\n"
@@ -819,11 +838,6 @@ async def _send_cached_file(target, cached):
             caption = caption[:1010].rstrip() + "…"
         sent = await target.answer_audio(cached.telegram_file_id, caption=caption, parse_mode="HTML")
         await _send_long_caption_remainder(sent, full_caption)
-        try:
-            from worker.vault_jobs import mirror_audio_bg
-            mirror_audio_bg(target.bot, sent, cached.title or "", cached.artist or "")
-        except Exception:
-            pass
     elif cached.file_type == FileType.DOCUMENT:
         full_caption = f"<b>📦 {html.escape(cached.file_name or cached.title or 'فایل')}</b>\n"
         full_caption += body
@@ -842,7 +856,7 @@ async def _send_cached_file(target, cached):
         await _send_long_caption_remainder(sent, full_caption)
     elif cached.file_type == FileType.VIDEO_NOTE:
         # پیام ویدیویی (گرد) توی تلگرام caption قبول نمی‌کنه
-        await target.answer_video_note(cached.telegram_file_id)
+        sent = await target.answer_video_note(cached.telegram_file_id)
     else:
         full_caption = f"<b>🎬 {safe_title}</b>\n"
         if cached.artist:
@@ -856,6 +870,7 @@ async def _send_cached_file(target, cached):
             caption = caption[:1010].rstrip() + "…"
         sent = await target.answer_video(cached.telegram_file_id, caption=caption, parse_mode="HTML")
         await _send_long_caption_remainder(sent, full_caption)
+    return sent
 
 
 @dp.error()
@@ -2821,7 +2836,7 @@ async def handle_message(message: types.Message):
                 cached = await FileCacheCRUD.get_by_hash(cache_session, cache_hash)
 
         if cached and cached.telegram_file_id:
-            await _send_cached_file(message, cached)
+            await _send_cached_file(message, cached, requester=message.from_user)
             # ارسال از کش هم سهمیه می‌خوره: job رزروشده DONE می‌شه و تو
             # شمارش روزانه می‌مونه (قبلاً هیچ jobای ساخته نمی‌شد)
             async with async_session_maker() as done_session:
@@ -3538,7 +3553,7 @@ async def quality_callback(callback: CallbackQuery):
                 await callback.answer("این درخواست لغو شده بود.", show_alert=True)
                 return
             await callback.answer()
-            await _send_cached_file(callback.message, cached)
+            await _send_cached_file(callback.message, cached, requester=callback.from_user)
             try:
                 await callback.message.delete()
             except Exception as e:
@@ -3786,7 +3801,7 @@ async def direct_link_cached_choice_callback(callback: CallbackQuery):
                 await callback.answer("این درخواست لغو شده بود.", show_alert=True)
                 return
             await callback.answer()
-            await _send_cached_file(callback.message, cached)
+            await _send_cached_file(callback.message, cached, requester=callback.from_user)
             try:
                 await callback.message.delete()
             except Exception as e:

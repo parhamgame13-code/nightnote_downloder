@@ -260,9 +260,9 @@ def test_link_handler_never_starts_download_for_adult():
 def test_send_path_no_vault_mirror_no_file_id_no_cache_for_adult():
     src = (ROOT / "worker" / "tasks.py").read_text()
     send = src[src.index("def send_to_telegram"):src.index("def delete_message_task")]
-    assert "if message and not is_adult_url(job.url):" in send
-    m = send.index("mirror_audio_bg(bot, message, job.title")
-    assert "not is_adult_url(job.url)" in send[m - 300:m]
+    m = send.index("mirror_media_bg(bot, message")
+    assert "if not is_adult_url(job.url):" in send[m - 400:m]
+    assert "mirror_audio_bg(bot, message" not in send
     fid = send.index("file_id = None\n", send.index("actual_file_type = FileType.PHOTO"))
     assert "is_adult_url(job.url)" in send[fid - 200:fid]
     assert "if not self_destruct_seconds and not is_adult_url(job.url):" in send
@@ -284,10 +284,14 @@ def test_vault_mirror_skipped_for_adult_audio(monkeypatch):
     """«🎵 فقط آهنگ» از یه ویدیوی ۱۸+ هم به انبار نمی‌ره (گیت سمت فراخواننده)."""
     from worker import vault_jobs
 
-    called = []
-    monkeypatch.setattr(vault_jobs, "mirror_audio_bg", lambda *a, **k: called.append(a))
-    src = (ROOT / "worker" / "tasks.py").read_text()
-    assert src.count("mirror_audio_bg(bot, message, job.title") == 1
+    class Msg:
+        chat = type("C", (), {"id": 1})()
+        audio = type("A", (), {"file_unique_id": "u1", "file_id": "f1", "duration": 200,
+                               "title": "t", "performer": "p", "file_size": 1, "mime_type": "audio/mpeg"})()
+
+    monkeypatch.setattr(vault_jobs, "mirror_enabled", lambda: True)
+    assert asyncio.run(vault_jobs.mirror_media(object(), Msg(), {"url": PH})) is False
+    assert asyncio.run(vault_jobs.mirror_media(object(), Msg(), {"adult": True})) is False
 
 
 # ------------------------------------------------------------------ لینک مستقیم

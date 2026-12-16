@@ -193,7 +193,7 @@ def test_cached_send_counts_quota(main_mod, monkeypatch):
     url = "https://open.spotify.com/track/abc123"
     sent = []
 
-    async def fake_send_cached(message, cached):
+    async def fake_send_cached(message, cached, requester=None):
         sent.append(cached.telegram_file_id)
 
     async def fake_safe(_url):

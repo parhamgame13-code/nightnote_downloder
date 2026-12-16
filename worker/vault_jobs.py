@@ -402,7 +402,10 @@ class VaultJobs:
             me = await self.bot.get_me()
             ch = await self.bot.get_chat(int(vault))
             m = await self.bot.get_chat_member(int(vault), me.id)
-            logger.info(f"[vault] کانال انبار {vault} «{ch.title}» env={'yes' if _env('VAULT_CHAT_ID') else 'no'}: @{me.username} status={m.status} can_post={getattr(m, 'can_post_messages', None)}")
+            _public = bool(getattr(ch, "username", None) or getattr(ch, "active_usernames", None))
+            logger.info(f"[vault] کانال انبار {vault} «{ch.title}» env={'yes' if _env('VAULT_CHAT_ID') else 'no'}: @{me.username} status={m.status} can_post={getattr(m, 'can_post_messages', None)} private={'no' if _public else 'yes'} type={ch.type}")
+            if _public:
+                logger.warning("[vault] ⚠️ کانال انبار عمومیه (یوزرنیم داره) - اطلاعات کاربرها تو کپشن‌ها عمومی می‌شه!")
         except Exception as e:
             logger.warning(f"[vault] تشخیص کانال انبار: {type(e).__name__}: {str(e)[:150]}")
         backoff = 5
@@ -722,55 +725,253 @@ async def _mirror_r():
     return _mirror_redis
 
 
-async def mirror_audio(bot, message, title: str = "", performer: str = "") -> bool:
-    """بعد از ارسال موفقِ یه آهنگ به کاربر صدا زده می‌شه؛ یه کپی تمیز (بدون کپشن) با
-    file_id خودِ پیام تو کانال انبار می‌ذاره. تکراری‌ها (همون فایل یا همون خواننده+عنوان) رد می‌شن.
-    هیچ‌وقت خطا بالا نمی‌ده."""
+VPOST_KEY = "vault:post"  # hash: «u:<file_unique_id>» / «k:<خواننده|عنوان>» → message_id پست انبار
+CAPTION_MAX = 1024
+
+
+def _media_of(message):
+    """(نوع, شیء مدیا) پیام تلگرام؛ (None, None) اگه مدیا نداشت."""
+    for kind in ("audio", "video", "animation", "document", "video_note"):
+        obj = getattr(message, kind, None)
+        if obj:
+            return kind, obj
+    photos = getattr(message, "photo", None)
+    if photos:
+        return "photo", photos[-1]
+    return None, None
+
+
+def _fmt_duration(sec) -> str:
+    try:
+        sec = int(sec or 0)
+    except (TypeError, ValueError):
+        return ""
+    if sec <= 0:
+        return ""
+    h, rem = divmod(sec, 3600)
+    m, s_ = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s_:02d}" if h else f"{m}:{s_:02d}"
+
+
+def tehran_now(ts: Optional[float] = None) -> str:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    dt = datetime.fromtimestamp(ts if ts is not None else time.time(), ZoneInfo("Asia/Tehran"))
+    return dt.strftime("%Y-%m-%d %H:%M") + " (تهران)"
+
+
+def user_line(info: dict) -> str:
+    import html as _h
+    try:
+        uid = int(info.get("user_id") or 0)
+    except (TypeError, ValueError):
+        uid = 0
+    parts = [f"<code>{uid}</code>"]
+    if info.get("username"):
+        parts.append("@" + _h.escape(str(info["username"]).lstrip("@"))[:40])
+    name = " ".join(str(x) for x in (info.get("first_name"), info.get("last_name")) if x).strip()
+    if name:
+        parts.append(_h.escape(name)[:80])
+    return " · ".join(parts)
+
+
+def build_vault_caption(info: dict, max_len: int = CAPTION_MAX) -> str:
+    """کپشن کامل پست انبار (HTML): کاربر درخواست‌دهنده (آیدی/یوزرنیم/نام)،
+    لینک منبع، سایت، عنوان، کیفیت/فرمت، حجم، مدت، زمان (تهران). همیشه ≤ max_len
+    (اول عنوان و بعد لینک کوتاه می‌شن؛ بقیه‌ی فیلدها هیچ‌وقت حذف نمی‌شن)."""
+    import html as _h
+
+    icon = {"audio": "🎵", "photo": "🖼", "document": "📦"}.get(info.get("kind") or "", "🎬")
+    title = str(info.get("title") or "").strip() or "بدون عنوان"
+    url = str(info.get("url") or "").strip()
+    meta = []
+    if info.get("site"):
+        meta.append(f"🌐 {_h.escape(str(info['site']))[:40]}")
+    q = " / ".join(str(x) for x in (info.get("quality"), info.get("fmt")) if x)
+    if q:
+        meta.append(f"🎚 {_h.escape(q)[:40]}")
+    try:
+        mb = float(info.get("size_mb") or 0)
+    except (TypeError, ValueError):
+        mb = 0
+    if mb > 0:
+        meta.append(f"📦 {mb:.1f} MB")
+    d = _fmt_duration(info.get("duration"))
+    if d:
+        meta.append(f"⏱ {d}")
+    tail = (
+        f"👤 {user_line(info)}\n"
+        + (" · ".join(meta) + "\n" if meta else "")
+        + f"🕒 {_h.escape(info.get('when') or tehran_now())}"
+    )
+    if info.get("reuse"):
+        tail += "\n♻️ از کش"
+
+    def assemble(t: str, u: str) -> str:
+        link = f"🔗 {_h.escape(u)}\n" if u else ""
+        return f"{icon} <b>{_h.escape(t)}</b>\n{link}{tail}"
+
+    cap = assemble(title, url)
+    while len(cap) > max_len and len(title) > 21:
+        title = title[: max(20, len(title) - (len(cap) - max_len) - 2)].rstrip() + "…"
+        cap = assemble(title, url)
+    while len(cap) > max_len and len(url) > 41:
+        url = url[: max(40, len(url) - (len(cap) - max_len) - 2)] + "…"
+        cap = assemble(title, url)
+    return cap[:max_len]
+
+
+def reuse_text(info: dict) -> str:
+    import html as _h
+    return f"♻️ دوباره (از کش) فرستاده شد به: {user_line(info)}\n🕒 {_h.escape(info.get('when') or tehran_now())}"
+
+
+async def _vault_chat(r) -> str:
+    vault = _env("VAULT_CHAT_ID")
+    if not vault and r is not None:
+        hit = _mirror_cfg.get("chat")
+        if hit and time.time() - hit[0] < 300:
+            vault = hit[1]
+        else:
+            vault = await r.get("vault:chat_id") or ""
+            _mirror_cfg["chat"] = (time.time(), vault)
+    return vault or ""
+
+
+async def enrich_user(bot, info: dict) -> dict:
+    """نام/نام‌خانوادگی/یوزرنیم فعلی کاربر رو از تلگرام (getChat) پر می‌کنه."""
+    if info.get("_enriched"):
+        return info
+    try:
+        ch = await bot.get_chat(int(info.get("user_id") or 0))
+        info["username"] = getattr(ch, "username", None) or info.get("username")
+        info["first_name"] = getattr(ch, "first_name", None) or info.get("first_name")
+        info["last_name"] = getattr(ch, "last_name", None) or info.get("last_name")
+    except Exception:
+        pass
+    info["_enriched"] = True
+    return info
+
+
+def info_from_tg_user(user, **extra) -> dict:
+    """info از یه aiogram User (کسی که دکمه رو زده/لینک رو فرستاده)."""
+    d = {
+        "user_id": getattr(user, "id", 0),
+        "username": getattr(user, "username", None),
+        "first_name": getattr(user, "first_name", None),
+        "last_name": getattr(user, "last_name", None),
+        "_enriched": True,
+    }
+    d.update(extra)
+    return d
+
+
+async def mirror_media(bot, message, info: Optional[dict] = None) -> bool:
+    """بعد از ارسال موفق به کاربر: یه کپی (با file_id، بدون آپلود دوباره) با کپشن
+    کامل اطلاعات تو کانال انبار. اگه همین فایل (یا همین آهنگ) قبلاً تو انبار پست
+    شده، به‌جای پست تکراری یه ریپلای «دوباره فرستاده شد به …» زیر همون پست.
+    ۱۸+ هیچ‌وقت. هیچ‌وقت خطا بالا نمی‌ده."""
+    info = dict(info or {})
     try:
         if not mirror_enabled() or message is None:
             return False
-        audio = getattr(message, "audio", None)
-        title = title or getattr(audio, "title", "") or ""
-        performer = performer or getattr(audio, "performer", "") or ""
-        if not is_song(audio, title, performer):
+        from utils.adult_sites import is_adult_url
+        if info.get("adult") or (info.get("url") and is_adult_url(str(info["url"]))):
             return False
+        kind, media = _media_of(message)
+        if not media:
+            return False
+        info["kind"] = kind
+        title = info.get("title") or getattr(media, "title", "") or ""
+        performer = info.get("performer") or getattr(media, "performer", "") or ""
+        if kind == "audio" and not is_song(media, title, performer):
+            return False
+        if not info.get("duration"):
+            info["duration"] = getattr(media, "duration", None)
+        if not info.get("size_mb") and getattr(media, "file_size", None):
+            info["size_mb"] = media.file_size / (1024 * 1024)
+        if not info.get("fmt"):
+            mime = getattr(media, "mime_type", None) or ("image/jpeg" if kind == "photo" else "")
+            info["fmt"] = mime.split("/")[-1] if mime else kind
+        if not info.get("title"):
+            info["title"] = (f"{performer} - {title}" if performer and title else title) or getattr(media, "file_name", "") or ""
+        info.setdefault("when", tehran_now())
         r = await _mirror_r()
-        vault = _env("VAULT_CHAT_ID")
-        if not vault and r is not None:
-            hit = _mirror_cfg.get("chat")
-            if hit and time.time() - hit[0] < 300:
-                vault = hit[1]
-            else:
-                vault = await r.get("vault:chat_id") or ""
-                _mirror_cfg["chat"] = (time.time(), vault)
+        vault = await _vault_chat(r)
         if not vault or str(message.chat.id) == str(vault):
             return False
-        keys = [f"u:{audio.file_unique_id}"]
-        if title:
-            keys.append(norm_key(performer, title))
+        keys = [f"u:{media.file_unique_id}"]
+        legacy = [f"u:{media.file_unique_id}"]
+        if kind == "audio" and title:
+            nk = norm_key(performer, title)
+            keys.append("k:" + nk)
+            legacy.append(nk)
+        await enrich_user(bot, info)
+        cid = int(vault)
         if r is not None:
-            seen = await r.smismember(MIRROR_SET, keys)
-            if any(seen):
+            posted = await r.hmget(VPOST_KEY, keys)
+            post_id = next((p for p in posted if p), None)
+            if post_id:
+                await bot.send_message(
+                    cid, reuse_text(info), parse_mode="HTML",
+                    reply_to_message_id=int(post_id), disable_notification=True,
+                    allow_sending_without_reply=True,
+                )
+                logger.info(f"[vault] استفاده‌ی دوباره ثبت شد (پست {post_id})")
+                return True
+            if kind == "audio" and any(await r.smismember(MIRROR_SET, legacy)):
+                # پستِ قدیمیِ قبل از این نسخه (message_id نداریم): مثل قبل تکراری نذار
                 return False
-        await bot.send_audio(
-            chat_id=int(vault),
-            audio=audio.file_id,
-            title=clean_name(title) or None,
-            performer=clean_name(performer) or None,
-            duration=getattr(audio, "duration", None) or None,
-        )
-        if r is not None:
-            await r.sadd(MIRROR_SET, *keys)
-        logger.info(f"[vault] آهنگ «{performer} - {title}» به انبار رفت")
+        caption = build_vault_caption(info)
+        kw = dict(caption=caption, parse_mode="HTML", disable_notification=True)
+        if kind == "audio":
+            sent = await bot.send_audio(cid, media.file_id, title=clean_name(title) or None,
+                                        performer=clean_name(performer) or None,
+                                        duration=getattr(media, "duration", None) or None, **kw)
+        elif kind == "video":
+            sent = await bot.send_video(cid, media.file_id, supports_streaming=True, **kw)
+        elif kind == "animation":
+            sent = await bot.send_animation(cid, media.file_id, **kw)
+        elif kind == "photo":
+            sent = await bot.send_photo(cid, media.file_id, **kw)
+        elif kind == "video_note":
+            # پیام ویدیویی گرد کپشن نمی‌گیره: اطلاعات به‌صورت ریپلای
+            sent = await bot.send_video_note(cid, media.file_id, disable_notification=True)
+            await bot.send_message(cid, caption, parse_mode="HTML", reply_to_message_id=sent.message_id,
+                                   disable_notification=True)
+        else:
+            sent = await bot.send_document(cid, media.file_id, **kw)
+        if r is not None and sent is not None:
+            await r.hset(VPOST_KEY, mapping={k: str(sent.message_id) for k in keys})
+            if kind == "audio":
+                await r.sadd(MIRROR_SET, *legacy)
+        logger.info(f"[vault] {kind} به انبار رفت (پست {getattr(sent, 'message_id', '?')})")
         return True
     except Exception as e:
-        logger.warning(f"[vault] آینه‌ی آهنگ ناموفق: {type(e).__name__}: {str(e)[:150]}")
+        logger.warning(f"[vault] آینه ناموفق: {type(e).__name__}: {str(e)[:150]}")
         return False
 
 
-def mirror_audio_bg(bot, message, title: str = "", performer: str = "") -> None:
+def mirror_media_bg(bot, message, info: Optional[dict] = None) -> None:
     """نسخه‌ی پس‌زمینه تا ارسال به کاربر معطل نشه."""
     try:
-        asyncio.get_running_loop().create_task(mirror_audio(bot, message, title, performer))
+        asyncio.get_running_loop().create_task(mirror_media(bot, message, info))
+    except Exception:
+        pass
+
+
+async def mirror_audio(bot, message, title: str = "", performer: str = "", info: Optional[dict] = None) -> bool:
+    """سازگاری: فقط آهنگ واقعی (is_song) → mirror_media."""
+    if message is None or getattr(message, "audio", None) is None:
+        return False
+    info = dict(info or {})
+    info.setdefault("title", title)
+    info.setdefault("performer", performer)
+    return await mirror_media(bot, message, info)
+
+
+def mirror_audio_bg(bot, message, title: str = "", performer: str = "", info: Optional[dict] = None) -> None:
+    try:
+        asyncio.get_running_loop().create_task(mirror_audio(bot, message, title, performer, info))
     except Exception:
         pass

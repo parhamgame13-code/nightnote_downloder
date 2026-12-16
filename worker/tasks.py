@@ -213,6 +213,24 @@ def _build_caption_header_and_body(job) -> tuple[str, str]:
     return safe_title, body
 
 
+async def _vault_info(session, job, **extra) -> dict:
+    """اطلاعات کپشن پست انبار: کاربر درخواست‌دهنده + لینک/سایت/عنوان/کیفیت/حجم/مدت."""
+    info = {
+        "url": job.url, "site": job.detected_site, "title": job.title,
+        "performer": job.artist, "quality": job.selected_quality,
+        "size_mb": job.file_size_mb, "duration": job.duration,
+        "adult": is_adult_url(job.url or ""),
+    }
+    try:
+        u = await UserCRUD.get_by_pk(session, job.user_id)
+        if u is not None:
+            info.update(user_id=u.telegram_id, username=u.username, first_name=u.full_name)
+    except Exception:
+        pass
+    info.update(extra)
+    return info
+
+
 def _remove_job_dir(job_id: int):
     """حذف پوشه مؤقت یک job بلافاصله بعد از اتمام کار (موفق یا ناموفق)
     تا فضای دیسک سرور با تجمع فایل‌های دانلودشده پر نشه"""
@@ -1945,7 +1963,9 @@ def download_file(self, job_id: int, quality: str = "best"):
                                             parse_mode="HTML" if music_caption else None,
                                         )
                                         from worker.vault_jobs import mirror_audio_bg
-                                        mirror_audio_bg(bot, _ig_msg, ig_post.music_title or "")
+                                        mirror_audio_bg(bot, _ig_msg, ig_post.music_title or "", info=await _vault_info(
+                                            session, job, title=ig_post.music_title or "", quality="audio",
+                                            size_mb=None, duration=None))
                                 except Exception as e:
                                     logger.warning(
                                         f"دانلود/ارسال موزیک پس‌زمینه‌ی پست اینستاگرام ناموفق بود (job {job_id}): {e}"
@@ -2000,7 +2020,9 @@ def download_file(self, job_id: int, quality: str = "best"):
                                         parse_mode="HTML" if music_caption else None,
                                     )
                                     from worker.vault_jobs import mirror_audio_bg
-                                    mirror_audio_bg(bot, _ig_msg, ig_post.music_title or "")
+                                    mirror_audio_bg(bot, _ig_msg, ig_post.music_title or "", info=await _vault_info(
+                                        session, job, title=ig_post.music_title or "", quality="audio",
+                                        size_mb=None, duration=None))
                             except Exception as e:
                                 logger.warning(
                                     f"دانلود/ارسال موزیک پس‌زمینه‌ی پست اینستاگرام ناموفق بود (job {job_id}): {e}"
@@ -4105,10 +4127,6 @@ def send_to_telegram(self, job_id: int, file_path: str):
                         ),
                         thumbnail=audio_thumb,
                     )
-                    if message and not is_adult_url(job.url):
-                        # ۱۸+ هیچ‌وقت به انبار/هیچ کانالی آینه نمی‌شه
-                        from worker.vault_jobs import mirror_audio_bg
-                        mirror_audio_bg(bot, message, job.title or "", job.artist or "")
                 elif force_document or (job.file_type == FileType.DOCUMENT and not is_direct_video_file):
                     # thumbnail سند: اول ترجیح با thumbnail دلخواه کاربره (منوی /settings)،
                     # وگرنه اگه ویدیویی بود که به‌زور به‌صورت سند می‌فرستیم (force_document)
@@ -4360,6 +4378,13 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     )
                     
                     logger.info(f"✅ فایل ارسال شد (job {job_id})")
+                    if not is_adult_url(job.url):
+                        # آینه‌ی انبار (کش) با کپشن کامل اطلاعات - ۱۸+ هیچ‌وقت به انبار/هیچ کانالی نمی‌ره
+                        try:
+                            from worker.vault_jobs import mirror_media_bg
+                            mirror_media_bg(bot, message, await _vault_info(session, job))
+                        except Exception as e:
+                            logger.warning(f"آینه‌ی انبار برای job {job_id} شروع نشد: {e}")
                     await _delete_status_message(job)
                     try:
                         # تست خودکار (selftest با purge): هیچ فایلی تو چت ادمین نمونه
