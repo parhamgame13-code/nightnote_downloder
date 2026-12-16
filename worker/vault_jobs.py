@@ -18,6 +18,7 @@ POST {VAULT_DONE_URL} (هدر X-Vault-Secret) خبر می‌ده تا Dash AI ف
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -412,6 +413,9 @@ class VaultJobs:
                 logger.warning("[vault] ⚠️ کانال انبار عمومیه (یوزرنیم داره) - اطلاعات کاربرها تو کپشن‌ها عمومی می‌شه!")
         except Exception as e:
             logger.warning(f"[vault] تشخیص کانال انبار: {type(e).__name__}: {str(e)[:150]}")
+        # پست‌های اشتباهِ ثبت‌شده (BAD_VAULT_POSTS): کلید کش حذف + خود پست پاک (یه بار)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(purge_bad_posts(self.bot), 40)
         backoff = 5
         try:
             while True:
@@ -709,6 +713,64 @@ def norm_key(performer: str, title: str) -> str:
     return f"k:{n(performer)}|{n(title)}"
 
 
+def content_key(content_id) -> Optional[str]:
+    """کلید تکراری انبار برای محتوای واقعی (yt:<id> / sha1:<hash>)؛ None اگه نبود."""
+    c = str(content_id or "").strip()
+    return f"c:{c[:120]}" if c else None
+
+
+# پست‌هایی که فایلشون اشتباه بود (تطبیق غلط اسپاتیفای، تست زنده 2026-12-16): هیچ‌وقت
+# «دوباره استفاده» نشن؛ با VAULT_PURGE_POSTS هم می‌شه اضافه کرد (اعداد با کاما)
+BAD_VAULT_POSTS = ("595", "596")
+
+
+def purged_posts() -> set[str]:
+    extra = {x.strip() for x in (os.environ.get("VAULT_PURGE_POSTS") or "").split(",") if x.strip().isdigit()}
+    return set(BAD_VAULT_POSTS) | extra
+
+
+async def purge_bad_posts(bot) -> int:
+    """یه بار بعد از بالا اومدن: پست‌های BAD_VAULT_POSTS رو از کانال انبار پاک می‌کنه و هر
+    کلید vault:post که بهشون اشاره داره رو حذف. با vault:purged تکرار نمی‌شه. خطا بالا نمی‌ده."""
+    done = 0
+    try:
+        r = await _mirror_r()
+        if r is None:
+            return 0
+        vault = await _vault_chat(r)
+        todo = purged_posts()
+        try:
+            already = set(await r.smembers("vault:purged") or [])
+        except Exception:
+            already = set()
+        try:
+            mapping = await r.hgetall(VPOST_KEY) or {}
+            stale = [k for k, v in mapping.items() if str(v) in todo]
+            if stale:
+                await r.hdel(VPOST_KEY, *stale)
+                legacy = [k[2:] for k in stale if k.startswith("k:")] + [k for k in stale if k.startswith("u:")]
+                if legacy:
+                    await r.srem(MIRROR_SET, *legacy)
+                logger.info(f"[vault] {len(stale)} کلید کش پست‌های اشتباه حذف شد")
+        except Exception as e:
+            logger.warning(f"[vault] پاک‌کردن کلیدهای پست اشتباه: {type(e).__name__}")
+        for mid in sorted(todo - already):
+            ok = False
+            if vault:
+                try:
+                    ok = bool(await bot.delete_message(int(vault), int(mid)))
+                except Exception as e:
+                    # پست قبلاً پاک شده یا ربات اجازه نداره: دیگه تلاش نکن، فقط ثبت کن
+                    logger.warning(f"[vault] حذف پست {mid}: {type(e).__name__}: {str(e)[:100]}")
+            with contextlib.suppress(Exception):
+                await r.sadd("vault:purged", mid)
+            logger.info(f"[vault] پست اشتباه {mid} {'حذف شد' if ok else 'حذف نشد (ثبت شد که دیگه استفاده نشه)'}")
+            done += int(ok)
+    except Exception as e:
+        logger.warning(f"[vault] purge_bad_posts: {type(e).__name__}")
+    return done
+
+
 def is_song(audio, title: str, performer: str) -> bool:
     """فقط آهنگ: فایل صوتیِ تلگرام با مدت معقول و عنوان؛ ویس/پادکست طولانی/صدای کوتاه رد می‌شه."""
     if audio is None or not (title or getattr(audio, "title", None)):
@@ -939,12 +1001,15 @@ async def mirror_media(bot, message, info: Optional[dict] = None) -> bool:
         vault = await _vault_chat(r)
         if not vault or str(message.chat.id) == str(vault):
             return False
+        # فقط «همون فایل» دوباره استفاده می‌شه: file_unique_id تلگرام یا شناسه‌ی محتوای
+        # واقعی (yt:<id>/sha1 که مرحله‌ی دانلود داده). قبلاً کلید «خواننده|عنوان» هم بود؛
+        # برای اسپاتیفای که تگ‌ها از متادیتای اسپاتیفاییه، یه فایلِ درست‌شده (تطبیق جدید)
+        # زیر پست قدیمیِ اشتباه «دوباره استفاده» ثبت می‌شد (پست‌های 595/596)
         keys = [f"u:{media.file_unique_id}"]
+        cid_key = content_key(info.get("content_id"))
+        if cid_key:
+            keys.append(cid_key)
         legacy = [f"u:{media.file_unique_id}"]
-        if kind == "audio" and title:
-            nk = norm_key(performer, title)
-            keys.append("k:" + nk)
-            legacy.append(nk)
         await enrich_user(bot, info)
         cid = int(vault)
         posted = []
@@ -957,7 +1022,7 @@ async def mirror_media(bot, message, info: Optional[dict] = None) -> bool:
                 _reset_mirror_r()
                 r = None
         if r is not None:
-            post_id = next((p for p in posted if p), None)
+            post_id = next((p for p in posted if p and str(p) not in purged_posts()), None)
             if post_id:
                 await bot.send_message(
                     cid, reuse_text(info), parse_mode="HTML",
@@ -966,7 +1031,8 @@ async def mirror_media(bot, message, info: Optional[dict] = None) -> bool:
                 )
                 logger.info(f"[vault] استفاده‌ی دوباره ثبت شد (پست {post_id})")
                 return True
-            if kind == "audio" and any(await r.smismember(MIRROR_SET, legacy)):
+            _was_bad = any(p and str(p) in purged_posts() for p in posted)
+            if kind == "audio" and not _was_bad and any(await r.smismember(MIRROR_SET, legacy)):
                 # پستِ قدیمیِ قبل از این نسخه (message_id نداریم): مثل قبل تکراری نذار
                 return False
         caption = build_vault_caption(info)

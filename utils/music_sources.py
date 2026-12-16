@@ -867,6 +867,108 @@ def title_filter(title: Optional[str]) -> Optional[str]:
     return "title ~= '(?i)" + r"\W*".join(parts) + "'"
 
 
+def _title_regex(title: Optional[str]) -> Optional[str]:
+    """همون هسته‌ی title_filter به‌صورت regex پایتون (None برای عنوان غیرلاتین/خالی)."""
+    f = title_filter(title)
+    if not f:
+        return None
+    return f[len("title ~= '(?i)"):-1]
+
+
+# کلمه‌هایی که یعنی نسخه‌ی دست‌کاری‌شده/غیراصلی (مگر خودِ عنوان اسپاتیفای داشته باشه)
+MATCH_BAD_WORDS = (
+    "slow", "reverb", "sped", "speed", "8d", "nightcore", "remix", "cover", "karaoke",
+    "instrumental", "live", "flip", "mashup", "bootleg", "rework", "type beat", "reaction",
+    "extended", "acapella", "a cappella", "piano", "lofi", "lo-fi", "loop", "1 hour", "10 hour",
+)
+_HZ_RE = re.compile(r"\b\d{3}\s*hz\b", re.I)
+
+
+def _norm(s: Optional[str]) -> str:
+    return re.sub(r"[\W_]+", "", str(s or "").lower())
+
+
+def match_bad_words(found_title: str, track_title: str) -> list[str]:
+    """کلمه‌های «نسخه‌ی غیراصلی» که تو عنوان نتیجه هست ولی تو عنوان خودِ آهنگ نه."""
+    ft, tt = (found_title or "").lower(), (track_title or "").lower()
+    out = [w for w in MATCH_BAD_WORDS
+           if re.search(r"\b" + re.escape(w), ft) and not re.search(r"\b" + re.escape(w), tt)]
+    if _HZ_RE.search(ft) and not _HZ_RE.search(tt):
+        out.append("hz")
+    return out
+
+
+def score_youtube_entry(entry: dict, title: str, artist: Optional[str], duration: Optional[int],
+                        tol: int = 10, allow_variants: bool = False) -> Optional[float]:
+    """امتیاز یه نتیجه‌ی تختِ ytsearch (--flat-playlist) برای آهنگ اسپاتیفای/کاتالوگ؛
+    None = رد. شرط‌ها: عنوان نتیجه اسم خودِ آهنگ رو داشته باشه، مدت ±tol ثانیه
+    (اگه هر دو معلوم باشن)، و بدون کلمه‌های نسخه‌ی غیراصلی (مگر allow_variants)."""
+    vid = entry.get("id")
+    et = str(entry.get("title") or "")
+    if not vid or not et:
+        return None
+    rx = _title_regex(title)
+    if rx and not re.search(rx, et, re.I):
+        return None
+    bad = match_bad_words(et, title)
+    if bad and not allow_variants:
+        return None
+    ed = entry.get("duration")
+    try:
+        ed = float(ed) if ed is not None else None
+    except (TypeError, ValueError):
+        ed = None
+    score = 0.0
+    if duration and ed:
+        diff = abs(ed - float(duration))
+        if diff > tol:
+            return None
+        score -= diff
+    elif duration:
+        score -= tol  # مدت نامعلوم: قبول ولی عقب‌تر
+    ch = str(entry.get("channel") or entry.get("uploader") or "")
+    ch_l, et_l = ch.lower(), et.lower()
+    na = _norm(artist)
+    if na and (_norm(ch) == na or _norm(ch) == na + "topic" or _norm(ch) == na + "vevo"):
+        score += 50
+    elif na and na in _norm(ch):
+        score += 15
+    if ch_l.endswith("- topic"):
+        score += 20
+    if entry.get("channel_is_verified"):
+        score += 10
+    if "official audio" in et_l:
+        score += 30
+    elif "official" in et_l:
+        score += 15
+    elif "audio" in et_l:
+        score += 8
+    if na and na in _norm(et):
+        score += 10
+    if "lyric" in et_l:
+        score -= 3
+    score -= 5 * len(bad)
+    return score
+
+
+def pick_youtube_match(entries: list[dict], title: str, artist: Optional[str],
+                       duration: Optional[int], tol: int = 10,
+                       allow_variants: bool = False) -> Optional[dict]:
+    """بهترین نتیجه از لیستِ تختِ جست‌وجوی یوتیوب (بدون باز کردن تک‌تک ویدیوها).
+    ترتیب نتیجه‌ی یوتیوب فقط تساوی رو می‌شکنه."""
+    best, best_s = None, None
+    for i, e in enumerate(entries or []):
+        if not isinstance(e, dict):
+            continue
+        s = score_youtube_entry(e, title, artist, duration, tol=tol, allow_variants=allow_variants)
+        if s is None:
+            continue
+        s -= 0.5 * i
+        if best_s is None or s > best_s:
+            best, best_s = e, s
+    return best
+
+
 # ---------------------------------------------------------------- تگ و کاور
 
 def _fetch_bytes_sync(url: str, limit: int = 5 * 1024 * 1024) -> Optional[bytes]:

@@ -291,6 +291,120 @@ def _variant_label(found_title: str, original_title: str) -> str:
             labels.append(lab)
     return " + ".join(labels[:2]) or "Alt Version"
 
+MATCH_MARKER = ".nn-match.json"
+
+
+def _write_match_marker(temp_dir, content_id: Optional[str], cacheable: bool = True) -> None:
+    """شناسه‌ی رسانه‌ی واقعی (مثلاً yt:<id>) برای مرحله‌ی ارسال (تسک جدا):
+    کلید تکراری انبار + این‌که نتیجه کش بشه یا نه (نسخه‌ی جایگزین/پیش‌نمایش نه)."""
+    try:
+        (Path(temp_dir) / MATCH_MARKER).write_text(
+            json.dumps({"content_id": content_id, "cacheable": bool(cacheable)}), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _read_match_marker(file_path) -> dict:
+    try:
+        return json.loads((Path(file_path).parent / MATCH_MARKER).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _file_sha1(path, limit_mb: int = 2048) -> Optional[str]:
+    try:
+        import hashlib
+        p = Path(path)
+        if not p.is_file() or p.stat().st_size > limit_mb * 1024 * 1024:
+            return None
+        h = hashlib.sha1()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return None
+
+
+async def _yt_flat_search(query: str, n: int = 10, timeout: int = 60) -> list[dict]:
+    """نتیجه‌های جست‌وجوی یوتیوب بدون باز کردن تک‌تک ویدیوها (--flat-playlist):
+    فقط صفحه‌ی جست‌وجو خونده می‌شه، نه player - پس بات‌چکِ player روش اثر نداره."""
+    cmd = [*YTDLP_CMD, "--flat-playlist", "--dump-json", "--no-warnings", f"ytsearch{n}:{query}"]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            out, _err = await asyncio.wait_for(proc.communicate(), timeout)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            return []
+    except Exception as e:
+        logger.warning(f"جست‌وجوی تخت یوتیوب ناموفق: {type(e).__name__}")
+        return []
+    entries = []
+    for line in (out or b"").decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if d.get("id"):
+            entries.append({k: d.get(k) for k in (
+                "id", "title", "duration", "channel", "uploader", "channel_is_verified")})
+    return entries
+
+
+async def _yt_download_audio_by_id(job_id: int, video_id: str, temp_dir, outtmpl: str, status,
+                                   details=None, max_size_mb=None) -> tuple[int, str]:
+    """دانلود صدای یه ویدیوی مشخص یوتیوب از همون مسیری که لینک مستقیم یوتیوب می‌ره:
+    متادیتا با --dump-json (MetadataExtractor، لفافه‌ی کلاینت/WARP)، بعد دانلود با
+    --load-info-json (مستقیم، بعد پشت WARP)؛ اگه متادیتا نیومد، دانلود عادی با لفافه."""
+    from utils import yt_info_cache as _yic
+    from utils.metadata import MetadataExtractor
+
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    base = [*YTDLP_CMD, "-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0",
+            "-o", outtmpl, "--no-playlist", url]
+
+    def _ok(rc: int) -> bool:
+        return rc in (0, 101) and any(Path(temp_dir).glob("*.mp3"))
+
+    rc, err = 1, ""
+    meta = None
+    try:
+        meta = await MetadataExtractor.extract_from_url(url, timeout=90)
+    except Exception as e:
+        logger.warning(f"job {job_id}: متادیتای {video_id} ناموفق: {type(e).__name__}")
+    info_path = None
+    if meta is not None and meta.raw_data and _yic.remember(job_id, url, meta.raw_data):
+        info_path = _yic.write_for(job_id, Path(temp_dir))
+    if info_path:
+        tries = [[]]
+        px = (os.environ.get("YT_FALLBACK_PROXY") or "").strip()
+        if px:
+            tries.append(["--proxy", px])
+        for extra in tries:
+            logger.info(f"job {job_id}: دانلود {video_id} از info-json{' از پشت WARP' if extra else ''}")
+            rc, err = await _run_ytdlp_with_progress(
+                _yic.load_info_cmd(base[:-1] + extra + [url], info_path), status,
+                settings.DOWNLOAD_TIMEOUT, details=details, max_size_mb=max_size_mb, watch_dir=Path(temp_dir))
+            if _ok(rc):
+                break
+        with contextlib.suppress(OSError):
+            os.remove(info_path)
+        _yic.forget(job_id)
+        if _ok(rc):
+            return 0, err
+    logger.info(f"job {job_id}: دانلود مستقیم {video_id} (لفافه: کلاینت‌ها/WARP)")
+    rc, err = await _run_ytdlp_with_progress(
+        base, status, settings.DOWNLOAD_TIMEOUT, details=details, max_size_mb=max_size_mb,
+        watch_dir=Path(temp_dir))
+    return (0, err) if _ok(rc) else (rc or 1, err)
+
+
 async def _notify_capacity_timeout(job_id: int):
     """
     وقتی یه job بیش از حد منتظر آزاد شدن یه اسلات دانلود همزمان می‌مونه
@@ -2466,10 +2580,37 @@ def download_file(self, job_id: int, quality: str = "best"):
                             '-x', '--audio-format', 'mp3', '--audio-quality', '0',
                             '-o', outtmpl, '--no-playlist', *_filter_args,
                         ]
-                        returncode, stderr_text = await _run_ytdlp_with_progress(
-                            cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details, max_size_mb=max_size_mb,
+                        # اول: لیست تختِ نتیجه‌های یوتیوب (فقط صفحه‌ی جست‌وجو، بدون player
+                        # هر ویدیو که روی این IP بات‌چک می‌خوره)، انتخاب تو پایتون (اسم آهنگ +
+                        # خواننده + مدت ±۱۰ ثانیه، ترجیح Official Audio/Topic/کانال خواننده) و
+                        # دانلود همون یه ویدیو از مسیر لینک مستقیم یوتیوب (info-json → WARP)
+                        _match_id = None
+                        _flat = await _yt_flat_search(f"{search_query} audio")
+                        _pick = _ms.pick_youtube_match(
+                            _flat, track.title, track.artist, getattr(track, "duration", None))
+                        returncode, stderr_text = 1, ""
+                        if _pick:
+                            logger.info(
+                                f"job {job_id}: تطبیق یوتیوب {_pick['id']} «{str(_pick.get('title'))[:80]}» "
+                                f"{_pick.get('duration')}s کانال={str(_pick.get('channel') or _pick.get('uploader'))[:40]} "
+                                f"(اسپاتیفای {getattr(track, 'duration', None)}s، از {len(_flat)} نتیجه)"
+                            )
+                            returncode, stderr_text = await _yt_download_audio_by_id(
+                                job_id, _pick["id"], temp_dir, outtmpl, status,
+                                details=_details, max_size_mb=max_size_mb,
+                            )
+                            if returncode == 0:
+                                _match_id = f"yt:{_pick['id']}"
+                            else:
+                                logger.warning(f"job {job_id}: دانلود {_pick['id']} ناموفق "
+                                               f"({(stderr_text or '')[-160:]})؛ جست‌وجوی عادی")
+                        else:
+                            logger.info(f"job {job_id}: تو {len(_flat)} نتیجه‌ی تخت یوتیوب تطبیق دقیق نبود")
+                        if returncode != 0:
+                            returncode, stderr_text = await _run_ytdlp_with_progress(
+                                cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details, max_size_mb=max_size_mb,
                                 watch_dir=temp_dir
-                        )
+                            )
                         if returncode == 101:  # --max-downloads رسید = موفق
                             returncode = 0
                         if returncode != 0 or not any(temp_dir.glob("*.mp3")):
@@ -2559,6 +2700,22 @@ def download_file(self, job_id: int, quality: str = "best"):
 
                         # فال‌بک: اگه نسخه‌ی اصلی هیچ‌جا پیدا نشد، همون نسخه‌ی slowed/remix/... هم قبوله
                         _variant = None
+                        # آخرین راه قبل از فال‌بک قدیمی: نسخه‌ی جایگزین (instrumental/live/...) از
+                        # همون لیست تخت، با همون فیلتر اسم آهنگ و مدت؛ با برچسب واضح تو عنوان
+                        if returncode != 0 and _flat:
+                            _vpick = _ms.pick_youtube_match(
+                                _flat, track.title, track.artist, getattr(track, "duration", None),
+                                allow_variants=True)
+                            if _vpick and (not _pick or _vpick["id"] != _pick["id"]):
+                                logger.info(f"job {job_id}: نسخه‌ی اصلی نبود؛ نسخه‌ی جایگزین یوتیوب "
+                                            f"{_vpick['id']} «{str(_vpick.get('title'))[:80]}»")
+                                returncode, stderr_text = await _yt_download_audio_by_id(
+                                    job_id, _vpick["id"], temp_dir, outtmpl, status,
+                                    details=_details, max_size_mb=max_size_mb,
+                                )
+                                if returncode == 0:
+                                    _match_id = f"yt:{_vpick['id']}"
+                                    _variant = _variant_label(str(_vpick.get("title") or ""), track.title)
                         if returncode != 0 and _mf:
                             # فیلتر مدت (اگه داریم) تو فال‌بک هم می‌مونه؛ فقط فیلتر عنوان
                             # برداشته می‌شه - وگرنه مثلاً نسخه‌ی ۱۲ دقیقه‌ای «full» میومد
@@ -2652,6 +2809,13 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 raise RuntimeError("فایل صوتی بعد از دانلود پیدا نشد")
                             file_path = mp3_candidates[0]
 
+                        # برای مرحله‌ی ارسال: شناسه‌ی رسانه‌ی واقعی (کلید انبار) و این‌که کش بشه
+                        # یا نه - نسخه‌ی جایگزین/پیش‌نمایش کش نمی‌شه تا دفعه‌ی بعد اصلش امتحان شه
+                        _write_match_marker(
+                            temp_dir,
+                            _match_id or (f"{download_method}:{job_id}" if preview_used else None),
+                            cacheable=not (_variant or preview_used),
+                        )
                         if _variant and not preview_used:
                             track.title = f"{track.title} ({_variant})"
                             try:
@@ -4437,22 +4601,30 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     # ثبت در cache - به‌جز محتوای خودتخریب، چون کش کردنش دقیقاً هدف
                     # خودتخریب (کم‌کردن ردپا/جلوگیری از توزیع آسون‌تر) رو خنثی می‌کنه
                     # بخش ۱۸+ هم هیچ‌وقت کش نمی‌شه (فایل بین کاربرها به اشتراک گذاشته نشه)
+                    # شناسه‌ی محتوای واقعیِ همین فایل (yt:<id> از تطبیق اسپاتیفای، وگرنه sha1):
+                    # انبار فقط وقتی پست قبلی رو دوباره استفاده می‌کنه که فایل واقعاً همون باشه
+                    _marker = {} if is_adult_url(job.url) else _read_match_marker(file_path)
+                    _content_id = None
+                    if not is_adult_url(job.url):
+                        _content_id = _marker.get("content_id") or (
+                            (lambda h: f"sha1:{h}" if h else None)(_file_sha1(file_path)))
                     if not self_destruct_seconds and not is_adult_url(job.url):
-                        cache_hash = get_cache_hash(job.url, job.selected_quality or "best", actual_file_type.value)
-                        await FileCacheCRUD.create(
-                            session,
-                            url_hash=cache_hash,
-                            source_url=job.url,
-                            quality=job.selected_quality or "best",
-                            telegram_file_id=file_id,
-                            file_type=actual_file_type,
-                            file_name=job.file_name,
-                            title=job.title,
-                            artist=job.artist,
-                            album=job.album,
-                            duration=job.duration,
-                            description=job.description,
-                        )
+                        if _marker.get("cacheable", True):
+                            cache_hash = get_cache_hash(job.url, job.selected_quality or "best", actual_file_type.value)
+                            await FileCacheCRUD.create(
+                                session,
+                                url_hash=cache_hash,
+                                source_url=job.url,
+                                quality=job.selected_quality or "best",
+                                telegram_file_id=file_id,
+                                file_type=actual_file_type,
+                                file_name=job.file_name,
+                                title=job.title,
+                                artist=job.artist,
+                                album=job.album,
+                                duration=job.duration,
+                                description=job.description,
+                            )
                     
                     # آمار
                     await DownloadStatsCRUD.increment_today(
@@ -4468,7 +4640,8 @@ def send_to_telegram(self, job_id: int, file_path: str):
                         try:
                             # await (نه تسک پس‌زمینه): لوپ این thread بعد از جاب دیگه نمی‌چرخه
                             from worker.vault_jobs import mirror_media_now
-                            await mirror_media_now(bot, message, await _vault_info(session, job))
+                            await mirror_media_now(bot, message, await _vault_info(
+                                session, job, content_id=_content_id))
                         except Exception as e:
                             logger.warning(f"آینه‌ی انبار برای job {job_id} شروع نشد: {e}")
                     await _delete_status_message(job)
