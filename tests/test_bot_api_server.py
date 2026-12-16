@@ -250,3 +250,42 @@ def test_load_dotenv_keys_only(tmp_path):
     bas._load_dotenv_into(env, tmp_path / ".env")
     assert "BOT_TOKEN" not in env
     assert env["USE_LOCAL_BOT_API_SERVER"] == "true" and env["TELEGRAM_API_ID"] == "7"
+
+
+def test_local_login_refused_falls_back_before_cloud_logout(tmp_path):
+    # API_ID_PUBLISHED_FLOOD: سرور محلی بالاست ولی getMe با 401 رد می‌شه → ابری بمون
+    env = {"DATA_DIR": str(tmp_path), "LOCAL_BOT_API_URL": "http://127.0.0.1:8081",
+           "BOT_TOKEN": "123:abc", "MAX_FILE_SIZE_MB": "900"}
+    seen = []
+    res = bas.ensure_local_bot_api(env, arch="amd64", downloader=_fake_downloader([]),
+                                   popen=Recorder(), health=lambda u: True, supervise=False,
+                                   wait_seconds=1, login_check=lambda u, t: seen.append(t) or True)
+    assert res == "fallback"
+    assert seen == ["123:abc"]
+    assert env["USE_LOCAL_BOT_API_SERVER"] == "false"
+    assert env["MAX_FILE_SIZE_MB"] == "50"
+
+
+def test_local_login_ok_keeps_local(tmp_path):
+    env = {"DATA_DIR": str(tmp_path), "BOT_TOKEN": "123:abc"}
+    assert bas.ensure_local_bot_api(env, health=lambda u: True, popen=Recorder(),
+                                    login_check=lambda u, t: False) == "running"
+    assert env.get("USE_LOCAL_BOT_API_SERVER") != "false"
+
+
+def test_login_refused_only_on_401(monkeypatch):
+    import urllib.error
+
+    class Op:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def open(self, *a, **k):
+            raise self.exc
+
+    for exc, want in ((urllib.error.HTTPError("u", 401, "x", {}, None), True),
+                      (urllib.error.HTTPError("u", 502, "x", {}, None), False),
+                      (OSError("down"), False)):
+        monkeypatch.setattr(bas.urllib.request, "build_opener", lambda *a, e=exc: Op(e))
+        assert bas.login_refused("http://127.0.0.1:8081", "1:x") is want
+    assert bas.login_refused("http://127.0.0.1:8081", "") is False

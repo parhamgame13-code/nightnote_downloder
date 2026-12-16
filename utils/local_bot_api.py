@@ -101,17 +101,16 @@ async def ensure_cloud_logout(
     if is_logged_out(token, marker_dir):
         return "already"
 
+    # اول سرور محلی: اگه بات رو قبول نکنه (مثلاً API_ID_PUBLISHED_FLOOD)، از ابر لاگ‌اوت
+    # نمی‌کنیم - وگرنه بات هم روی محلی و هم (تا ۱۰ دقیقه) روی ابر از کار می‌افته.
+    if not await local_get_me(token, local_url):
+        return "failed"
     async with httpx.AsyncClient(timeout=timeout) as client:
         status, data = await _call(client, cloud_url, token, "logOut")
+    _write_marker(token, marker_dir)
     if status == 200 and data.get("ok"):
-        _write_marker(token, marker_dir)
         return "logged_out"
-
-    # 401 از ابر یعنی یا قبلاً logOut شده یا توکن غلطه - سرور محلی تعیین می‌کنه
-    if await local_get_me(token, local_url):
-        _write_marker(token, marker_dir)
-        return "confirmed"
-    return "failed"
+    return "confirmed"  # ابر قبلاً لاگ‌اوت بوده (401/400) و سرور محلی بات رو می‌شناسه
 
 
 def iter_deletable_media_files(bot_api_dir: Path) -> Iterator[Path]:

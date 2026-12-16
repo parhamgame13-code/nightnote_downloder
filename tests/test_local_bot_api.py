@@ -34,6 +34,8 @@ def test_logout_success_writes_marker_and_is_idempotent(tmp_path, monkeypatch):
         calls.append(str(request.url))
         if request.url.host == "api.telegram.org" and request.url.path.endswith("/logOut"):
             return httpx.Response(200, json={"ok": True, "result": True})
+        if request.url.path.endswith("/getMe"):
+            return httpx.Response(200, json={"ok": True, "result": {"username": "test_bot"}})
         return httpx.Response(404, json={"ok": False})
 
     _patch_transport(monkeypatch, handler)
@@ -41,7 +43,7 @@ def test_logout_success_writes_marker_and_is_idempotent(tmp_path, monkeypatch):
     second = asyncio.run(local_bot_api.ensure_cloud_logout(FAKE_TOKEN, "http://127.0.0.1:8081", tmp_path))
     assert first == "logged_out"
     assert second == "already"
-    assert len(calls) == 1, "بعد از نشانگر نباید دوباره درخواست زده بشه"
+    assert len(calls) == 2, "یه getMe محلی + یه logOut؛ بعد از نشانگر نباید دوباره درخواست زده بشه"
     # نشانگر نباید خودِ توکن رو تو اسمش داشته باشه
     assert all(FAKE_TOKEN not in p.name for p in tmp_path.iterdir())
 
@@ -69,6 +71,22 @@ def test_logout_failed_when_local_server_down(tmp_path, monkeypatch):
     _patch_transport(monkeypatch, handler)
     result = asyncio.run(local_bot_api.ensure_cloud_logout(FAKE_TOKEN, "http://127.0.0.1:8081", tmp_path))
     assert result == "failed"
+    assert not local_bot_api.is_logged_out(FAKE_TOKEN, tmp_path)
+
+
+def test_no_cloud_logout_when_local_refuses_bot(tmp_path, monkeypatch):
+    calls = []
+
+    def handler(request):
+        calls.append((request.url.host, request.url.path.rsplit("/", 1)[-1]))
+        if request.url.host == "api.telegram.org":
+            return httpx.Response(200, json={"ok": True, "result": True})
+        return httpx.Response(401, json={"ok": False, "error_code": 401, "description": "Unauthorized"})
+
+    _patch_transport(monkeypatch, handler)
+    result = asyncio.run(local_bot_api.ensure_cloud_logout(FAKE_TOKEN, "http://127.0.0.1:8081", tmp_path))
+    assert result == "failed"
+    assert ("api.telegram.org", "logOut") not in calls, "نباید از ابر لاگ‌اوت کنه وقتی محلی بات رو رد کرده"
     assert not local_bot_api.is_logged_out(FAKE_TOKEN, tmp_path)
 
 

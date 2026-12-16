@@ -38,6 +38,7 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
@@ -347,12 +348,28 @@ def _fallback(env, reason: str) -> str:
     return "fallback"
 
 
+def login_refused(url: str, token: str, timeout: float = 45.0) -> bool:
+    """True فقط وقتی سرور محلی صریحاً 401 بده (لاگین بات رد شد، مثلاً API_ID_PUBLISHED_FLOOD
+    روی api_id عمومی). خطای شبکه/تایم‌اوت = False (نمی‌دونیم؛ رفتار قبلی حفظ می‌شه)."""
+    if not token:
+        return False
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener.open(f"{url.rstrip('/')}/bot{token}/getMe", timeout=timeout).read()
+        return False
+    except urllib.error.HTTPError as e:
+        return e.code == 401
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def ensure_local_bot_api(env=None, *, supervise: bool = True,
                          arch: Optional[str] = None,
                          downloader: Callable[..., Path] = download_image,
                          popen: Callable[..., subprocess.Popen] = subprocess.Popen,
                          health: Callable[[str], bool] = is_healthy,
-                         wait_seconds: Optional[float] = None) -> str:
+                         wait_seconds: Optional[float] = None,
+                         login_check: Optional[Callable[[str, str], bool]] = None) -> str:
     """
     برمی‌گردونه:
       "disabled" - USE_LOCAL_BOT_API_SERVER خاموشه
@@ -367,7 +384,11 @@ def ensure_local_bot_api(env=None, *, supervise: bool = True,
         if not _flag(env, "USE_LOCAL_BOT_API_SERVER", True):
             return "disabled"
         url = env.get("LOCAL_BOT_API_URL") or "http://localhost:8081"
+        token = (env.get("BOT_TOKEN") or "").strip()
+        check = login_check if login_check is not None else login_refused
         if health(url):
+            if check(url, token):
+                return _fallback(env, "سرور محلی لاگین بات رو رد کرد (401؛ مثلاً API_ID_PUBLISHED_FLOOD روی api_id عمومی - TELEGRAM_API_ID/HASH شخصی بذار)")
             env[_ENSURED_ENV] = "1"
             return "running"
         host, _port = parse_url(url)
@@ -403,6 +424,14 @@ def ensure_local_bot_api(env=None, *, supervise: bool = True,
             except OSError:
                 pass
             return _fallback(env, "سرور بالا نیومد (لاگ: telegram-bot-api/server.log زیر پوشه‌ی داده)")
+        if check(url, token):
+            # قبل از هر logOut از ابر: اگه سرور محلی بات رو قبول نکرد، همون ابری می‌مونیم
+            try:
+                if srv.proc is not None:
+                    srv.proc.kill()
+            except OSError:
+                pass
+            return _fallback(env, "سرور محلی لاگین بات رو رد کرد (401؛ مثلاً API_ID_PUBLISHED_FLOOD روی api_id عمومی - TELEGRAM_API_ID/HASH شخصی بذار)")
         env["BOT_API_LOCAL_FILES_DIR"] = str(srv.work_dir)
         env[_ENSURED_ENV] = "1"
         _server = srv
