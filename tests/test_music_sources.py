@@ -310,3 +310,33 @@ def test_soundcloud_drm_metadata_from_oembed(monkeypatch):
     i = run(ms.soundcloud_info("https://api-v2.soundcloud.com/tracks/2384598960"))
     assert (i.title, i.artist) == ("Some of Your Love", "partyomo")
     assert "api.soundcloud.com%2Ftracks%2F2384598960" in seen[0]
+
+
+def test_title_filter_rejects_other_songs_of_same_artist():
+    from yt_dlp.utils import match_filter_func
+
+    def ok(track_title, yt_title):
+        f = ms.title_filter(track_title)
+        return match_filter_func([f])({"title": yt_title, "duration": 200}) is None
+
+    # تست زنده‌ی آلبوم Ella Mai: «One Of These» اشتباهی «One Day» رو برداشته بود
+    assert ok("One Of These", "Ella Mai - One Of These (Official Audio)")
+    assert not ok("One Of These", "Ella Mai - One Day")
+    assert ok("Hearts On Deck", "Ella Mai - HEART ON DECK (Official Video)")
+    assert ok("Never Gonna Give You Up", "Never Gonna Give You Up (2022 Remaster)")
+    assert ok("Steal My Sunshine - Single Version", "LEN - Steal My Sunshine")
+    assert ok("Don't Stop Me Now", "Queen – Dont Stop Me Now")
+    assert not ok("Little Things", "Ella Mai - Little")
+    # عنوان فارسی/غیرلاتین: بدون فیلتر (نتیجه ممکنه فینگلیش باشه)
+    assert ms.title_filter("دلم تنگه") is None
+    assert ms.title_filter(None) is None
+
+
+def test_catalog_bad_word_filter_uses_word_start():
+    from yt_dlp.utils import match_filter_func
+
+    f = "title !~= '(?i)\\b(slow|live|flip)'"
+    mf = match_filter_func([f])
+    assert mf({"title": "Oliver Tree - Life Goes On"}) is None
+    assert mf({"title": "Song (Slowed + Reverb)"}) is not None
+    assert mf({"title": "Little things (Miami Bass Flip)"}) is not None

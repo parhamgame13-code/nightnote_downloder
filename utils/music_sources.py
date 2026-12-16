@@ -840,6 +840,33 @@ def duration_filter(duration: Optional[int]) -> Optional[str]:
     return f"duration >? {max(1, duration - tol)} & duration <? {duration + tol}"
 
 
+def title_filter(title: Optional[str]) -> Optional[str]:
+    """فیلتر yt-dlp که عنوانِ نتیجه حتماً اسم خودِ آهنگ رو داشته باشه.
+
+    بدون این، جست‌وجوی «خواننده + اسم آهنگ» گاهی یه آهنگ دیگه‌ی همون خواننده یا
+    یه ریمیکسِ ناشناس رو برمی‌داشت (تست زنده: «One Of These» → «One Day»،
+    «Little Things» → «Little things (Miami Bass Flip)» از ساندکلاود).
+    فقط هسته‌ی عنوان (قبل از « - » و پرانتز، مثلاً «- Single Version» یا
+    «(2022 Remaster)») چک می‌شه؛ کلمه‌ها با هر علامتی بینشون (Don't = Dont)
+    و s جمعِ آخر کلمه اختیاریه (Hearts = HEART). عنوان غیرلاتین (فارسی و ...)
+    فیلتر نمی‌گیره، چون نتیجه‌ی یوتیوب ممکنه فینگلیش باشه."""
+    if not title:
+        return None
+    core = re.split(r"\s+[-–—]\s+|\s*[\(\[]", title.strip())[0].strip() or title.strip()
+    if any(ord(ch) > 127 and ch.isalpha() for ch in core):
+        return None
+    words = re.findall(r"[a-z0-9]+", core.lower())
+    if not words:
+        return None
+    parts = []
+    for w in words:
+        if len(w) > 3 and w.endswith("s"):
+            parts.append(re.escape(w[:-1]) + "s?")
+        else:
+            parts.append(re.escape(w))
+    return "title ~= '(?i)" + r"\W*".join(parts) + "'"
+
+
 # ---------------------------------------------------------------- تگ و کاور
 
 def _fetch_bytes_sync(url: str, limit: int = 5 * 1024 * 1024) -> Optional[bytes]:

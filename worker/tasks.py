@@ -2446,13 +2446,19 @@ def download_file(self, job_id: int, quality: str = "best"):
                         # نسخه‌های دست‌کاری‌شده (slowed/reverb/speed up/8D/nightcore/remix/cover)
                         # رد می‌شن، مگر خودِ عنوان اسپاتیفای همینو بگه؛ از ۵ نتیجه اولین سالم برداشته می‌شه
                         _bad = [w for w in ("slow", "reverb", "sped", "speed", "8d", "nightcore",
-                                            "remix", "cover", "karaoke", "instrumental", "live")
+                                            "remix", "cover", "karaoke", "instrumental", "live",
+                                            "flip", "mashup", "bootleg", "rework", "type beat")
                                 if w not in (track.title or "").lower()]
-                        _mf = "title !~= '(?i)(" + "|".join(_bad) + ")'" if _bad else None
+                        # \b اولِ کلمه: «live» دیگه «Oliver» رو رد نمی‌کنه، «slow» هنوز «slowed» رو می‌گیره
+                        _mf = "title !~= '(?i)\\b(" + "|".join(_bad) + ")'" if _bad else None
                         # مدت واقعی ترک (اگه سایت داد): نسخه‌های ۱۰ ساعته/تیزر رد می‌شن
                         _dur_f = _ms.duration_filter(getattr(track, "duration", None))
-                        if _dur_f:
-                            _mf = f"{_mf} & {_dur_f}" if _mf else _dur_f
+                        # عنوان نتیجه باید اسم خودِ آهنگ رو داشته باشه (نه یه آهنگ دیگه‌ی همون خواننده)
+                        _title_f = _ms.title_filter(track.title)
+                        # فیلترهایی که تو فال‌بکِ «نسخه‌ی جایگزین» هم می‌مونن (فقط فیلتر کلمه‌های بد برداشته می‌شه)
+                        _keep_f = " & ".join(f for f in (_dur_f, _title_f) if f) or None
+                        if _keep_f:
+                            _mf = f"{_mf} & {_keep_f}" if _mf else _keep_f
                         _filter_args = (["--match-filter", _mf] if _mf else []) + ["--max-downloads", "1"]
                         cmd = [
                             *YTDLP_CMD,
@@ -2466,6 +2472,12 @@ def download_file(self, job_id: int, quality: str = "best"):
                         )
                         if returncode == 101:  # --max-downloads رسید = موفق
                             returncode = 0
+                        if returncode != 0 or not any(temp_dir.glob("*.mp3")):
+                            # برای عیب‌یابی: فقط پسوند فایل‌های باقی‌مونده و خط آخر خطای yt-dlp
+                            _left = sorted({p.suffix for p in temp_dir.iterdir() if p.is_file()}) if temp_dir.exists() else []
+                            _last = [ln for ln in (stderr_text or "").splitlines() if ln.strip()][-2:]
+                            logger.info(f"job {job_id}: جست‌وجوی اول {job.detected_site} rc={returncode} "
+                                        f"فایل‌ها={_left} stderr={' | '.join(_last)[:300]}")
                         if returncode == 0 and not any(temp_dir.glob("*.mp3")):
                             returncode, stderr_text = 1, "همه‌ی نتیجه‌ها فیلتر شدن (نسخه‌ی دست‌کاری‌شده)"
 
@@ -2550,13 +2562,13 @@ def download_file(self, job_id: int, quality: str = "best"):
                         if returncode != 0 and _mf:
                             # فیلتر مدت (اگه داریم) تو فال‌بک هم می‌مونه؛ فقط فیلتر عنوان
                             # برداشته می‌شه - وگرنه مثلاً نسخه‌ی ۱۲ دقیقه‌ای «full» میومد
-                            _k = 5 if _dur_f else 1
+                            _k = 5 if _keep_f else 1
                             for _src in (f"ytsearch{_k}:{search_query} audio", f"scsearch{_k}:{search_query}"):
                                 _n = len(YTDLP_CMD)
                                 _loose = [c for c in cmd if c not in (_mf, "--match-filter")]
                                 _loose = _loose[:_n] + [_src] + _loose[_n + 1:]
-                                if _dur_f:
-                                    _loose = _loose[:_n + 1] + ["--match-filter", _dur_f] + _loose[_n + 1:]
+                                if _keep_f:
+                                    _loose = _loose[:_n + 1] + ["--match-filter", _keep_f] + _loose[_n + 1:]
                                 returncode, stderr_text = await _run_ytdlp_with_progress(
                                     _loose, status, settings.DOWNLOAD_TIMEOUT, details=_details, max_size_mb=max_size_mb,
                                 watch_dir=temp_dir
