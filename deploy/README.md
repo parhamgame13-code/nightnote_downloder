@@ -10,6 +10,24 @@ curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downlod
 
 همین. اسکریپت چند سؤال می‌پرسه و بقیه‌ش خودکاره.
 
+### حالت‌ها (Modes)
+
+| حالت | کِی | چی فرق داره |
+|------|-----|-------------|
+| `normal` (پیش‌فرض) | VPS معمولی با روت | همه‌چیز کامل: Local Bot API (سرویس systemd `telegram-bot-api`)، آپلود ۲ گیگ، ورکرهای Celery جدا، logrotate. **هیچ ترفند هاست رایگانی ندارن** (`LITE_MODE=0`، `DB_SNAPSHOT=0`، بدون رله‌ی توکن/WARP مگه با `--warp`) |
+| `free-hostless` | فقط هاست رایگان Hostless | `deploy/free_host.sh`: بدون روت، LITE_MODE، سقف ۱۵۰ مگ، Bot API ابری، اسنپ‌شات Redis، رله‌ی توکن |
+| `serv00` | فقط Serv00 (FreeBSD) | `deploy/free_host.sh`: ورکر دوم برای فایل‌های بزرگ از صف Redis، بدون polling تلگرام، بدون پراکسی/تونل، cron keepalive |
+
+فلگ‌های اختیاری حالت normal: `--bot-api binary|source|docker|off` (پیش‌فرض binary = باینری رسمی
+بدون Docker؛ اگه نشد خودکار build از سورس)، `--workers N`، `--warp`، `--geo-proxy URL`.
+
+English: `normal` is the default and is a clean full-capacity install for a purchased VPS.
+Free-host tricks live only in `deploy/free_host.sh` and run only with an explicit `--mode`.
+
+**سرویس‌ها بعد از نصب normal:** `telegram-bot-api`، `downloader-bot`، `downloader-worker@1..N`،
+`downloader-beat` (+ `downloader-directlink` اگه لینک مستقیم روشنه)، همه زیر `downloader.target`؛
+لاگ‌ها در `/opt/downloader_bot/logs/run_*.log` با چرخش روزانه (۷ روز)؛ تایمر هفتگی آپدیت yt-dlp.
+
 ### چی می‌پرسه؟
 
 | سؤال | اجباری؟ | از کجا بیارم |

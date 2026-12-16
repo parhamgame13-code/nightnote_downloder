@@ -37,7 +37,8 @@ jobs:
         run: |
           bash -n deploy/deploy.sh
           bash -n deploy/setup_downloader_bot.sh
-          shellcheck -S warning deploy/deploy.sh deploy/setup_downloader_bot.sh
+          bash -n deploy/free_host.sh
+          shellcheck -S warning deploy/deploy.sh deploy/setup_downloader_bot.sh deploy/free_host.sh
 
       - name: dry-run نصب‌کننده
         run: |

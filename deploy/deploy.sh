@@ -23,6 +23,19 @@
 #       TELEGRAM_API_ID="12345" TELEGRAM_API_HASH="0123...abcdef" NONINTERACTIVE=1 bash
 #
 # گزینه‌ها:  --dry-run (فقط نمایش کارها، بدون تغییر سیستم)  --non-interactive  --help
+#   --mode normal          (پیش‌فرض) سرور معمولی/VPS خریده‌شده با روت: همه‌چیز با
+#                          ظرفیت کامل (Local Bot API = آپلود ۲ گیگ، بدون هیچ ترفند هاست رایگان)
+#   --mode free-hostless   هاست رایگان Hostless (بدون روت/دیسک دائمی): LITE_MODE، سقف ۱۵۰ مگ،
+#   --mode serv00          اسنپ‌شات Redis، ... ← deploy/free_host.sh (فقط با همین فلگ‌ها)
+#   --bot-api binary|source|docker|off   روش نصب Local Bot API (پیش‌فرض: binary = باینری
+#                          رسمی telegram-bot-api به‌صورت سرویس systemd؛ source = build از سورس)
+#   --workers N            تعداد ورکرهای دانلود (پیش‌فرض: خودکار بر اساس CPU)
+#   --warp                 (اختیاری) پراکسی Cloudflare WARP برای یوتیوب وقتی IP بات‌چک می‌خوره
+#   --geo-proxy URL        (اختیاری) پراکسی سایت‌های جغرافیایی (GEO_PROXY)
+#
+# English: default `--mode normal` = clean install for a normal root VPS (deps, local
+# Bot API as a systemd service, bot + workers + beat as systemd units, logrotate, 2 GB
+# uploads). Free-host tricks only with an explicit `--mode free-hostless|serv00`.
 # =============================================================
 
 if [ -z "${BASH_VERSION:-}" ]; then
@@ -45,7 +58,6 @@ INSTALL_DIR="${INSTALL_DIR:-/opt/downloader_bot}"
 DATA_DIR="${DATA_DIR:-/var/lib/downloader_bot}"
 BOT_API_DIR="${BOT_API_DIR:-/var/lib/telegram-bot-api}"
 SERVICE_USER="${SERVICE_USER:-downloader}"
-SERVICE_NAME="downloader-bot"
 BOT_API_CONTAINER="telegram-bot-api"
 BOT_API_IMAGE="${BOT_API_IMAGE:-aiogram/telegram-bot-api:latest}"
 BOT_API_PORT="${BOT_API_PORT:-8081}"
@@ -63,17 +75,51 @@ SKIP_TOKEN_CHECK="${SKIP_TOKEN_CHECK:-0}"
 PUBLIC_API_ID="17349"
 PUBLIC_API_HASH="344583e45741c457fe1862106095a5eb"
 
-for arg in "$@"; do
+# حالت نصب: normal (پیش‌فرض) | free-hostless | serv00 — ترفندهای هاست رایگان فقط
+# با فلگ صریح؛ سرور معمولی هیچ‌وقت LITE_MODE/سقف ۱۵۰ مگ/رله‌ی توکن/WARP نمی‌گیره
+MODE="${DEPLOY_MODE:-normal}"
+BOT_API_METHOD="${BOT_API_METHOD:-binary}"
+WORKERS="${WORKERS:-auto}"
+WARP="${WARP:-0}"
+GEO_PROXY_ARG="${GEO_PROXY:-}"
+ALL_ARGS=("$@")
+while [ $# -gt 0 ]; do
+    arg="$1"
     case "$arg" in
         --dry-run) DRY_RUN=1 ;;
         --non-interactive|-y) NONINTERACTIVE=1 ;;
+        --mode=*) MODE="${arg#--mode=}" ;;
+        --mode) shift; MODE="${1:-}" ;;
+        --bot-api=*) BOT_API_METHOD="${arg#--bot-api=}" ;;
+        --bot-api) shift; BOT_API_METHOD="${1:-}" ;;
+        --workers=*) WORKERS="${arg#--workers=}" ;;
+        --workers) shift; WORKERS="${1:-}" ;;
+        --warp) WARP=1 ;;
+        --geo-proxy=*) GEO_PROXY_ARG="${arg#--geo-proxy=}" ;;
+        --geo-proxy) shift; GEO_PROXY_ARG="${1:-}" ;;
         -h|--help)
-            sed -n '2,27p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null | sed 's/^# \{0,1\}//'
+            sed -n '2,41p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null | sed 's/^# \{0,1\}//'
             exit 0 ;;
         http*://*|git@*) REPO_URL="$arg" ;;   # سازگاری با نسخه‌ی قبلی: آدرس مخزن به‌عنوان آرگومان
         *) echo "آرگومان ناشناخته: $arg (--help)" >&2; exit 2 ;;
     esac
+    shift
 done
+case "$MODE" in
+    normal|"") MODE=normal ;;
+    free-hostless|hostless|serv00)
+        # هاست‌های رایگان: نصب‌کننده‌ی جدا و بدون روت (deploy/free_host.sh)
+        [ "$MODE" = "hostless" ] && MODE=free-hostless
+        HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd || echo .)"
+        if [ -f "$HERE/free_host.sh" ]; then exec bash "$HERE/free_host.sh" "${ALL_ARGS[@]}"; fi
+        RAW="${REPO_URL%.git}"; RAW="${RAW/github.com/raw.githubusercontent.com}/${BRANCH}/deploy/free_host.sh"
+        TMP_FH="$(mktemp)"; curl -fsSL --retry 3 -o "$TMP_FH" "$RAW" || { echo "دانلود free_host.sh ناموفق بود" >&2; exit 1; }
+        exec bash "$TMP_FH" "${ALL_ARGS[@]}" ;;
+    *) echo "حالت ناشناخته: $MODE (normal | free-hostless | serv00)" >&2; exit 2 ;;
+esac
+case "$BOT_API_METHOD" in binary|source|docker|off) ;; *) echo "--bot-api باید binary|source|docker|off باشه" >&2; exit 2 ;; esac
+if [ "$WORKERS" != "auto" ] && ! [[ "$WORKERS" =~ ^[1-9][0-9]?$ ]]; then echo "--workers باید عدد ۱ تا ۹۹ باشه" >&2; exit 2; fi
+if [ "$BOT_API_METHOD" = "off" ]; then USE_LOCAL_BOT_API=0; fi
 
 ENV_FILE="$INSTALL_DIR/.env"
 if [ "$DRY_RUN" = "1" ]; then
@@ -188,7 +234,7 @@ tg_get_me() {
         resp="$(curl -sS -m 15 -w '\n%{http_code}' "$base/bot${token}/getMe" 2>/dev/null)" || { [ "$base" = "https://api.telegram.org" ] && code="000"; continue; }
         code="${resp##*$'\n'}"
         resp="${resp%$'\n'*}"
-        if [ "$code" = "200" ] && printf '%s' "$resp" | grep -q '"ok":true'; then
+        if [ "$code" = "200" ] && grep -q '"ok":true' <<<"$resp"; then
             echo "OK:$(printf '%s' "$resp" | sed -nE 's/.*"username":"([^"]+)".*/\1/p')"
             return 0
         fi
@@ -237,7 +283,7 @@ apt_install() {
     return 1
 }
 run apt-get update -q || warn "apt-get update با خطا تموم شد — ادامه می‌دم."
-apt_install ca-certificates curl git unzip ffmpeg redis-server python3 python3-venv python3-pip util-linux \
+apt_install ca-certificates curl git unzip ffmpeg redis-server python3 python3-venv python3-pip util-linux logrotate \
     || die "نصب پیش‌نیازها ناموفق بود (اتصال اینترنت/مخزن apt رو چک کن)."
 
 PYTHON_BIN="python3"
@@ -255,6 +301,24 @@ if [ "$DRY_RUN" != "1" ] && ! py_ok python3; then
 fi
 ok "پیش‌نیازها آماده‌ان (Python: $($PYTHON_BIN --version 2>&1 || echo '?'))."
 
+# رانتایم جاوااسکریپت برای yt-dlp (حل چالش‌های یوتیوب/EJS): Deno (پیش‌فرض خودِ yt-dlp)؛
+# اگه نصبش نشد Node.js از apt + کانفیگ --js-runtimes node
+JS_RUNTIME=""
+if command -v deno >/dev/null 2>&1; then JS_RUNTIME="deno"
+elif [ "$DRY_RUN" = "1" ]; then info "[dry-run] نصب Deno در /usr/local/bin"; JS_RUNTIME="deno"
+else
+    info "نصب Deno (رانتایم JS برای yt-dlp) ..."
+    if curl -fsSL --retry 3 https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s -- -y --no-modify-path >/dev/null 2>&1 \
+        && /usr/local/bin/deno --version >/dev/null 2>&1; then JS_RUNTIME="deno"
+    elif apt_install nodejs && command -v node >/dev/null 2>&1; then JS_RUNTIME="node"
+    fi
+fi
+case "$JS_RUNTIME" in
+    deno) ok "رانتایم JS: Deno" ;;
+    node) ok "رانتایم JS: Node.js ($(node --version 2>/dev/null))" ;;
+    *) warn "رانتایم JS نصب نشد — بعضی ویدیوهای یوتیوب ممکنه فرمت کامل نداشته باشن." ;;
+esac
+
 if has_systemd; then
     run systemctl enable --now redis-server >/dev/null 2>&1 || run systemctl enable --now redis >/dev/null 2>&1 || true
 fi
@@ -266,7 +330,7 @@ if [ "$DRY_RUN" = "1" ] || redis-cli ping >/dev/null 2>&1; then ok "Redis در �
 
 # ---------------------------------------------------------------- ۳) کد پروژه
 step "۳) دریافت/آپدیت پروژه"
-git config --global --get-all safe.directory 2>/dev/null | grep -Fqx "$INSTALL_DIR" \
+grep -Fqx "$INSTALL_DIR" <<<"$(git config --global --get-all safe.directory 2>/dev/null || true)" \
     || run git config --global --add safe.directory "$INSTALL_DIR"
 fetch_zip() {
     local zip_url tmp
@@ -372,7 +436,7 @@ CUR_LOCAL="$(envget USE_LOCAL_BOT_API_SERVER)"
 LOCAL_DEF="$(bool_to_num "${USE_LOCAL_BOT_API:-${CUR_LOCAL:-true}}")"
 echo ""
 echo "   Local Bot API Server سقف آپلود بات رو از ۵۰ مگ به ۲ گیگ می‌رسونه (پیشنهادی)."
-ask_yn "Local Bot API Server راه‌اندازی بشه؟" "$LOCAL_DEF"
+if [ "$BOT_API_METHOD" = "off" ]; then ANSWER=0; else ask_yn "Local Bot API Server راه‌اندازی بشه؟" "$LOCAL_DEF"; fi
 USE_LOCAL="$ANSWER"
 
 TELEGRAM_API_ID="${TELEGRAM_API_ID:-${TG_API_ID:-$(envget TELEGRAM_API_ID)}}"
@@ -434,7 +498,7 @@ import_cookie() {  # import_cookie NAME ENVKEY "توضیح"
     dest="$COOKIES_DIR/$name.txt"
     if [ "$src" = "$dest" ] || [ "$src" = "cookies/$name.txt" ]; then upsert_env "$key" "$dest"; return 0; fi
     if [ ! -f "$src" ]; then warn "فایل $src پیدا نشد — $key تنظیم نشد."; return 0; fi
-    if ! head -c 4096 "$src" | grep -q $'\t'; then warn "$src شبیه فایل کوکی Netscape نیست (ستون‌های tab-جدا) — باز هم کپی می‌شه."; fi
+    if ! grep -q $'\t' <<<"$(head -c 4096 "$src")"; then warn "$src شبیه فایل کوکی Netscape نیست (ستون‌های tab-جدا) — باز هم کپی می‌شه."; fi
     run mkdir -p "$COOKIES_DIR"
     run install -m 600 "$src" "$dest"
     upsert_env "$key" "$dest"
@@ -521,12 +585,12 @@ setup_postgres() {
         pass="$existing"; ok "دیتابیس و رمز قبلی سالمه."
     else
         pass="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 || true)"
-        if runuser -u postgres -- psql -p "$port" -tAc "SELECT 1 FROM pg_roles WHERE rolname='downloader'" | grep -q 1; then
+        if grep -q 1 <<<"$(runuser -u postgres -- psql -p "$port" -tAc "SELECT 1 FROM pg_roles WHERE rolname='downloader'")"; then
             runuser -u postgres -- psql -q -p "$port" -c "ALTER ROLE downloader WITH LOGIN PASSWORD '$pass';" >/dev/null
         else
             runuser -u postgres -- psql -q -p "$port" -c "CREATE ROLE downloader LOGIN PASSWORD '$pass';" >/dev/null
         fi
-        runuser -u postgres -- psql -p "$port" -tAc "SELECT 1 FROM pg_database WHERE datname='downloader_bot'" | grep -q 1 \
+        grep -q 1 <<<"$(runuser -u postgres -- psql -p "$port" -tAc "SELECT 1 FROM pg_database WHERE datname='downloader_bot'")" \
             || runuser -u postgres -- createdb -p "$port" -O downloader downloader_bot
         PGPASSWORD="$pass" psql -h 127.0.0.1 -p "$port" -U downloader -d downloader_bot -tAc "SELECT 1" >/dev/null 2>&1 \
             || die "اتصال TCP به PostgreSQL با کاربر downloader برقرار نشد."
@@ -560,12 +624,25 @@ upsert_env BOT_API_LOCAL_FILES_DIR "$BOT_API_DIR"
 if [ "$USE_LOCAL" = "1" ]; then
     upsert_env TELEGRAM_API_ID "$TELEGRAM_API_ID"
     upsert_env TELEGRAM_API_HASH "$TELEGRAM_API_HASH"
-    upsert_env MAX_FILE_SIZE_MB "$(envget MAX_FILE_SIZE_MB | grep -vx 50 || echo 2000)"
+    upsert_env MAX_FILE_SIZE_MB "$(envget MAX_FILE_SIZE_MB | grep -vxE "50|150" || echo 2000)"
 else
     upsert_env MAX_FILE_SIZE_MB 50
 fi
 [ -n "${TELEGRAM_PROXY:-}" ] && upsert_env TELEGRAM_PROXY "$TELEGRAM_PROXY"
 upsert_env COOKIES_FILE "$COOKIES_DIR/cookies.txt"   # آپلود cookies.txt از پنل ادمین (/admin ← 🍪)
+# حالت normal: ترفندهای هاست رایگان صریحاً خاموش (حتی اگه .env قدیمی از هاست رایگان اومده باشه)
+upsert_env DEPLOY_MODE normal
+upsert_env LITE_MODE 0
+upsert_env DB_SNAPSHOT 0
+upsert_env SELFTEST_QUEUE 0
+upsert_env CPU_GOV_ENABLED 0
+upsert_env LOG_TO_STDOUT 0
+upsert_env BOT_API_AUTOSTART 0          # Local Bot API سرویس systemd خودشه، نه زیرپروسه‌ی بات
+upsert_env WARP_PROXY "$WARP"
+upsert_env GEO_PROXY "$GEO_PROXY_ARG"
+for k in BOT_TOKEN_URL NN_KEY WARP_PROFILE_B64 MIN_FREE_DISK_MB; do
+    if [ -n "$(envget "$k")" ]; then upsert_env "$k" ""; fi   # رله‌ی توکن/پروفایل WARP هاست رایگان
+done
 upsert_env DIRECT_LINK_ENABLED "$([ "$DIRECT_LINK_ON" = "1" ] && echo true || echo false)"
 if [ "$DIRECT_LINK_ON" = "1" ]; then
     upsert_env DIRECT_LINK_PORT "$DIRECT_LINK_PORT"
@@ -580,78 +657,176 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 
 # ---------------------------------------------------------------- ۸) Local Bot API Server
+# پیش‌فرض (--bot-api binary): باینری رسمی telegram-bot-api (همون ایمیج aiogram، بدون
+# Docker) در /opt/telegram-bot-api + سرویس systemd «telegram-bot-api». --bot-api source:
+# build از سورس رسمی tdlib/telegram-bot-api. --bot-api docker: کانتینر (روش قدیمی).
 LOCAL_READY=0
+BOT_API_UNIT="telegram-bot-api"
+BOT_API_HOME="/opt/telegram-bot-api"
+wait_bot_api() {
+    local _
+    for _ in $(seq 1 30); do
+        if curl -s -o /dev/null -m 3 "http://127.0.0.1:${BOT_API_PORT}/"; then return 0; fi
+        sleep 2
+    done
+    return 1
+}
+build_bot_api_source() {  # build از سورس رسمی؛ خروجی: /usr/local/bin/telegram-bot-api
+    local src=/usr/local/src/telegram-bot-api jobs mem_mb
+    info "build telegram-bot-api از سورس (چند ده دقیقه؛ حداقل ~۲ گیگ رم) ..."
+    apt_install make git zlib1g-dev libssl-dev gperf cmake g++ || return 1
+    [ "$DRY_RUN" = "1" ] && return 0
+    if [ -d "$src/.git" ]; then git -C "$src" pull -q --recurse-submodules || true; git -C "$src" submodule update -q --init --recursive || true
+    else git clone -q --recursive --depth 1 https://github.com/tdlib/telegram-bot-api.git "$src" || return 1; fi
+    mem_mb=$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo)
+    jobs=$(( mem_mb / 2500 )); [ "$jobs" -lt 1 ] && jobs=1; [ "$jobs" -gt "$(nproc)" ] && jobs=$(nproc)
+    [ "$mem_mb" -lt 1800 ] && warn "رم ${mem_mb}MB کمه؛ build ممکنه با کمبود حافظه بخوابه (swap اضافه کن یا --bot-api binary)."
+    mkdir -p "$src/build" && (cd "$src/build" && cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX:PATH=/usr/local .. >/dev/null \
+        && cmake --build . --target install -j "$jobs" >/dev/null) || return 1
+    [ -x /usr/local/bin/telegram-bot-api ]
+}
 if [ "$USE_LOCAL" = "1" ]; then
-    step "۸) Local Bot API Server (Docker)"
-    if ! command -v docker >/dev/null 2>&1; then
-        info "نصب Docker (get.docker.com) ..."
-        if [ "$DRY_RUN" = "1" ]; then run sh get-docker.sh
-        else
-            curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh >/dev/null \
-                || apt_install docker.io || warn "نصب Docker ناموفق بود."
-            rm -f /tmp/get-docker.sh
-        fi
+    step "۸) Local Bot API Server ($BOT_API_METHOD)"
+    # فایل env فقط-روت تا api_hash تو «ps»/تاریخچه‌ی شل دیده نشه (systemd/Docker قبل از افت دسترسی می‌خونن)
+    run install -d -m 700 /etc/downloader_bot
+    if [ "$DRY_RUN" != "1" ]; then
+        umask 077
+        printf 'TELEGRAM_API_ID=%s\nTELEGRAM_API_HASH=%s\n' "$TELEGRAM_API_ID" "$TELEGRAM_API_HASH" > /etc/downloader_bot/bot-api.env
+        umask 022
     fi
-    has_systemd && run systemctl enable --now docker >/dev/null 2>&1 || true
-    if [ "$DRY_RUN" = "1" ] || docker info >/dev/null 2>&1; then
-        # فایل env فقط-روت تا api_hash تو «ps»/تاریخچه‌ی شل دیده نشه
-        run install -d -m 700 /etc/downloader_bot
-        if [ "$DRY_RUN" != "1" ]; then
-            umask 077
-            printf 'TELEGRAM_API_ID=%s\nTELEGRAM_API_HASH=%s\n' "$TELEGRAM_API_ID" "$TELEGRAM_API_HASH" > /etc/downloader_bot/bot-api.env
-            umask 022
+    if [ "$BOT_API_METHOD" = "docker" ]; then
+        if has_systemd && systemctl is-enabled --quiet "$BOT_API_UNIT" 2>/dev/null; then
+            run systemctl disable --now "$BOT_API_UNIT" >/dev/null 2>&1 || true
         fi
-        PROXY_ARG=()
-        case "${TELEGRAM_PROXY:-}" in http://*|https://*) PROXY_ARG=(--proxy="$TELEGRAM_PROXY") ;; esac
-        CFG_HASH="$(printf '%s|%s|%s|%s|%s|%s' "$TELEGRAM_API_ID" "$TELEGRAM_API_HASH" "$SVC_UID" "$BOT_API_PORT" "$BOT_API_IMAGE" "${PROXY_ARG[*]:-}" | sha256sum | cut -c1-16)"
-        CUR_HASH="$(docker inspect -f '{{ index .Config.Labels "nightnote.cfg" }}' "$BOT_API_CONTAINER" 2>/dev/null || true)"
-        if [ "$DRY_RUN" != "1" ] && [ "$CUR_HASH" = "$CFG_HASH" ]; then
-            docker start "$BOT_API_CONTAINER" >/dev/null 2>&1 || true
-            ok "کانتینر $BOT_API_CONTAINER با همین تنظیمات از قبل هست."
-        else
-            if [ -n "$CUR_HASH" ] || docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$BOT_API_CONTAINER"; then
-                info "تنظیمات عوض شده/نسخه‌ی قدیمی — کانتینر از نو ساخته می‌شه (داده‌ها حفظ می‌شن) ..."
-                run docker rm -f "$BOT_API_CONTAINER" >/dev/null 2>&1 || true
-            fi
-            run docker pull -q "$BOT_API_IMAGE" >/dev/null || warn "docker pull ناموفق بود — اگه ایمیج محلی هست ادامه می‌ده."
-            # سرور محلی با uid/gid همون کاربر سرویس اجرا می‌شه تا بات بتونه فایل‌های
-            # دریافتی (get_file در حالت --local مسیر محلی برمی‌گردونه) رو بخونه و
-            # پاک کنه؛ entrypoint ایمیج پیش‌فرض با کاربر 101 اجرا می‌کرد و فایل‌ها
-            # برای بات غیرقابل‌حذف می‌موندن.
-            run chown -R "$SVC_UID:$SVC_GID" "$BOT_API_DIR"
-            run docker run -d --name "$BOT_API_CONTAINER" --restart unless-stopped \
-                --label "nightnote.cfg=$CFG_HASH" \
-                --user "$SVC_UID:$SVC_GID" \
-                --env-file /etc/downloader_bot/bot-api.env \
-                -p "127.0.0.1:${BOT_API_PORT}:8081" \
-                -v "$BOT_API_DIR:$BOT_API_DIR" \
-                --tmpfs /tmp/telegram-bot-api:rw,mode=1777 \
-                --entrypoint telegram-bot-api \
-                "$BOT_API_IMAGE" \
-                --http-port=8081 --dir="$BOT_API_DIR" --temp-dir=/tmp/telegram-bot-api --local "${PROXY_ARG[@]}" >/dev/null
-        fi
-        if [ "$DRY_RUN" = "1" ]; then LOCAL_READY=1
-        else
-            info "منتظر آماده شدن سرور محلی روی 127.0.0.1:${BOT_API_PORT} ..."
-            for _ in $(seq 1 30); do
-                if curl -s -o /dev/null -m 3 "http://127.0.0.1:${BOT_API_PORT}/"; then LOCAL_READY=1; break; fi
-                sleep 2
-            done
-            if [ "$LOCAL_READY" = "1" ]; then ok "Local Bot API Server بالاست."
+        if ! command -v docker >/dev/null 2>&1; then
+            info "نصب Docker (get.docker.com) ..."
+            if [ "$DRY_RUN" = "1" ]; then run sh get-docker.sh
             else
-                fail "سرور محلی جواب نداد. لاگ: docker logs $BOT_API_CONTAINER --tail 30"
-                docker logs "$BOT_API_CONTAINER" --tail 10 2>&1 | sed 's/^/     /' || true
+                curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh >/dev/null \
+                    || apt_install docker.io || warn "نصب Docker ناموفق بود."
+                rm -f /tmp/get-docker.sh
             fi
+        fi
+        has_systemd && run systemctl enable --now docker >/dev/null 2>&1 || true
+        if [ "$DRY_RUN" = "1" ] || docker info >/dev/null 2>&1; then
+            # فایل env فقط-روت تا api_hash تو «ps»/تاریخچه‌ی شل دیده نشه
+            run install -d -m 700 /etc/downloader_bot
+            if [ "$DRY_RUN" != "1" ]; then
+                umask 077
+                printf 'TELEGRAM_API_ID=%s\nTELEGRAM_API_HASH=%s\n' "$TELEGRAM_API_ID" "$TELEGRAM_API_HASH" > /etc/downloader_bot/bot-api.env
+                umask 022
+            fi
+            PROXY_ARG=()
+            case "${TELEGRAM_PROXY:-}" in http://*|https://*) PROXY_ARG=(--proxy="$TELEGRAM_PROXY") ;; esac
+            CFG_HASH="$(printf '%s|%s|%s|%s|%s|%s' "$TELEGRAM_API_ID" "$TELEGRAM_API_HASH" "$SVC_UID" "$BOT_API_PORT" "$BOT_API_IMAGE" "${PROXY_ARG[*]:-}" | sha256sum | cut -c1-16)"
+            CUR_HASH="$(docker inspect -f '{{ index .Config.Labels "nightnote.cfg" }}' "$BOT_API_CONTAINER" 2>/dev/null || true)"
+            if [ "$DRY_RUN" != "1" ] && [ "$CUR_HASH" = "$CFG_HASH" ]; then
+                docker start "$BOT_API_CONTAINER" >/dev/null 2>&1 || true
+                ok "کانتینر $BOT_API_CONTAINER با همین تنظیمات از قبل هست."
+            else
+                if [ -n "$CUR_HASH" ] || grep -qx "$BOT_API_CONTAINER" <<<"$(docker ps -a --format '{{.Names}}' 2>/dev/null || true)"; then
+                    info "تنظیمات عوض شده/نسخه‌ی قدیمی — کانتینر از نو ساخته می‌شه (داده‌ها حفظ می‌شن) ..."
+                    run docker rm -f "$BOT_API_CONTAINER" >/dev/null 2>&1 || true
+                fi
+                run docker pull -q "$BOT_API_IMAGE" >/dev/null || warn "docker pull ناموفق بود — اگه ایمیج محلی هست ادامه می‌ده."
+                # سرور محلی با uid/gid همون کاربر سرویس اجرا می‌شه تا بات بتونه فایل‌های
+                # دریافتی (get_file در حالت --local مسیر محلی برمی‌گردونه) رو بخونه و
+                # پاک کنه؛ entrypoint ایمیج پیش‌فرض با کاربر 101 اجرا می‌کرد و فایل‌ها
+                # برای بات غیرقابل‌حذف می‌موندن.
+                run chown -R "$SVC_UID:$SVC_GID" "$BOT_API_DIR"
+                run docker run -d --name "$BOT_API_CONTAINER" --restart unless-stopped \
+                    --label "nightnote.cfg=$CFG_HASH" \
+                    --user "$SVC_UID:$SVC_GID" \
+                    --env-file /etc/downloader_bot/bot-api.env \
+                    -p "127.0.0.1:${BOT_API_PORT}:8081" \
+                    -v "$BOT_API_DIR:$BOT_API_DIR" \
+                    --tmpfs /tmp/telegram-bot-api:rw,mode=1777 \
+                    --entrypoint telegram-bot-api \
+                    "$BOT_API_IMAGE" \
+                    --http-port=8081 --dir="$BOT_API_DIR" --temp-dir=/tmp/telegram-bot-api --local "${PROXY_ARG[@]}" >/dev/null
+            fi
+            if [ "$DRY_RUN" = "1" ]; then LOCAL_READY=1
+            else
+                info "منتظر آماده شدن سرور محلی روی 127.0.0.1:${BOT_API_PORT} ..."
+                for _ in $(seq 1 30); do
+                    if curl -s -o /dev/null -m 3 "http://127.0.0.1:${BOT_API_PORT}/"; then LOCAL_READY=1; break; fi
+                    sleep 2
+                done
+                if [ "$LOCAL_READY" = "1" ]; then ok "Local Bot API Server بالاست."
+                else
+                    fail "سرور محلی جواب نداد. لاگ: docker logs $BOT_API_CONTAINER --tail 30"
+                    docker logs "$BOT_API_CONTAINER" --tail 10 2>&1 | sed 's/^/     /' || true
+                fi
+            fi
+        else
+            fail "Docker در دسترس نیست (مثلاً داخل کانتینر/OpenVZ)."
         fi
     else
-        fail "Docker در دسترس نیست (مثلاً داخل کانتینر/OpenVZ)."
-    fi
-    if [ "$LOCAL_READY" != "1" ] && [ "$DRY_RUN" != "1" ]; then
-        # بدون Docker: باینری آماده‌ی telegram-bot-api (بدون root) دانلود و اجرا می‌شه؛
-        # run.py هم موقع هر استارت همین کار رو می‌کنه و ناظرش اگه مرد بالا میارتش
-        info "اجرای Local Bot API بدون Docker (باینری آماده) ..."
-        if as_svc bash -c "cd '$INSTALL_DIR' && DATA_DIR='$DATA_DIR' LOCAL_BOT_API_URL='http://127.0.0.1:${BOT_API_PORT}' python3 -m utils.bot_api_server" 2>&1 | tail -n 3 | grep -qE "^(started|running)$"; then
-            LOCAL_READY=1; ok "Local Bot API Server (بدون Docker) بالاست."
+        # کانتینر قدیمی (نصب‌های قبلی) پورت رو اشغال نکنه
+        if [ "$DRY_RUN" != "1" ] && command -v docker >/dev/null 2>&1 \
+            && [ -n "$(docker inspect -f '{{ index .Config.Labels "nightnote.cfg" }}' "$BOT_API_CONTAINER" 2>/dev/null)" ]; then
+            info "کانتینر قدیمی $BOT_API_CONTAINER برداشته می‌شه (حالا سرویس systemd) — داده‌ها حفظ می‌شن."
+            docker rm -f "$BOT_API_CONTAINER" >/dev/null 2>&1 || true
+        fi
+        BOT_API_CMD=""
+        if [ "$BOT_API_METHOD" = "binary" ]; then
+            if [ "$DRY_RUN" = "1" ]; then BOT_API_CMD="$BOT_API_HOME/bin-ARCH/usr/local/bin/telegram-bot-api"; info "[dry-run] دانلود باینری رسمی → $BOT_API_HOME"
+            else
+                info "نصب باینری رسمی telegram-bot-api ($BOT_API_IMAGE، بدون Docker) ..."
+                mkdir -p "$BOT_API_HOME"
+                BOT_API_CMD="$(cd "$INSTALL_DIR" && TELEGRAM_BOT_API_IMAGE="$BOT_API_IMAGE" "$PYTHON_BIN" -m utils.bot_api_server install-binary "$BOT_API_HOME" 2>/dev/null | tail -n 1)" || BOT_API_CMD=""
+                if [ -n "$BOT_API_CMD" ] && eval "$BOT_API_CMD --version" >/dev/null 2>&1; then
+                    ok "باینری: $(eval "$BOT_API_CMD --version" 2>&1 | head -n 1)"
+                else
+                    warn "باینری آماده نصب/اجرا نشد — build از سورس امتحان می‌شه."; BOT_API_CMD=""
+                fi
+            fi
+        fi
+        if [ -z "$BOT_API_CMD" ]; then
+            if build_bot_api_source; then BOT_API_CMD="/usr/local/bin/telegram-bot-api"; ok "telegram-bot-api از سورس build و نصب شد."
+            else fail "build از سورس ناموفق بود."; fi
+        fi
+        if [ -n "$BOT_API_CMD" ]; then
+            run chown -R "$SVC_UID:$SVC_GID" "$BOT_API_DIR"
+            PROXY_OPT=""
+            case "${TELEGRAM_PROXY:-}" in http://*|https://*) PROXY_OPT=" --proxy=$TELEGRAM_PROXY" ;; esac
+            BOT_API_UNIT_CONTENT="[Unit]
+Description=Telegram Bot API server (local mode, uploads up to 2 GB) for NightDownloaderBot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$SERVICE_USER
+Group=$SERVICE_USER
+EnvironmentFile=/etc/downloader_bot/bot-api.env
+ExecStart=$BOT_API_CMD --local --http-port=$BOT_API_PORT --http-ip-address=127.0.0.1 --dir=$BOT_API_DIR --temp-dir=/var/tmp/telegram-bot-api --verbosity=1$PROXY_OPT
+ExecStartPre=+/bin/mkdir -p /var/tmp/telegram-bot-api
+ExecStartPre=+/bin/chown $SERVICE_USER:$SERVICE_USER /var/tmp/telegram-bot-api
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=$BOT_API_DIR /var/tmp/telegram-bot-api
+
+[Install]
+WantedBy=multi-user.target
+"
+            if [ "$DRY_RUN" = "1" ]; then info "[dry-run] /etc/systemd/system/$BOT_API_UNIT.service:"; printf '%s\n' "$BOT_API_UNIT_CONTENT" | sed 's/^/     /'; LOCAL_READY=1
+            elif has_systemd; then
+                mkdir -p /var/tmp/telegram-bot-api
+                printf '%s' "$BOT_API_UNIT_CONTENT" > "/etc/systemd/system/$BOT_API_UNIT.service"
+                systemctl daemon-reload
+                systemctl enable "$BOT_API_UNIT" >/dev/null 2>&1 || true
+                systemctl restart "$BOT_API_UNIT" || true
+                info "منتظر آماده شدن سرور محلی روی 127.0.0.1:${BOT_API_PORT} ..."
+                if wait_bot_api; then LOCAL_READY=1; ok "Local Bot API Server بالاست (سرویس systemd: $BOT_API_UNIT)."
+                else fail "سرور محلی جواب نداد:"; journalctl -u "$BOT_API_UNIT" -n 15 --no-pager 2>/dev/null | sed 's/^/     /' || true; fi
+            else
+                warn "systemd نیست — سرویس Local Bot API ساخته نشد."
+            fi
         fi
     fi
     if [ "$LOCAL_READY" != "1" ]; then
@@ -661,7 +836,11 @@ if [ "$USE_LOCAL" = "1" ]; then
         upsert_env MAX_FILE_SIZE_MB 50
     fi
 else
-    if [ "$DRY_RUN" != "1" ] && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$BOT_API_CONTAINER"; then
+    if [ "$DRY_RUN" != "1" ] && has_systemd && systemctl is-enabled --quiet "$BOT_API_UNIT" 2>/dev/null; then
+        info "Local Bot API خاموش شد — سرویس $BOT_API_UNIT متوقف می‌شه."
+        systemctl disable --now "$BOT_API_UNIT" >/dev/null 2>&1 || true
+    fi
+    if [ "$DRY_RUN" != "1" ] && grep -qx "$BOT_API_CONTAINER" <<<"$(docker ps -a --format '{{.Names}}' 2>/dev/null || true)"; then
         if [ -n "$(docker inspect -f '{{ index .Config.Labels "nightnote.cfg" }}' "$BOT_API_CONTAINER" 2>/dev/null)" ]; then
             info "Local Bot API خاموش شد — کانتینر ما متوقف می‌شه."
             docker stop "$BOT_API_CONTAINER" >/dev/null 2>&1 || true
@@ -674,7 +853,7 @@ fi
 # بالا نیاد، YTDLP_POT_PROVIDER_URL خالی می‌مونه و بات بدون توکن کار می‌کنه.
 if [ "$POT_PROVIDER" = "1" ] && { [ "$DRY_RUN" = "1" ] || docker info >/dev/null 2>&1; }; then
     step "۸ب) POT provider یوتیوب (Docker)"
-    if [ "$DRY_RUN" != "1" ] && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$POT_CONTAINER"; then
+    if [ "$DRY_RUN" != "1" ] && grep -qx "$POT_CONTAINER" <<<"$(docker ps --format '{{.Names}}' 2>/dev/null || true)"; then
         ok "کانتینر $POT_CONTAINER از قبل در حال اجراست."
     else
         run docker rm -f "$POT_CONTAINER" >/dev/null 2>&1 || true
@@ -683,7 +862,7 @@ if [ "$POT_PROVIDER" = "1" ] && { [ "$DRY_RUN" = "1" ] || docker info >/dev/null
             -p "127.0.0.1:${POT_PORT}:4416" "$POT_IMAGE" >/dev/null \
             || warn "اجرای POT provider ناموفق بود — یوتیوب بدون توکن ادامه می‌ده."
     fi
-    if [ "$DRY_RUN" = "1" ] || docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$POT_CONTAINER"; then
+    if [ "$DRY_RUN" = "1" ] || grep -qx "$POT_CONTAINER" <<<"$(docker ps --format '{{.Names}}' 2>/dev/null || true)"; then
         upsert_env YTDLP_POT_PROVIDER_URL "http://127.0.0.1:${POT_PORT}"
         ok "POT provider روی 127.0.0.1:${POT_PORT}."
     else
@@ -734,17 +913,31 @@ else
 fi
 
 # ---------------------------------------------------------------- ۱۲) systemd
-step "۱۲) سرویس systemd"
+# هر جزء سرویس جدای خودش (ری‌استارت/لاگ مستقل):
+#   downloader-bot (بات)، downloader-worker@1..N (ورکر دانلود Celery)، downloader-beat،
+#   downloader-directlink (فقط با لینک مستقیم)، همه زیر downloader.target
+step "۱۲) سرویس‌های systemd"
 if ! has_systemd && [ "$DRY_RUN" != "1" ]; then
     warn "systemd در دسترس نیست — اجرای دستی:"
     echo "   cd $INSTALL_DIR && runuser -u $SERVICE_USER -- $VENV/bin/python run.py"
     exit 0
 fi
-UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
-UNIT_CONTENT="[Unit]
-Description=NightDownloaderBot (bot + Celery worker + beat + direct-link server)
-After=network-online.target redis-server.service docker.service
+if [ "$WORKERS" = "auto" ]; then
+    NCPU="$(nproc 2>/dev/null || echo 1)"; MEM_MB="$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 1024)"
+    WORKERS=$(( NCPU / 2 )); [ $(( MEM_MB / 1500 )) -lt "$WORKERS" ] && WORKERS=$(( MEM_MB / 1500 ))
+    [ "$WORKERS" -lt 1 ] && WORKERS=1; [ "$WORKERS" -gt 4 ] && WORKERS=4
+fi
+info "ورکرهای دانلود: $WORKERS"
+AFTER_UNITS="network-online.target redis-server.service"
+[ "$USE_LOCAL" = "1" ] && [ "$BOT_API_METHOD" != "docker" ] && AFTER_UNITS="$AFTER_UNITS $BOT_API_UNIT.service"
+[ "$BOT_API_METHOD" = "docker" ] && AFTER_UNITS="$AFTER_UNITS docker.service"
+unit_body() {  # unit_body "توضیح" "ExecStart" logname
+    cat <<UNIT
+[Unit]
+Description=$1
+After=$AFTER_UNITS
 Wants=network-online.target redis-server.service
+PartOf=downloader.target
 
 [Service]
 Type=simple
@@ -753,12 +946,14 @@ Group=$SERVICE_USER
 WorkingDirectory=$INSTALL_DIR
 Environment=HOME=$DATA_DIR
 Environment=PYTHONUNBUFFERED=1
-ExecStart=$VENV/bin/python $INSTALL_DIR/run.py
+Environment=PATH=$VENV/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=$2
+StandardOutput=append:$INSTALL_DIR/logs/run_$3.log
+StandardError=inherit
 Restart=always
 RestartSec=5
 TimeoutStopSec=30
 KillMode=control-group
-
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -766,26 +961,95 @@ PrivateTmp=true
 ReadWritePaths=$INSTALL_DIR $DATA_DIR $BOT_API_DIR
 
 [Install]
+WantedBy=downloader.target
+UNIT
+}
+CELERY="$VENV/bin/python -m celery -A worker.celery_app"
+declare -A UNITS
+UNITS[downloader-bot]="$(unit_body "NightDownloaderBot - Telegram bot" "$VENV/bin/python -m bot.main" bot)"
+UNITS[downloader-worker@]="$(unit_body "NightDownloaderBot - download worker %i" "$CELERY worker --loglevel=info -Q download,upload,default --pool=solo -n worker%i@%H" worker-%i)"
+UNITS[downloader-beat]="$(unit_body "NightDownloaderBot - Celery beat (periodic jobs)" "$CELERY beat --loglevel=info --schedule=$DATA_DIR/celerybeat-schedule" beat)"
+WANTS="downloader-bot.service downloader-beat.service"
+for i in $(seq 1 "$WORKERS"); do WANTS="$WANTS downloader-worker@$i.service"; done
+if [ "$DIRECT_LINK_ON" = "1" ]; then
+    UNITS[downloader-directlink]="$(unit_body "NightDownloaderBot - direct-link file server" "$VENV/bin/python -m webserver.direct_link_server" directlink)"
+    WANTS="$WANTS downloader-directlink.service"
+fi
+TARGET_CONTENT="[Unit]
+Description=NightDownloaderBot (bot + download workers + beat)
+Wants=$WANTS
+After=network-online.target
+
+[Install]
 WantedBy=multi-user.target
 "
+LOGROTATE_CONTENT="$INSTALL_DIR/logs/*.log {
+    daily
+    rotate 7
+    maxsize 50M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su $SERVICE_USER $SERVICE_USER
+}
+"
+# آپدیت هفتگی yt-dlp (سایت‌ها مدام عوض می‌شن) + ری‌استارت ورکرها
+YTU_SERVICE="[Unit]
+Description=NightDownloaderBot - weekly yt-dlp update
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'runuser -u $SERVICE_USER -- $VENV/bin/pip install -q --disable-pip-version-check -U yt-dlp && systemctl try-restart \"downloader-worker@*\" downloader-bot'
+"
+YTU_TIMER="[Unit]
+Description=NightDownloaderBot - weekly yt-dlp update
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"
 if [ "$DRY_RUN" = "1" ]; then
-    info "[dry-run] $UNIT_FILE:"; printf '%s\n' "$UNIT_CONTENT" | sed 's/^/     /'
+    for u in "${!UNITS[@]}"; do info "[dry-run] /etc/systemd/system/$u.service"; done
+    info "[dry-run] /etc/systemd/system/downloader.target (Wants: $WANTS)"
+    info "[dry-run] /etc/logrotate.d/downloader-bot"; printf '%s' "$LOGROTATE_CONTENT" | sed 's/^/     /'
+    printf '%s\n' "${UNITS[downloader-bot]}" | sed 's/^/     /'
 else
-    printf '%s' "$UNIT_CONTENT" > "$UNIT_FILE"
-    # واحد جداگونه‌ی لینک مستقیم قدیمی با run.py دوبل می‌شد (پورت تکراری)
-    if systemctl is-enabled --quiet downloader-bot-directlink 2>/dev/null; then
-        systemctl disable --now downloader-bot-directlink >/dev/null 2>&1 || true
-        info "downloader-bot-directlink غیرفعال شد (run.py خودش وب‌سرور لینک مستقیم رو بالا میاره)."
-    fi
+    # نسخه‌ی قدیمی: یه واحد downloader-bot که run.py (همه‌چیز) رو اجرا می‌کرد + واحد جدای لینک مستقیم
+    systemctl disable --now downloader-bot-directlink >/dev/null 2>&1 || true
+    systemctl stop downloader-bot >/dev/null 2>&1 || true
+    systemctl disable downloader-bot >/dev/null 2>&1 || true
+    for u in "${!UNITS[@]}"; do printf '%s\n' "${UNITS[$u]}" > "/etc/systemd/system/$u.service"; done
+    [ "$DIRECT_LINK_ON" = "1" ] || { systemctl disable --now downloader-directlink >/dev/null 2>&1 || true; rm -f /etc/systemd/system/downloader-directlink.service; }
+    printf '%s' "$TARGET_CONTENT" > /etc/systemd/system/downloader.target
+    printf '%s' "$YTU_SERVICE" > /etc/systemd/system/downloader-ytdlp-update.service
+    printf '%s' "$YTU_TIMER" > /etc/systemd/system/downloader-ytdlp-update.timer
+    if mkdir -p /etc/logrotate.d; then printf '%s' "$LOGROTATE_CONTENT" > /etc/logrotate.d/downloader-bot; fi
+    chown "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR/logs"
     systemctl daemon-reload
-    systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
+    # ورکرهای اضافه‌ی قبلی (اگه تعداد کم شده)
+    for u in $(systemctl list-units --all --plain --no-legend 'downloader-worker@*' 2>/dev/null | awk '{print $1}'); do
+        n="${u#downloader-worker@}"; n="${n%.service}"
+        if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt "$WORKERS" ]; then systemctl disable --now "$u" >/dev/null 2>&1 || true; fi
+    done
+    systemctl enable downloader.target downloader-ytdlp-update.timer >/dev/null 2>&1 || true
+    # shellcheck disable=SC2086
+    systemctl enable $WANTS >/dev/null 2>&1 || true
+    systemctl start downloader-ytdlp-update.timer >/dev/null 2>&1 || true
     BOT_LOG="$INSTALL_DIR/logs/run_bot.log"
     LOG_BEFORE="$(wc -l < "$BOT_LOG" 2>/dev/null || echo 0)"
-    systemctl restart "$SERVICE_NAME"
+    # shellcheck disable=SC2086
+    systemctl restart $WANTS
+    systemctl start downloader.target || true
 fi
-ok "سرویس $SERVICE_NAME فعال و روی بوت خودکار."
+ok "سرویس‌ها فعال و روی بوت خودکار (downloader.target)."
 
-if [ "$DIRECT_LINK_ON" = "1" ] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+if [ "$DIRECT_LINK_ON" = "1" ] && command -v ufw >/dev/null 2>&1 && grep -q "Status: active" <<<"$(ufw status 2>/dev/null || true)"; then
     run ufw allow "$DIRECT_LINK_PORT/tcp" >/dev/null && ok "پورت $DIRECT_LINK_PORT در ufw باز شد."
 fi
 
@@ -796,12 +1060,14 @@ if [ "$DRY_RUN" != "1" ]; then
     info "منتظر بالا اومدن بات (تا ۹۰ ثانیه) ..."
     POLLING=0
     for _ in $(seq 1 45); do
-        if tail -n "+$((LOG_BEFORE + 1))" "$BOT_LOG" 2>/dev/null | grep -q "polling"; then POLLING=1; break; fi
-        systemctl is-active --quiet "$SERVICE_NAME" || break
+        if grep -q "polling" <<<"$(tail -n "+$((LOG_BEFORE + 1))" "$BOT_LOG" 2>/dev/null || true)"; then POLLING=1; break; fi
+        systemctl is-active --quiet downloader-bot || break
         sleep 2
     done
-    if systemctl is-active --quiet "$SERVICE_NAME"; then ok "سرویس در حال اجراست."
-    else HEALTH_OK=0; fail "سرویس اجرا نمی‌شه."; journalctl -u "$SERVICE_NAME" -n 20 --no-pager 2>/dev/null | sed 's/^/     /' || true; fi
+    for u in $WANTS; do
+        if systemctl is-active --quiet "$u"; then ok "$u در حال اجراست."
+        else HEALTH_OK=0; fail "$u اجرا نمی‌شه."; tail -n 15 "$INSTALL_DIR/logs/run_$(echo "${u%.service}" | sed -e 's/^downloader-//' -e 's/@/-/').log" 2>/dev/null | sed 's/^/     /' || true; fi
+    done
     if [ "$POLLING" = "1" ]; then ok "بات به تلگرام وصل شد (polling)."
     else HEALTH_OK=0; warn "هنوز نشانه‌ی polling تو لاگ بات نیست:"; tail -n 15 "$BOT_LOG" 2>/dev/null | sed 's/^/     /' || true; fi
     if [ "$USE_LOCAL" = "1" ]; then
@@ -826,11 +1092,12 @@ echo "📦 آپلود:        $([ "$USE_LOCAL" = "1" ] && echo "تا ۲ گیگ (
 [ "$DIRECT_LINK_ON" = "1" ] && [ -n "$DIRECT_LINK_PUBLIC_URL" ] && echo "🔗 لینک مستقیم:  $DIRECT_LINK_PUBLIC_URL"
 echo ""
 echo "دستورهای مفید:"
-echo "  sudo systemctl status $SERVICE_NAME        # وضعیت"
-echo "  sudo journalctl -u $SERVICE_NAME -f        # لاگ زنده"
+echo "  sudo systemctl status 'downloader-*' $BOT_API_UNIT   # وضعیت همه"
 echo "  tail -f $INSTALL_DIR/logs/run_bot.log      # لاگ بات"
-echo "  sudo systemctl restart $SERVICE_NAME       # بعد از تغییر .env"
-[ "$USE_LOCAL" = "1" ] && echo "  sudo docker logs $BOT_API_CONTAINER --tail 30   # لاگ Local Bot API"
+echo "  tail -f $INSTALL_DIR/logs/run_worker-1.log  # لاگ ورکر دانلود"
+echo "  sudo systemctl restart downloader.target   # بعد از تغییر .env"
+[ "$USE_LOCAL" = "1" ] && [ "$BOT_API_METHOD" = "docker" ] && echo "  sudo docker logs $BOT_API_CONTAINER --tail 30   # لاگ Local Bot API"
+[ "$USE_LOCAL" = "1" ] && [ "$BOT_API_METHOD" != "docker" ] && echo "  sudo journalctl -u $BOT_API_UNIT -n 30      # لاگ Local Bot API"
 echo "  آپدیت/تغییر تنظیمات: همون دستور نصب رو دوباره اجرا کن."
 [ "$DRY_RUN" = "1" ] && echo "" && echo "(dry-run بود — .env نمونه: $ENV_FILE)"
 exit 0

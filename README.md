@@ -13,6 +13,7 @@ nightnote_downloder/
 ├── deploy/                                              ← 🚀 استقرار
 │   ├── deploy.sh                                        ←   نصب/آپدیت یک‌خطی
 │   ├── setup_downloader_bot.sh                          ←   نصب/تعمیر
+│   ├── free_host.sh                                     ←   فقط هاست رایگان (--mode free-hostless|serv00)
 │   └── systemd/                                         ←   unit های سرویس
 ├── docs/                                                ← 📚 مستندات
 │   ├── INDEX.md  QUICKSTART.md  DEPLOYMENT.md
@@ -24,18 +25,32 @@ nightnote_downloder/
 └── .env.example
 ```
 
-### ⚡ نصب سریع روی سرور (یک دستور)
+### ⚡ نصب سریع روی سرور (یک دستور) — حالت عادی (normal)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downloder/main/deploy/deploy.sh | sudo bash
 ```
 
-روی Ubuntu/Debian تازه: پیش‌نیازها (git/python3-venv/ffmpeg/redis/docker) رو نصب می‌کنه،
-پروژه رو در `/opt/downloader_bot` می‌ذاره، `BOT_TOKEN`، `ADMIN_IDS` و
-`TELEGRAM_API_ID`/`TELEGRAM_API_HASH` (از [my.telegram.org](https://my.telegram.org)) رو می‌پرسه،
-Local Bot API Server (آپلود تا ۲ گیگ) رو با logOut یک‌باره از سرور ابری راه می‌ندازه،
-migration می‌زنه و سرویس systemd رو با استارت خودکار بالا میاره. اجرای دوباره = آپدیت.
-جزئیات: [`deploy/README.md`](deploy/README.md)
+**فارسی:** برای یه VPS معمولیِ خریده‌شده (Ubuntu 22.04+/Debian 12+ با روت). پیش‌فرض همین حالت
+`normal` ـه: پایتون/venv، ffmpeg، Redis، Deno (برای yt-dlp)، **Local Bot API Server به‌صورت سرویس
+systemd** (آپلود تا ۲ گیگ، `MAX_FILE_SIZE_MB=2000`)، سرویس‌های جدای بات + ورکر(ها) + beat،
+logrotate و آپدیت هفتگی yt-dlp. `BOT_TOKEN`، `ADMIN_IDS` و `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`
+(از [my.telegram.org](https://my.telegram.org)) رو می‌پرسه. هیچ ترفند هاست رایگانی (LITE_MODE، سقف
+۱۵۰ مگ، رله‌ی توکن، اسنپ‌شات Redis، WARP) تو این حالت نیست؛ اونا فقط با فلگ صریح:
+
+```bash
+... | sudo bash -s -- --warp                 # اختیاری: WARP برای بات‌چک یوتیوب
+... | sudo bash -s -- --geo-proxy socks5h://host:port   # اختیاری: پراکسی سایت‌های منطقه‌ای
+... | sudo bash -s -- --bot-api source       # build از سورس به‌جای باینری رسمی
+bash deploy/free_host.sh --mode free-hostless   # فقط هاست رایگان Hostless
+bash deploy/free_host.sh --mode serv00          # فقط Serv00 (ورکر دوم، بدون polling)
+```
+
+**English:** One command on a normal root VPS (Ubuntu/Debian). Default `--mode normal` installs
+all deps, runs the local Telegram Bot API server as a systemd service (2 GB uploads), the bot,
+download workers and beat as separate systemd units, log rotation and a weekly yt-dlp update.
+Free-host workarounds are never applied unless you pass `--mode free-hostless` or `--mode serv00`.
+Re-running the command updates in place. Details: [`deploy/README.md`](deploy/README.md)
 
 ### 📚 مستندات
 

@@ -494,5 +494,23 @@ def ensure_for_launcher(root: Path) -> str:
     return ensure_local_bot_api(os.environ)
 
 
+def install_binary(dest: Path, image: Optional[str] = None,
+                   downloader: Callable[..., Path] = download_image) -> str:
+    """نصب باینری رسمی telegram-bot-api (از ایمیج aiogram، بدون Docker) تو dest؛
+    خروجی: دستور اجرا (shell-quoted) برای ExecStart سرویس systemd (deploy.sh)."""
+    import shlex
+
+    arch = detect_arch()
+    if not arch:
+        raise RuntimeError(f"معماری پشتیبانی نمی‌شه: {platform.system()} {platform.machine()}")
+    root = Path(dest) / f"bin-{arch}"
+    if not (root / ".complete").is_file():
+        downloader(arch, root, image or DEFAULT_IMAGE)
+    return " ".join(shlex.quote(x) for x in launcher_prefix(root))
+
+
 if __name__ == "__main__":
-    print(ensure_for_launcher(Path(__file__).resolve().parent.parent))
+    if len(sys.argv) >= 3 and sys.argv[1] == "install-binary":
+        print(install_binary(Path(sys.argv[2]), os.environ.get("TELEGRAM_BOT_API_IMAGE")))
+    else:
+        print(ensure_for_launcher(Path(__file__).resolve().parent.parent))
