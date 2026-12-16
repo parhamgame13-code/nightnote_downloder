@@ -401,6 +401,9 @@ class VaultJobs:
             vault = await self._cfg("VAULT_CHAT_ID", "vault:chat_id")
             me = await self.bot.get_me()
             ch = await self.bot.get_chat(int(vault))
+            if vault:
+                # آینه‌ی انبار برای پیدا کردن کانال دیگه به اتصال تازه‌ی Redis وابسته نیست
+                _mirror_cfg["chat"] = (time.time(), str(vault))
             m = await self.bot.get_chat_member(int(vault), me.id)
             _public = bool(getattr(ch, "username", None) or getattr(ch, "active_usernames", None))
             logger.info(f"[vault] کانال انبار {vault} «{ch.title}» env={'yes' if _env('VAULT_CHAT_ID') else 'no'}: @{me.username} status={m.status} can_post={getattr(m, 'can_post_messages', None)} private={'no' if _public else 'yes'} type={ch.type}")
@@ -726,9 +729,11 @@ async def _mirror_r():
         from redis.exceptions import ConnectionError as _RCE, TimeoutError as _RTE
         # Upstash اتصال بیکار رو می‌بنده: بدون timeout/health-check اولین آینه بعد از
         # چند دقیقه بیکاری یا گیر می‌کرد یا ConnectionError می‌داد و پست انبار گم می‌شد
-        kw = dict(decode_responses=True, socket_timeout=20, socket_connect_timeout=15,
+        # timeout کوتاه: اگه Redis در دسترس نبود، پست انبار با چند ثانیه تأخیر (بدون تشخیص تکراری)
+        # بره، نه این‌که دقیقه‌ها معطل بمونه
+        kw = dict(decode_responses=True, socket_timeout=10, socket_connect_timeout=6,
                   socket_keepalive=True, health_check_interval=25,
-                  retry=Retry(ExponentialBackoff(cap=4, base=0.5), 3), retry_on_error=[_RCE, _RTE])
+                  retry=Retry(ExponentialBackoff(cap=2, base=0.5), 1), retry_on_error=[_RCE, _RTE])
         ka = _keepalive_opts()
         if ka:
             kw["socket_keepalive_options"] = ka
@@ -852,10 +857,11 @@ async def _vault_chat(r) -> str:
             try:
                 vault = await r.get("vault:chat_id") or ""
                 _mirror_cfg["chat"] = (time.time(), vault)
-            except Exception:
+            except Exception as e:
                 _reset_mirror_r()
                 if not hit:
                     raise
+                logger.warning(f"[vault] Redis برای کانال انبار در دسترس نبود ({type(e).__name__})؛ مقدار قبلی")
                 vault = hit[1]  # مقدار قبلی (کانال انبار عوض نمی‌شه)
     return vault or ""
 
@@ -988,10 +994,15 @@ async def mirror_media(bot, message, info: Optional[dict] = None) -> bool:
         return False
 
 
+_BG_TASKS: set = set()
+
+
 def mirror_media_bg(bot, message, info: Optional[dict] = None) -> None:
-    """نسخه‌ی پس‌زمینه تا ارسال به کاربر معطل نشه."""
+    """نسخه‌ی پس‌زمینه تا ارسال به کاربر معطل نشه (رفرنس تسک نگه داشته می‌شه تا GC نشه)."""
     try:
-        asyncio.get_running_loop().create_task(mirror_media(bot, message, info))
+        t = asyncio.get_running_loop().create_task(mirror_media(bot, message, info))
+        _BG_TASKS.add(t)
+        t.add_done_callback(_BG_TASKS.discard)
     except Exception:
         pass
 

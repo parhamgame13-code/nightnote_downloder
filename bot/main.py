@@ -3566,7 +3566,7 @@ async def _size_gate(job_id: int, code: str):
         "🎚 این کیفیت‌ها زیر سقف‌ان، یکی رو انتخاب کن:" if _fit
         else "هیچ کیفیت ویدیویی‌ای از این لینک زیر سقف نیست."
     )
-    logger.info(f"job {job_id}: کیفیت {code} (~{(_est or 0) >> 20}MB) > سقف {_cap_mb}MB، شروع نشد")
+    logger.info(f"job {job_id}: کیفیت {code} (~{(_est or 0) >> 20}MB) > سقف مؤثر {_eff_mb}MB (تنظیم {_cap_mb}MB)، شروع نشد")
     return _txt, _too_big_keyboard(job_id, _fit, _eff_mb * 1024 * 1024)
 
 

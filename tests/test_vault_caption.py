@@ -121,3 +121,25 @@ def test_cached_send_logs_reuse_with_requester():
     fn = src[src.index("async def _send_cached_file(target, cached, requester=None)"):]
     fn = fn[:fn.index("async def _send_cached_file_inner")]
     assert "reuse=True" in fn and "_adult(" in fn
+
+
+def test_vault_post_survives_redis_outage(monkeypatch):
+    """Redis (اتصال تازه) در دسترس نیست: پست انبار با کپشن کامل باز هم می‌ره."""
+    class DeadRedis:
+        async def _boom(self, *a, **k):
+            raise ConnectionError("Timeout connecting to server")
+        hmget = hset = get = smismember = sadd = _boom
+
+    bot = FakeBot()
+
+    async def fake_r():
+        return DeadRedis()
+
+    monkeypatch.setattr(vj, "_mirror_r", fake_r)
+    monkeypatch.setattr(vj, "mirror_enabled", lambda: True)
+    monkeypatch.delenv("VAULT_CHAT_ID", raising=False)
+    vj._mirror_cfg.clear()
+    vj._mirror_cfg["chat"] = (0.0, "-100777")       # از تشخیص کانال موقع استارت (منقضی ولی معتبر)
+    assert asyncio.run(vj.mirror_media(bot, VidMsg(), dict(INFO))) is True
+    kind, cid, fid, kw = bot.calls[0]
+    assert kind == "video" and cid == -100777 and "@parham" in kw["caption"]
