@@ -721,7 +721,7 @@ def content_key(content_id) -> Optional[str]:
 
 # پست‌هایی که فایلشون اشتباه بود (تطبیق غلط اسپاتیفای، تست زنده 2026-12-16): هیچ‌وقت
 # «دوباره استفاده» نشن؛ با VAULT_PURGE_POSTS هم می‌شه اضافه کرد (اعداد با کاما)
-BAD_VAULT_POSTS = ("595", "596")
+BAD_VAULT_POSTS = ("595", "596", "604")
 
 
 def purged_posts() -> set[str]:
@@ -729,7 +729,7 @@ def purged_posts() -> set[str]:
     return set(BAD_VAULT_POSTS) | extra
 
 
-async def purge_bad_posts(bot) -> int:
+async def purge_bad_posts(bot, ids=None) -> int:
     """یه بار بعد از بالا اومدن: پست‌های BAD_VAULT_POSTS رو از کانال انبار پاک می‌کنه و هر
     کلید vault:post که بهشون اشاره داره رو حذف. با vault:purged تکرار نمی‌شه. خطا بالا نمی‌ده."""
     done = 0
@@ -738,11 +738,14 @@ async def purge_bad_posts(bot) -> int:
         if r is None:
             return 0
         vault = await _vault_chat(r)
-        todo = purged_posts()
-        try:
-            already = set(await r.smembers("vault:purged") or [])
-        except Exception:
-            already = set()
+        if ids:  # درخواست صریح ادمین (selftest vault_purge): همین‌ها، حتی اگه قبلاً ثبت شده باشن
+            todo, already = {str(int(x)) for x in ids}, set()
+        else:
+            todo = purged_posts()
+            try:
+                already = set(await r.smembers("vault:purged") or [])
+            except Exception:
+                already = set()
         try:
             mapping = await r.hgetall(VPOST_KEY) or {}
             stale = [k for k, v in mapping.items() if str(v) in todo]

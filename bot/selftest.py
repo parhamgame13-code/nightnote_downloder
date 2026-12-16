@@ -116,6 +116,13 @@ async def _run_one(bot, dp, payload: dict, start_job, size_gate=None) -> dict:
     from db.models import DownloadJob, DownloadStatus
     from sqlalchemy import select
 
+    if payload.get("vault_purge"):
+        # پاک‌کردن پست‌های اشتباه انبار با شماره (فقط عدد؛ بدون لینک/عنوان) + کلیدهای کش‌شون
+        from worker.vault_jobs import purge_bad_posts
+        ids = [int(x) for x in payload["vault_purge"] if str(x).isdigit()][:20]
+        n = await purge_bad_posts(bot, ids=ids) if ids else 0
+        return {"ok": True, "status": "vault_purge", "requested": ids, "deleted": n}
+
     url = str(payload.get("url") or "").strip()
     chat_id = int(payload.get("chat_id") or 0)
     quality = str(payload.get("quality") or "best")

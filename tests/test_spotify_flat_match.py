@@ -194,12 +194,18 @@ def test_bad_posts_never_reused_and_purged(monkeypatch):
     r2.s.update({"u:AgAD0CEAAsT7GVE", "k:ellamai|littlethings"})
     _patch(monkeypatch, r2)
     bot2 = Bot()
-    assert asyncio.run(vj.purge_bad_posts(bot2)) == 2
+    assert asyncio.run(vj.purge_bad_posts(bot2)) == 3
     assert r2.h == {"u:ok": "594"} and r2.s == set()
     assert ("delete", -100123, 595) in bot2.calls and ("delete", -100123, 596) in bot2.calls
-    assert r2.purged == {"595", "596"}
+    assert ("delete", -100123, 604) in bot2.calls
+    assert r2.purged == {"595", "596", "604"}
     bot3 = Bot()
     assert asyncio.run(vj.purge_bad_posts(bot3)) == 0 and bot3.calls == []  # یه بار
+    # درخواست صریح ادمین: همون شماره‌ها، با کلیدهای کش‌شون
+    r2.h["c:yt:old"] = "603"
+    bot4 = Bot()
+    assert asyncio.run(vj.purge_bad_posts(bot4, ids=[603])) == 1
+    assert bot4.calls == [("delete", -100123, 603)] and "c:yt:old" not in r2.h
 
 
 def test_ranked_candidates_fall_back_past_geo_blocked_official_upload():
