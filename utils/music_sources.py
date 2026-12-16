@@ -880,6 +880,7 @@ MATCH_BAD_WORDS = (
     "slow", "reverb", "sped", "speed", "8d", "nightcore", "remix", "cover", "karaoke",
     "instrumental", "live", "flip", "mashup", "bootleg", "rework", "type beat", "reaction",
     "extended", "acapella", "a cappella", "piano", "lofi", "lo-fi", "loop", "1 hour", "10 hour",
+    "remake", "midi", "in the style of", "tribute", "vocals only", "drumless", "bass boosted",
 )
 _HZ_RE = re.compile(r"\b\d{3}\s*hz\b", re.I)
 
@@ -965,6 +966,16 @@ def rank_youtube_matches(entries: list[dict], title: str, artist: Optional[str],
             scored.append((s - 0.5 * i, i, e))
     scored.sort(key=lambda x: (-x[0], x[1]))
     return [e for _, _, e in scored]
+
+
+def next_youtube_candidate(ranked: list[dict], tried: set, blocked_channels: set) -> Optional[dict]:
+    """نامزد بعدی از لیست رتبه‌بندی‌شده: اول یه کانال دیگه اگه آپلودِ یه کانال تو کشورِ
+    IP سرور بسته بود (بقیه‌ی آپلودهای همون کانال هم معمولاً بسته‌ان)، بعد بقیه به ترتیب."""
+    rest = [e for e in ranked or [] if e.get("id") not in tried]
+    for e in rest:
+        if _norm(e.get("channel") or e.get("uploader")) not in blocked_channels:
+            return e
+    return rest[0] if rest else None
 
 
 def pick_youtube_match(entries: list[dict], title: str, artist: Optional[str],

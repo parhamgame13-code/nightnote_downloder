@@ -2621,9 +2621,13 @@ def download_file(self, job_id: int, quality: str = "best"):
                             _flat, track.title, track.artist, getattr(track, "duration", None))
                         _tried: set = set()
                         returncode, stderr_text = 1, ""
-                        # چند نامزد به ترتیب: آپلود رسمی خواننده گاهی تو کشورِ IP سرور
+                        # تا ۴ نامزد به ترتیب (بعد از قفل کشوری، اول کانال دیگه): آپلود رسمی خواننده گاهی تو کشورِ IP سرور
                         # بسته‌ست («not made this video available in your country»)
-                        for _pick in _ranked[:3]:
+                        _geo_ch: set = set()
+                        for _ in range(4):
+                            _pick = _ms.next_youtube_candidate(_ranked, _tried, _geo_ch)
+                            if not _pick:
+                                break
                             _tried.add(_pick["id"])
                             logger.info(
                                 f"job {job_id}: تطبیق یوتیوب {_pick['id']} «{str(_pick.get('title'))[:80]}» "
@@ -2637,6 +2641,8 @@ def download_file(self, job_id: int, quality: str = "best"):
                             if returncode == 0:
                                 _match_id = f"yt:{_pick['id']}"
                                 break
+                            if _is_geo_block(stderr_text):
+                                _geo_ch.add(_ms._norm(_pick.get("channel") or _pick.get("uploader")))
                             logger.warning(f"job {job_id}: دانلود {_pick['id']} ناموفق "
                                            f"({_yt_err_reason(stderr_text)})؛ نامزد بعدی")
                         if not _ranked:

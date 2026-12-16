@@ -207,7 +207,7 @@ def test_ranked_candidates_fall_back_past_geo_blocked_official_upload():
     ids = [e["id"] for e in rank_youtube_matches(ONE_OF_THESE, "One Of These", "Ella Mai", 224)]
     assert ids[0] == "MzSErQEuK6E" and set(ids) == {"MzSErQEuK6E", "zkm94ZyMHSk", "3OSfNt0KuxE"}
     src = (Path(__file__).resolve().parent.parent / "worker" / "tasks.py").read_text()
-    assert "for _pick in _ranked[:3]:" in src and 'if e["id"] not in _tried' in src
+    assert "next_youtube_candidate(_ranked, _tried, _geo_ch)" in src and 'if e["id"] not in _tried' in src
 
 
 def test_geo_block_detection_and_reason():
@@ -217,3 +217,23 @@ def test_geo_block_detection_and_reason():
     assert tasks._is_geo_block(err) and tasks._yt_err_reason(err) == "قفل کشوری"
     assert not tasks._is_geo_block("ERROR: Sign in to confirm you're not a bot")
     assert tasks._yt_err_reason("ERROR: Sign in to confirm you’re not a bot") == "بات‌چک"
+
+
+def test_next_candidate_skips_geo_blocked_channel_first():
+    from utils import music_sources as ms
+    ranked = [
+        {"id": "a", "channel": "Ella Mai", "title": "Ella Mai - Little Things (Official Music Video)"},
+        {"id": "b", "channel": "Ella Mai", "title": "Ella Mai - Little Things (Official Lyric Video)"},
+        {"id": "c", "channel": "Fan Ch", "title": "Ella Mai - Little Things (Audio)"},
+    ]
+    assert ms.next_youtube_candidate(ranked, set(), set())["id"] == "a"
+    assert ms.next_youtube_candidate(ranked, {"a"}, {ms._norm("Ella Mai")})["id"] == "c"
+    assert ms.next_youtube_candidate(ranked, {"a", "c"}, {ms._norm("Ella Mai")})["id"] == "b"
+    assert ms.next_youtube_candidate(ranked, {"a", "b", "c"}, set()) is None
+
+
+def test_midi_remake_rejected():
+    from utils import music_sources as ms
+    e = {"id": "x", "duration": 224, "channel": "Supreme MIDI",
+         "title": 'Ella Mai - ONE OF THESE (PRO MIDI FILE REMAKE) - "in the style of"'}
+    assert ms.score_youtube_entry(e, "One Of These", "Ella Mai", 224) is None
