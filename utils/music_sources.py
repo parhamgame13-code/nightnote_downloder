@@ -880,7 +880,7 @@ MATCH_BAD_WORDS = (
     "slow", "reverb", "sped", "speed", "8d", "nightcore", "remix", "cover", "karaoke",
     "instrumental", "live", "flip", "mashup", "bootleg", "rework", "type beat", "reaction",
     "extended", "acapella", "a cappella", "piano", "lofi", "lo-fi", "loop", "1 hour", "10 hour",
-    "remake", "midi", "in the style of", "tribute", "vocals only", "drumless", "bass boosted",
+    "remake", "midi", "in the style of", "tribute", "vocals only", "drumless", "bass boosted", "singing",
 )
 _HZ_RE = re.compile(r"\b\d{3}\s*hz\b", re.I)
 

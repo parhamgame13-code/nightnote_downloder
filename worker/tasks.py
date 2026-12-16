@@ -4676,8 +4676,8 @@ def send_to_telegram(self, job_id: int, file_path: str):
                     )
                     
                     logger.info(f"✅ فایل ارسال شد (job {job_id})")
-                    if not is_adult_url(job.url):
-                        # آینه‌ی انبار (کش) با کپشن کامل اطلاعات - ۱۸+ هیچ‌وقت به انبار/هیچ کانالی نمی‌ره
+                    if not is_adult_url(job.url) and _marker.get("cacheable", True):
+                        # انبار با کپشن کامل؛ ۱۸+ و نسخه‌ی جایگزین/پیش‌نمایش هرگز
                         try:
                             # await (نه تسک پس‌زمینه): لوپ این thread بعد از جاب دیگه نمی‌چرخه
                             from worker.vault_jobs import mirror_media_now

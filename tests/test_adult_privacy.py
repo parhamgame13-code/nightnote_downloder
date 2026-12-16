@@ -261,7 +261,7 @@ def test_send_path_no_vault_mirror_no_file_id_no_cache_for_adult():
     src = (ROOT / "worker" / "tasks.py").read_text()
     send = src[src.index("def send_to_telegram"):src.index("def delete_message_task")]
     m = send.index("await mirror_media_now(bot, message")
-    assert "if not is_adult_url(job.url):" in send[m - 500:m]
+    assert "if not is_adult_url(job.url)" in send[m - 500:m]
     assert "mirror_media_bg(" not in send and "mirror_audio_bg(" not in send
     fid = send.index("file_id = None\n", send.index("actual_file_type = FileType.PHOTO"))
     assert "is_adult_url(job.url)" in send[fid - 200:fid]

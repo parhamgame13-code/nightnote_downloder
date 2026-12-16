@@ -243,3 +243,12 @@ def test_midi_remake_rejected():
     e = {"id": "x", "duration": 224, "channel": "Supreme MIDI",
          "title": 'Ella Mai - ONE OF THESE (PRO MIDI FILE REMAKE) - "in the style of"'}
     assert ms.score_youtube_entry(e, "One Of These", "Ella Mai", 224) is None
+
+
+def test_singing_clip_rejected_and_variants_not_mirrored():
+    from pathlib import Path
+    from utils import music_sources as ms
+    e = {"id": "x", "duration": 174, "channel": "NOFILTER", "title": "ella mai singing the little things"}
+    assert ms.score_youtube_entry(e, "Little Things", "Ella Mai", 172) is None
+    src = (Path(__file__).resolve().parents[1] / "worker" / "tasks.py").read_text(encoding="utf-8")
+    assert 'if not is_adult_url(job.url) and _marker.get("cacheable", True):' in src
