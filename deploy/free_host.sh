@@ -117,6 +117,10 @@ serv00() {
     [ -n "$PY" ] || { log "Python 3.10+ پیدا نشد"; exit 1; }
     if [ "$ACTION" = "install" ]; then
         fetch_code "$B/app"
+        if [ ! -f "$B/app/worker/remote_worker.py" ] || [ ! -f "$B/app/worker/remote_requirements.txt" ]; then
+            log "ورکر دوم (worker/remote_worker.py) هنوز تو این نسخه نیست — بعد از فعال شدن اکانت Serv00 اضافه می‌شه."
+            exit 3
+        fi
         [ -x "$B/venv/bin/python" ] || "$PY" -m venv "$B/venv"
         # فقط وابستگی‌های ورکر (FreeBSD برای خیلی از پکیج‌های کامل بات wheel نداره)
         "$B/venv/bin/pip" install -q --disable-pip-version-check -U pip >/dev/null 2>&1 || true
