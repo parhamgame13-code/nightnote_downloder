@@ -40,7 +40,9 @@ jobs:
           bash -n deploy/deploy.sh
           bash -n deploy/setup_downloader_bot.sh
           bash -n deploy/free_host.sh
-          shellcheck -S warning deploy/deploy.sh deploy/setup_downloader_bot.sh deploy/free_host.sh
+          bash -n install.sh deploy/nightnote deploy/uninstall.sh
+          shellcheck -S warning deploy/deploy.sh deploy/setup_downloader_bot.sh deploy/free_host.sh \
+            install.sh deploy/nightnote deploy/uninstall.sh
 
       - name: dry-run نصب‌کننده
         run: |
@@ -48,3 +50,9 @@ jobs:
             BOT_TOKEN="1234567890:AAFakeFakeFakeFakeFakeFakeFakeFake123" ADMIN_IDS=1 \
             TELEGRAM_API_ID=123456 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef \
             SKIP_TOKEN_CHECK=1 NONINTERACTIVE=1 bash -s -- --dry-run
+
+      - name: dry-run نصب یک‌خطی (install.sh)
+        run: |
+          env NN_SRC_DIR="$PWD" INSTALL_DIR="$PWD" DATA_DIR=/tmp/nn-data2 \
+            BOT_TOKEN="1234567890:AAFakeFakeFakeFakeFakeFakeFakeFake123" VAULT_CHAT_ID=-1001234567890 \
+            SKIP_TOKEN_CHECK=1 NONINTERACTIVE=1 bash install.sh --dry-run

@@ -2,7 +2,8 @@
 # =============================================================
 # 🚀 نصب یک‌خطی NightDownloaderBot روی سرور تازه‌ی Ubuntu/Debian
 #
-#   curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downloder/main/deploy/deploy.sh | sudo bash
+#   bash <(curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downloder/main/install.sh)
+#   (install.sh همین فایل رو دانلود و اجرا می‌کنه؛ مستقیم هم می‌شه: curl -fsSL .../deploy/deploy.sh | sudo bash)
 #
 # همه‌کار رو خودش انجام می‌ده:
 #   ۱) نصب پیش‌نیازها (git, python3-venv, ffmpeg, redis, curl و Docker)
@@ -18,11 +19,17 @@
 # اجرای دوباره = آپدیت (git pull + نصب وابستگی‌ها + migration + ری‌استارت)
 # بدون از دست رفتن تنظیمات.
 #
+# سؤال‌ها (فقط چیزهایی که خودش نمی‌تونه بفهمه): توکن بات، آی‌دی ادمین، آی‌دی کانال
+# انبار (اختیاری)، کانال معرفی (اختیاری)، api_id/api_hash (اختیاری). بقیه پیش‌فرض.
+# اجرای دوباره = آپدیت بی‌سؤال (‎.env و دیتابیس حفظ)؛ تغییر تنظیمات: --reconfigure
+#
 # غیرتعاملی (همه‌ی مقادیر از env):
-#   curl -fsSL .../deploy.sh | sudo env BOT_TOKEN="123:ABC" ADMIN_IDS="111" \
-#       TELEGRAM_API_ID="12345" TELEGRAM_API_HASH="0123...abcdef" NONINTERACTIVE=1 bash
+#   curl -fsSL .../install.sh | sudo env BOT_TOKEN="123:ABC" ADMIN_IDS="111" \
+#       VAULT_CHAT_ID="-100123" CHANNEL_USERNAME="NightNote_official" NONINTERACTIVE=1 bash
 #
 # گزینه‌ها:  --dry-run (فقط نمایش کارها، بدون تغییر سیستم)  --non-interactive  --help
+#   --reconfigure          روی نصب قبلی هم سؤال‌ها رو دوباره بپرس (Enter = مقدار فعلی)
+#   --advanced             سؤال‌های بیشتر: PostgreSQL، لینک مستقیم، گروه‌های مجاز، فایل کوکی
 #   --mode normal          (پیش‌فرض) سرور معمولی/VPS خریده‌شده با روت: همه‌چیز با
 #                          ظرفیت کامل (Local Bot API = آپلود ۲ گیگ، بدون هیچ ترفند هاست رایگان)
 #   --mode free-hostless   هاست رایگان Hostless (بدون روت/دیسک دائمی): LITE_MODE، سقف ۱۵۰ مگ،
@@ -68,6 +75,12 @@ POT_CONTAINER="bgutil-pot-provider"
 POT_IMAGE="${POT_IMAGE:-brainicism/bgutil-ytdlp-pot-provider:latest}"
 POT_PORT="${POT_PORT:-4416}"
 NONINTERACTIVE="${NONINTERACTIVE:-0}"
+RECONFIGURE="${RECONFIGURE:-0}"
+ADVANCED="${ADVANCED:-0}"
+# پیشنهادهای پیش‌فرض (فقط تو حالت تعاملی نشون داده می‌شن؛ Enter = قبول)
+ADMIN_HINT="${ADMIN_HINT:-8263223680}"
+CHANNEL_HINT="${CHANNEL_HINT:-NightNote_official}"
+NODE_MAJOR="${NODE_MAJOR:-22}"
 DRY_RUN="${DRY_RUN:-0}"
 SKIP_TOKEN_CHECK="${SKIP_TOKEN_CHECK:-0}"
 # جفت‌های عمومی api_id/api_hash که خود تلگرام تو سورس باز کلاینت‌های رسمیش منتشر کرده
@@ -93,6 +106,7 @@ WORKERS="${WORKERS:-auto}"
 WARP="${WARP:-0}"
 GEO_PROXY_ARG="${GEO_PROXY:-}"
 ALL_ARGS=("$@")
+REDIS_URL_ENV="${REDIS_URL:-}"   # Redis ابری که شاید با env داده شده (← VAULT_REDIS_URL)
 while [ $# -gt 0 ]; do
     arg="$1"
     case "$arg" in
@@ -108,8 +122,10 @@ while [ $# -gt 0 ]; do
         --geo-proxy=*) GEO_PROXY_ARG="${arg#--geo-proxy=}" ;;
         --geo-proxy) shift; GEO_PROXY_ARG="${1:-}" ;;
         -h|--help)
-            sed -n '2,41p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null | sed 's/^# \{0,1\}//'
+            awk 'NR>2 && /^# =====/{exit} NR>2{sub(/^# ?/, ""); print}' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null
             exit 0 ;;
+        --reconfigure) RECONFIGURE=1 ;;
+        --advanced) ADVANCED=1; RECONFIGURE=1 ;;
         http*://*|git@*) REPO_URL="$arg" ;;   # سازگاری با نسخه‌ی قبلی: آدرس مخزن به‌عنوان آرگومان
         *) echo "آرگومان ناشناخته: $arg (--help)" >&2; exit 2 ;;
     esac
@@ -293,7 +309,7 @@ apt_install() {
     return 1
 }
 run apt-get update -q || warn "apt-get update با خطا تموم شد — ادامه می‌دم."
-apt_install ca-certificates curl git unzip ffmpeg redis-server python3 python3-venv python3-pip util-linux logrotate \
+apt_install ca-certificates curl git unzip xz-utils ffmpeg redis-server python3 python3-venv python3-pip util-linux logrotate procps \
     || die "نصب پیش‌نیازها ناموفق بود (اتصال اینترنت/مخزن apt رو چک کن)."
 
 PYTHON_BIN="python3"
@@ -309,23 +325,78 @@ if [ "$DRY_RUN" != "1" ] && ! py_ok python3; then
     if command -v python3.11 >/dev/null 2>&1 && py_ok python3.11; then PYTHON_BIN="python3.11"
     else die "Python 3.10+ پیدا نشد. روی Ubuntu 22.04+/Debian 12+ نصب کن."; fi
 fi
+# باگ typing در Python 3.10/3.11.<4 (هش متادیتای Annotated داخل Union): aiogram 3.3x موقع import
+# با «TypeError: unhashable type: 'FailFast'» می‌خوابه (تست‌شده روی Debian 12 = 3.11.2). اگه Python
+# سیستم این باگ رو داره، Python 3.12 مستقل (python-build-standalone با uv) تو /opt/nightnote-python.
+PY_HOME="/opt/nightnote-python"
+py_compat() {
+    "$1" - <<'PY' >/dev/null 2>&1
+from typing import Annotated, Union
+class F:
+    __hash__ = None
+Union[Annotated[int, F()], Annotated[str, F()]]
+PY
+}
+if [ "$DRY_RUN" != "1" ] && ! py_compat "$PYTHON_BIN"; then
+    warn "Python سیستم ($($PYTHON_BIN --version 2>&1)) باگ typing داره که aiogram رو از کار می‌ندازه — نصب Python 3.12 مستقل ..."
+    : > /tmp/nightnote-uv.log
+    for i in 1 2 3; do
+        if ! /usr/local/bin/uv --version >>/tmp/nightnote-uv.log 2>&1; then
+            # باینری رسمی uv از GitHub (بدون اسکریپت نصب)
+            UV_ARCH="$(uname -m)"; case "$UV_ARCH" in amd64) UV_ARCH=x86_64 ;; arm64) UV_ARCH=aarch64 ;; esac
+            UV_TMP="$(mktemp -d)"
+            if curl -fsSL --retry 3 -o "$UV_TMP/uv.tgz" "https://github.com/astral-sh/uv/releases/latest/download/uv-${UV_ARCH}-unknown-linux-gnu.tar.gz" >>/tmp/nightnote-uv.log 2>&1 \
+                && tar -xzf "$UV_TMP/uv.tgz" -C "$UV_TMP" >>/tmp/nightnote-uv.log 2>&1; then
+                install -m 755 "$UV_TMP"/uv-*/uv /usr/local/bin/uv >>/tmp/nightnote-uv.log 2>&1 || true
+            fi
+            rm -rf "$UV_TMP"
+        fi
+        if [ -x /usr/local/bin/uv ] && UV_PYTHON_INSTALL_DIR="$PY_HOME" /usr/local/bin/uv python install 3.12 >>/tmp/nightnote-uv.log 2>&1; then break; fi
+        warn "نصب Python 3.12 ناموفق بود (تلاش $i/3): $(tail -n 1 /tmp/nightnote-uv.log 2>/dev/null)"
+        sleep 5
+    done
+    NEWPY="$(find "$PY_HOME" -maxdepth 3 -path '*/bin/python3.12' -type f 2>/dev/null | sort | tail -n 1)"
+    { [ -n "$NEWPY" ] && py_compat "$NEWPY"; } || die "Python 3.12 نصب شد ولی اجرا نمی‌شه ($NEWPY)."
+    chmod -R a+rX "$PY_HOME"
+    PYTHON_BIN="$NEWPY"
+fi
 ok "پیش‌نیازها آماده‌ان (Python: $($PYTHON_BIN --version 2>&1 || echo '?'))."
 
-# رانتایم جاوااسکریپت برای yt-dlp (حل چالش‌های یوتیوب/EJS): Deno (پیش‌فرض خودِ yt-dlp)؛
-# اگه نصبش نشد Node.js از apt + کانفیگ --js-runtimes node
-JS_RUNTIME=""
-if command -v deno >/dev/null 2>&1; then JS_RUNTIME="deno"
-elif [ "$DRY_RUN" = "1" ]; then info "[dry-run] نصب Deno در /usr/local/bin"; JS_RUNTIME="deno"
+# رانتایم جاوااسکریپت برای yt-dlp (حل چالش‌های یوتیوب/EJS + yt-dlp-ejs از requirements):
+# Node.js رسمی (≥20، پیش‌فرض v22 از nodejs.org — همونی که روی Hostless تست شد)؛ apt خیلی قدیمیه
+# (Ubuntu 22.04 = v12). اگه نشد Deno.
+node_ok() { local v; v="$("$1" --version 2>/dev/null)" || return 1; v="${v#v}"; [ "${v%%.*}" -ge 20 ] 2>/dev/null; }
+install_node() {
+    local arch ver url dir tmp
+    case "$(uname -m)" in x86_64|amd64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; armv7l) arch=armv7l ;; *) return 1 ;; esac
+    ver="$(curl -fsSL -m 20 https://nodejs.org/dist/index.json 2>/dev/null | grep -o "\"version\":\"v${NODE_MAJOR}\.[0-9.]*\"" | head -n 1 | cut -d'"' -f4)"
+    [ -n "$ver" ] || ver="v22.12.0"
+    url="https://nodejs.org/dist/${ver}/node-${ver}-linux-${arch}.tar.xz"
+    dir="/usr/local/lib/nodejs/node-${ver}-linux-${arch}"
+    if [ ! -x "$dir/bin/node" ]; then
+        tmp="$(mktemp -d)"
+        curl -fsSL --retry 3 -o "$tmp/node.tar.xz" "$url" || { rm -rf "$tmp"; return 1; }
+        mkdir -p /usr/local/lib/nodejs
+        tar -xJf "$tmp/node.tar.xz" -C /usr/local/lib/nodejs || { rm -rf "$tmp"; return 1; }
+        rm -rf "$tmp"
+    fi
+    ln -sfn "$dir/bin/node" /usr/local/bin/node
+    ln -sfn "$dir/bin/npm" /usr/local/bin/npm 2>/dev/null || true
+    node_ok /usr/local/bin/node
+}
+JS_RUNTIME=""; JS_RUNTIME_SPEC=""
+if [ "$DRY_RUN" = "1" ]; then info "[dry-run] نصب Node.js v${NODE_MAJOR} (nodejs.org) در /usr/local/lib/nodejs"; JS_RUNTIME="node"; JS_RUNTIME_SPEC="node:/usr/local/bin/node"
+elif command -v node >/dev/null 2>&1 && node_ok "$(command -v node)"; then JS_RUNTIME="node"; JS_RUNTIME_SPEC="node:$(command -v node)"
 else
-    info "نصب Deno (رانتایم JS برای yt-dlp) ..."
-    if curl -fsSL --retry 3 https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s -- -y --no-modify-path >/dev/null 2>&1 \
-        && /usr/local/bin/deno --version >/dev/null 2>&1; then JS_RUNTIME="deno"
-    elif apt_install nodejs && command -v node >/dev/null 2>&1; then JS_RUNTIME="node"
+    info "نصب Node.js v${NODE_MAJOR} (رانتایم JS برای yt-dlp) ..."
+    if install_node; then JS_RUNTIME="node"; JS_RUNTIME_SPEC="node:/usr/local/bin/node"
+    elif command -v deno >/dev/null 2>&1 || { curl -fsSL --retry 3 https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s -- -y --no-modify-path >/dev/null 2>&1; }; then
+        if /usr/local/bin/deno --version >/dev/null 2>&1; then JS_RUNTIME="deno"; JS_RUNTIME_SPEC="deno:/usr/local/bin/deno"; fi
     fi
 fi
 case "$JS_RUNTIME" in
+    node) ok "رانتایم JS: Node.js ($( [ "$DRY_RUN" = "1" ] && echo "v${NODE_MAJOR}" || node --version 2>/dev/null))" ;;
     deno) ok "رانتایم JS: Deno" ;;
-    node) ok "رانتایم JS: Node.js ($(node --version 2>/dev/null))" ;;
     *) warn "رانتایم JS نصب نشد — بعضی ویدیوهای یوتیوب ممکنه فرمت کامل نداشته باشن." ;;
 esac
 
@@ -390,15 +461,26 @@ step "۴) تنظیمات (Enter = مقدار پیش‌فرض/قبلی)"
 UPDATE_MODE=0
 CUR_TOKEN="$(envget BOT_TOKEN)"
 case "$CUR_TOKEN" in ""|123456:ABC-your-token-here) CUR_TOKEN="" ;; *) UPDATE_MODE=1 ;; esac
+if [ "$UPDATE_MODE" = "1" ] && [ "$RECONFIGURE" != "1" ] && [ "$NONINTERACTIVE" != "1" ]; then
+    info "نصب قبلی پیدا شد — آپدیت بدون سؤال (‎.env و دیتابیس حفظ می‌شن). برای تغییر تنظیمات: --reconfigure"
+    NONINTERACTIVE=1
+fi
+# پرسش‌های «پیشرفته» فقط با --advanced؛ بقیه‌ی وقت‌ها پیش‌فرض/مقدار قبلی بی‌سؤال
+aask()    { if [ "$ADVANCED" = "1" ]; then ask "$@"; else ANSWER="${2:-}"; fi; }
+aask_yn() { if [ "$ADVANCED" = "1" ]; then ask_yn "$@"; else ANSWER="${2:-1}"; fi; }
 
 # ----- BOT_TOKEN
 BOT_TOKEN="${BOT_TOKEN:-$CUR_TOKEN}"
 BOT_TG_USERNAME=""
 ATTEMPTS=0
+if [ -n "$BOT_TOKEN" ] && [ "$RECONFIGURE" = "1" ] && [ "$NONINTERACTIVE" != "1" ]; then
+    ask "BOT_TOKEN (Enter = توکن فعلی)" "$BOT_TOKEN" secret
+    BOT_TOKEN="$ANSWER"
+fi
 while :; do
     if [ -z "$BOT_TOKEN" ] || [ "$ATTEMPTS" -gt 0 ]; then
         [ "$NONINTERACTIVE" = "1" ] && [ -z "$BOT_TOKEN" ] && die "BOT_TOKEN خالیه — با env بده: BOT_TOKEN=\"123:ABC\""
-        [ "$NONINTERACTIVE" = "1" ] && [ "$ATTEMPTS" -gt 0 ] && die "BOT_TOKEN معتبر نیست."
+        [ "$NONINTERACTIVE" = "1" ] && [ "$ATTEMPTS" -gt 0 ] && die "BOT_TOKEN معتبر نیست — توکن درست رو از @BotFather بگیر و دوباره اجرا کن (تنظیمات و سرویس‌ها دست نخوردن)."
         echo "   توکن رو از @BotFather بگیر (/newbot یا /token). موقع تایپ نمایش داده نمی‌شه."
         ask "BOT_TOKEN" "" secret
         BOT_TOKEN="$ANSWER"
@@ -419,7 +501,9 @@ while :; do
                 warn "بات قبلاً به Local Bot API منتقل شده (ابر 401 می‌ده) — توکن قبلی نگه داشته شد."
                 break
             fi
-            fail "تلگرام این توکن رو رد کرد (اشتباه یا revoke شده)."; BOT_TOKEN="" ;;
+            fail "تلگرام این توکن رو رد کرد (401: اشتباه یا از @BotFather revoke/عوض شده)."
+            [ "$NONINTERACTIVE" = "1" ] && die "BOT_TOKEN معتبر نیست — توکن درست رو بده و دوباره اجرا کن (تنظیمات و سرویس‌ها دست نخوردن)."
+            BOT_TOKEN="" ;;
         *) warn "اتصال به api.telegram.org برقرار نشد — اعتبارسنجی آنلاین رد شد، با همین توکن ادامه می‌دم."; break ;;
     esac
 done
@@ -428,12 +512,17 @@ BOT_ID="${BOT_TOKEN%%:*}"
 # ----- ADMIN_IDS
 ADMIN_IDS="${ADMIN_IDS:-$(envget ADMIN_IDS)}"
 [ "$ADMIN_IDS" = "123456789" ] && ADMIN_IDS=""
+ADMIN_ASK=0
+if [ "$NONINTERACTIVE" != "1" ] && { [ -z "$ADMIN_IDS" ] || [ "$RECONFIGURE" = "1" ]; }; then ADMIN_ASK=1; fi
 while :; do
-    if [ -z "$ADMIN_IDS" ]; then
-        [ "$NONINTERACTIVE" = "1" ] && die "ADMIN_IDS خالیه — با env بده: ADMIN_IDS=\"111,222\""
-        echo "   آی‌دی عددی تلگرامت رو از @userinfobot بگیر (چندتا با کاما)."
-        ask "ADMIN_IDS" ""
-        ADMIN_IDS="${ANSWER// /}"
+    if [ -z "$ADMIN_IDS" ] && [ "$NONINTERACTIVE" = "1" ]; then
+        ADMIN_IDS="$ADMIN_HINT"; warn "ADMIN_IDS داده نشد — پیش‌فرض: $ADMIN_HINT"
+    fi
+    if [ "$ADMIN_ASK" = "1" ] || [ -z "$ADMIN_IDS" ]; then
+        echo ""
+        echo "   آی‌دی عددی تلگرام ادمین (از @userinfobot؛ چندتا با کاما)."
+        ask "ADMIN_IDS" "${ADMIN_IDS:-$ADMIN_HINT}"
+        ADMIN_IDS="${ANSWER// /}"; ADMIN_ASK=0
     fi
     if [[ "$ADMIN_IDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then break; fi
     fail "فقط عدد و کاما (مثل 123456789 یا 111,222)."
@@ -444,9 +533,8 @@ done
 # ----- Local Bot API Server
 CUR_LOCAL="$(envget USE_LOCAL_BOT_API_SERVER)"
 LOCAL_DEF="$(bool_to_num "${USE_LOCAL_BOT_API:-${CUR_LOCAL:-true}}")"
-echo ""
-echo "   Local Bot API Server سقف آپلود بات رو از ۵۰ مگ به ۲ گیگ می‌رسونه (پیشنهادی)."
-if [ "$BOT_API_METHOD" = "off" ]; then ANSWER=0; else ask_yn "Local Bot API Server راه‌اندازی بشه؟" "$LOCAL_DEF"; fi
+[ "$ADVANCED" = "1" ] && { echo ""; echo "   Local Bot API Server سقف آپلود بات رو از ۵۰ مگ به ۲ گیگ می‌رسونه (پیشنهادی)."; }
+if [ "$BOT_API_METHOD" = "off" ]; then ANSWER=0; else aask_yn "Local Bot API Server راه‌اندازی بشه؟" "$LOCAL_DEF"; fi
 USE_LOCAL="$ANSWER"
 
 TELEGRAM_API_ID="${TELEGRAM_API_ID:-${TG_API_ID:-$(envget TELEGRAM_API_ID)}}"
@@ -456,7 +544,7 @@ if [ "$USE_LOCAL" = "1" ]; then
     if is_public_api_id "$API_DEF_ID"; then API_DEF_ID=""; API_DEF_HASH=""; fi
     if [ "$NONINTERACTIVE" != "1" ]; then
         echo ""
-        echo "   برای Local Bot API یه api_id/api_hash لازمه (رایگان):"
+        echo "   api_id/api_hash تلگرام — اختیاری (برای Local Bot API = آپلود تا ۲ گیگ). اگه داری:"
         echo "     ۱) برو https://my.telegram.org و با شماره‌ی تلگرامت وارد شو"
         echo "     ۲) API development tools → یه اپ بساز (اسم/توضیح دلخواه)"
         echo "     ۳) App api_id (عدد) و App api_hash (۳۲ کاراکتر) رو این‌جا وارد کن"
@@ -484,11 +572,43 @@ if [ "$USE_LOCAL" = "1" ]; then
     ok "api_id: $TELEGRAM_API_ID / api_hash: $(mask "$TELEGRAM_API_HASH")"
 fi
 
-# ----- اختیاری‌ها
+# ----- کانال انبار (NightNote Vault) — اختیاری
+# هر فایل غیر ۱۸+ که تحویل داده می‌شه با مشخصات کامل تو این کانال خصوصی کپی می‌شه (کش).
+VAULT_CHAT_ID="${VAULT_CHAT_ID:-$(envget VAULT_CHAT_ID)}"
+VAULT_CHAT_ID="${VAULT_CHAT_ID// /}"
+if [ "$NONINTERACTIVE" != "1" ]; then
+    echo ""
+    echo "   کانال خصوصی انبار (Vault) — اختیاری. بات باید تو اون کانال ادمین باشه."
+    echo "   آی‌دی عددی کانال شبیه -1001234567890 (Enter خالی = بدون انبار؛ «-» = پاک‌کردن مقدار فعلی)"
+    while :; do
+        ask "VAULT_CHAT_ID" "$VAULT_CHAT_ID"; ANSWER="${ANSWER// /}"
+        [ "$ANSWER" = "-" ] && ANSWER=""
+        if [ -z "$ANSWER" ] || [[ "$ANSWER" =~ ^-100[0-9]{6,}$ ]]; then VAULT_CHAT_ID="$ANSWER"; break; fi
+        fail "آی‌دی کانال باید با -100 شروع بشه و فقط عدد باشه (مثل -1001234567890)."
+        VAULT_CHAT_ID=""
+    done
+elif [ -n "$VAULT_CHAT_ID" ] && [[ ! "$VAULT_CHAT_ID" =~ ^-100[0-9]{6,}$ ]]; then
+    warn "VAULT_CHAT_ID=$VAULT_CHAT_ID معتبر نیست (باید -100… باشه) — انبار خاموش موند."; VAULT_CHAT_ID=""
+fi
+
+# ----- کانال معرفی‌شده تو پیام‌ها — اختیاری
 CHANNEL_USERNAME="${CHANNEL_USERNAME:-$(envget CHANNEL_USERNAME)}"
-ask "کانال معرفی‌شده تو پیام‌ها (بدون @، اختیاری)" "$CHANNEL_USERNAME"; CHANNEL_USERNAME="${ANSWER#@}"
+CHANNEL_USERNAME="${CHANNEL_USERNAME#@}"
+if [ "$NONINTERACTIVE" != "1" ]; then
+    CH_DEF="$CHANNEL_USERNAME"
+    [ -z "$CH_DEF" ] && [ "$UPDATE_MODE" != "1" ] && CH_DEF="$CHANNEL_HINT"
+    echo ""
+    echo "   کانالی که بات تو پیام‌ها معرفی می‌کنه (بدون @). Enter = پیشنهاد، «-» = هیچ کانالی"
+    ask "CHANNEL_USERNAME" "$CH_DEF"
+    [ "$ANSWER" = "-" ] && ANSWER=""
+    CHANNEL_USERNAME="${ANSWER#@}"; CHANNEL_USERNAME="${CHANNEL_USERNAME// /}"
+fi
+if [ -n "$CHANNEL_USERNAME" ] && [[ ! "$CHANNEL_USERNAME" =~ ^[A-Za-z][A-Za-z0-9_]{3,31}$ ]]; then
+    warn "یوزرنیم کانال «$CHANNEL_USERNAME» معتبر نیست — خالی موند."; CHANNEL_USERNAME=""
+fi
+
 ALLOWED_GROUP_IDS="${ALLOWED_GROUP_IDS:-$(envget ALLOWED_GROUP_IDS)}"
-ask "ALLOWED_GROUP_IDS (گروه‌های مجاز با کاما، خالی = همه)" "$ALLOWED_GROUP_IDS"; ALLOWED_GROUP_IDS="${ANSWER// /}"
+aask "ALLOWED_GROUP_IDS (گروه‌های مجاز با کاما، خالی = همه)" "$ALLOWED_GROUP_IDS"; ALLOWED_GROUP_IDS="${ANSWER// /}"
 if [ -n "$ALLOWED_GROUP_IDS" ] && [[ ! "$ALLOWED_GROUP_IDS" =~ ^-?[0-9]+(,-?[0-9]+)*$ ]]; then
     warn "فرمت ALLOWED_GROUP_IDS درست نبود — خالی موند (همه‌ی گروه‌ها)."; ALLOWED_GROUP_IDS=""
 fi
@@ -498,7 +618,7 @@ import_cookie() {  # import_cookie NAME ENVKEY "توضیح"
     local name="$1" key="$2" label="$3" src cur dest
     cur="$(envget "$key")"
     src="${!key:-}"
-    if [ -z "$src" ] && [ "$NONINTERACTIVE" != "1" ]; then
+    if [ -z "$src" ] && [ "$NONINTERACTIVE" != "1" ] && [ "$ADVANCED" = "1" ]; then
         ask "$label — مسیر فایل کوکی Netscape روی همین سرور (اختیاری، Enter = رد)" ""
         src="$ANSWER"
     fi
@@ -520,23 +640,23 @@ import_cookie() {  # import_cookie NAME ENVKEY "توضیح"
 CUR_DB_URL="$(envget DATABASE_URL)"
 DB_DEF=0
 case "${DB:-$CUR_DB_URL}" in postgres*) DB_DEF=1 ;; esac
-ask_yn "PostgreSQL به‌جای SQLite؟ (برای کاربر زیاد؛ نصب و ساختش خودکاره)" "$DB_DEF"
+aask_yn "PostgreSQL به‌جای SQLite؟ (برای کاربر زیاد؛ نصب و ساختش خودکاره)" "$DB_DEF"
 USE_POSTGRES="$ANSWER"
 
 # ----- لینک مستقیم
 DL_DEF="$(bool_to_num "${DIRECT_LINK_ENABLED:-$(envget DIRECT_LINK_ENABLED)}")"
-ask_yn "لینک دانلود مستقیم (وب‌سرور + QR) فعال باشه؟" "$DL_DEF"
+aask_yn "لینک دانلود مستقیم (وب‌سرور + QR) فعال باشه؟" "$DL_DEF"
 DIRECT_LINK_ON="$ANSWER"
 DIRECT_LINK_PORT="${DIRECT_LINK_PORT:-$(envget DIRECT_LINK_PORT)}"; DIRECT_LINK_PORT="${DIRECT_LINK_PORT:-8090}"
 DIRECT_LINK_PUBLIC_URL="${DIRECT_LINK_PUBLIC_URL:-$(envget DIRECT_LINK_PUBLIC_URL)}"
 if [ "$DIRECT_LINK_ON" = "1" ]; then
-    ask "پورت وب‌سرور لینک مستقیم" "$DIRECT_LINK_PORT"; DIRECT_LINK_PORT="$ANSWER"
+    aask "پورت وب‌سرور لینک مستقیم" "$DIRECT_LINK_PORT"; DIRECT_LINK_PORT="$ANSWER"
     [[ "$DIRECT_LINK_PORT" =~ ^[0-9]{2,5}$ ]] || { warn "پورت نامعتبر — 8090"; DIRECT_LINK_PORT=8090; }
     if [ -z "$DIRECT_LINK_PUBLIC_URL" ]; then
         PUBLIC_IP="$(curl -fsS -m 8 https://api.ipify.org 2>/dev/null || curl -fsS -m 8 https://ifconfig.me 2>/dev/null || true)"
         [ -n "$PUBLIC_IP" ] && DIRECT_LINK_PUBLIC_URL="http://$PUBLIC_IP:$DIRECT_LINK_PORT"
     fi
-    ask "آدرس عمومی لینک‌ها (مثل https://dl.example.com)" "$DIRECT_LINK_PUBLIC_URL"
+    aask "آدرس عمومی لینک‌ها (مثل https://dl.example.com)" "$DIRECT_LINK_PUBLIC_URL"
     DIRECT_LINK_PUBLIC_URL="${ANSWER%/}"
     [ -z "$DIRECT_LINK_PUBLIC_URL" ] && warn "آدرس عمومی خالیه — بعداً DIRECT_LINK_PUBLIC_URL رو تو .env بذار."
 fi
@@ -550,11 +670,13 @@ echo "  حالت:              $([ "$UPDATE_MODE" = "1" ] && echo "آپدیت ن
 echo "  مسیر نصب:          $INSTALL_DIR  (شاخه: $BRANCH)"
 echo "  بات:               ${BOT_TG_USERNAME:+@$BOT_TG_USERNAME }(id $BOT_ID)"
 echo "  ادمین‌ها:          $ADMIN_IDS"
+echo "  انبار (Vault):     ${VAULT_CHAT_ID:-خاموش}"
+echo "  کانال معرفی:       $([ -n "$CHANNEL_USERNAME" ] && echo "@$CHANNEL_USERNAME" || echo "—")"
 echo "  Local Bot API:     $([ "$USE_LOCAL" = "1" ] && echo "روشن — آپلود تا ۲ گیگ (api_id $TELEGRAM_API_ID)" || echo "خاموش — سقف ۵۰ مگ")"
 echo "  دیتابیس:           $([ "$USE_POSTGRES" = "1" ] && echo PostgreSQL || echo SQLite)"
 echo "  لینک مستقیم:       $([ "$DIRECT_LINK_ON" = "1" ] && echo "روشن — ${DIRECT_LINK_PUBLIC_URL:-?}" || echo خاموش)"
 echo "=============================================="
-if [ "$NONINTERACTIVE" != "1" ]; then
+if [ "$NONINTERACTIVE" != "1" ] && [ "$ADVANCED" = "1" ]; then
     ask_yn "شروع نصب؟" 1
     [ "$ANSWER" = "1" ] || { warn "لغو شد — چیزی تغییر نکرد."; exit 0; }
 fi
@@ -624,9 +746,27 @@ upsert_env BOT_TOKEN "$BOT_TOKEN"
 [ -n "$BOT_TG_USERNAME" ] && [ "$BOT_TG_USERNAME" != "unverified" ] && upsert_env BOT_USERNAME "$BOT_TG_USERNAME"
 upsert_env ADMIN_IDS "$ADMIN_IDS"
 upsert_env CHANNEL_USERNAME "$CHANNEL_USERNAME"
+upsert_env VAULT_CHAT_ID "$VAULT_CHAT_ID"
+[ -n "$JS_RUNTIME_SPEC" ] && upsert_env YTDLP_JS_RUNTIMES "$JS_RUNTIME_SPEC"
 upsert_env ALLOWED_GROUP_IDS "$ALLOWED_GROUP_IDS"
 upsert_env DATABASE_URL "$DATABASE_URL"
-upsert_env REDIS_URL "$(envget REDIS_URL | grep . || echo redis://127.0.0.1:6379/0)"
+# Redis: سرور معمولی همیشه Redis محلی (Celery broker/result روی db 0 و 2 — Upstash فقط db 0 داره:
+# «Only 0th database is supported» → beat کرش → حلقه‌ی ری‌استارت). Redis ابری (Upstash، rediss://)
+# فقط برای صف/انبار Vault، اونم با VAULT_REDIS_URL.
+LOCAL_REDIS="redis://127.0.0.1:6379/0"
+is_local_redis() { case "$1" in redis://127.0.0.1*|redis://localhost*|"") return 0 ;; *) return 1 ;; esac; }
+VAULT_REDIS_URL="${VAULT_REDIS_URL:-$(envget VAULT_REDIS_URL)}"
+for cand in "${REDIS_URL_ENV:-}" "$(envget REDIS_URL)"; do
+    if ! is_local_redis "$cand" && [ -z "$VAULT_REDIS_URL" ]; then
+        VAULT_REDIS_URL="$cand"
+        warn "REDIS_URL ابری بود — به VAULT_REDIS_URL منتقل شد؛ Celery/بات از Redis محلی استفاده می‌کنن."
+    fi
+done
+upsert_env REDIS_URL "$LOCAL_REDIS"
+upsert_env VAULT_REDIS_URL "$VAULT_REDIS_URL"
+for k in CELERY_BROKER_URL CELERY_RESULT_BACKEND; do
+    if ! is_local_redis "$(envget "$k")"; then upsert_env "$k" ""; fi
+done
 upsert_env DATA_DIR "$DATA_DIR"
 upsert_env DIRECT_LINK_DIR "$DATA_DIR/direct_links"
 upsert_env USE_LOCAL_BOT_API_SERVER "$([ "$USE_LOCAL" = "1" ] && echo true || echo false)"
@@ -635,7 +775,7 @@ upsert_env BOT_API_LOCAL_FILES_DIR "$BOT_API_DIR"
 if [ "$USE_LOCAL" = "1" ]; then
     upsert_env TELEGRAM_API_ID "$TELEGRAM_API_ID"
     upsert_env TELEGRAM_API_HASH "$TELEGRAM_API_HASH"
-    upsert_env MAX_FILE_SIZE_MB "$(envget MAX_FILE_SIZE_MB | grep -vxE "50|150" || echo 2000)"
+    upsert_env MAX_FILE_SIZE_MB "$(envget MAX_FILE_SIZE_MB | grep -vxE "50|150|200" || echo 2000)"
 else
     upsert_env MAX_FILE_SIZE_MB 50
 fi
@@ -648,10 +788,14 @@ upsert_env DB_SNAPSHOT 0
 upsert_env SELFTEST_QUEUE 0
 upsert_env CPU_GOV_ENABLED 0
 upsert_env LOG_TO_STDOUT 0
-upsert_env BOT_API_AUTOSTART 0          # Local Bot API سرویس systemd خودشه، نه زیرپروسه‌ی بات
+# Local Bot API با systemd سرویس خودشه (نه زیرپروسه‌ی بات)؛ بدون systemd، run.py خودش اجراش می‌کنه
+if has_systemd || [ "$DRY_RUN" = "1" ]; then upsert_env BOT_API_AUTOSTART 0; else upsert_env BOT_API_AUTOSTART 1; fi
 upsert_env WARP_PROXY "$WARP"
 upsert_env GEO_PROXY "$GEO_PROXY_ARG"
-for k in BOT_TOKEN_URL NN_KEY WARP_PROFILE_B64 MIN_FREE_DISK_MB; do
+# ترفندهای هاست رایگان (اگه .env از Hostless/serv00 اومده): سقف دیسک/رم مصنوعی، نصب Node سر هر استارت، ...
+# سرور معمولی محدودیت واقعی دیسک (MIN_FREE_DISK_MB/DISK_*_PERCENT) و رم خودش رو داره.
+for k in BOT_TOKEN_URL NN_KEY WARP_PROFILE_B64 MIN_FREE_DISK_MB DISK_BUDGET_MB DISK_BUDGET_ROOT LOWMEM LOWMEM_LIMIT_MB \
+         FFMPEG_SHIM FFMPEG_THREADS JS_RUNTIME_INSTALL RUN_ALL_EXEC_SINGLE LITE_MAX_PENDING_SENDS; do
     if [ -n "$(envget "$k")" ]; then upsert_env "$k" ""; fi   # رله‌ی توکن/پروفایل WARP هاست رایگان
 done
 upsert_env DIRECT_LINK_ENABLED "$([ "$DIRECT_LINK_ON" = "1" ] && echo true || echo false)"
@@ -696,7 +840,10 @@ build_bot_api_source() {  # build از سورس رسمی؛ خروجی: /usr/loca
         && cmake --build . --target install -j "$jobs" >/dev/null) || return 1
     [ -x /usr/local/bin/telegram-bot-api ]
 }
-if [ "$USE_LOCAL" = "1" ]; then
+if [ "$USE_LOCAL" = "1" ] && [ "$DRY_RUN" != "1" ] && ! has_systemd && [ "$BOT_API_METHOD" != "docker" ]; then
+    step "۸) Local Bot API Server"
+    info "systemd نیست — run.py موقع استارت خودش باینری telegram-bot-api رو دانلود/اجرا می‌کنه (اگه نشد: ابری، ۵۰ مگ)."
+elif [ "$USE_LOCAL" = "1" ]; then
     step "۸) Local Bot API Server ($BOT_API_METHOD)"
     # فایل env فقط-روت تا api_hash تو «ps»/تاریخچه‌ی شل دیده نشه (systemd/Docker قبل از افت دسترسی می‌خونن)
     run install -d -m 700 /etc/downloader_bot
@@ -914,10 +1061,10 @@ fi
 step "۹) محیط پایتون (venv + requirements)"
 run chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR" "$DATA_DIR"
 VENV="$INSTALL_DIR/venv"
-if [ "$DRY_RUN" != "1" ] && [ -x "$VENV/bin/python" ] && ! "$VENV/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
-    warn "venv قدیمی با Python < 3.10 — از نو ساخته می‌شه."; rm -rf "$VENV"
+if [ "$DRY_RUN" != "1" ] && [ -e "$VENV/bin/python" ] && { ! "$VENV/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null || ! py_compat "$VENV/bin/python"; }; then
+    warn "venv قدیمی (Python < 3.10 یا با باگ typing) — با $($PYTHON_BIN --version 2>&1) از نو ساخته می‌شه."; rm -rf "$VENV"
 fi
-if [ "$DRY_RUN" = "1" ] || [ ! -x "$VENV/bin/python" ]; then
+if [ "$DRY_RUN" = "1" ] || [ ! -e "$VENV/bin/python" ]; then
     as_svc "$PYTHON_BIN" -m venv "$VENV"
 fi
 pip_ok=0
@@ -930,6 +1077,12 @@ for i in 1 2 3; do
 done
 [ "$pip_ok" = "1" ] || die "نصب وابستگی‌های پایتون ناموفق بود (اتصال به pypi.org رو چک کن)."
 ok "وابستگی‌ها نصب شدن."
+# رانتایم JS: اگه Node سیستمی نصب نشد، همون install_node خودِ بات (Node رسمی تو DATA_DIR/bin)
+if [ -z "$JS_RUNTIME_SPEC" ] && [ "$DRY_RUN" != "1" ]; then
+    NODE_P="$(as_svc bash -c "cd '$INSTALL_DIR' && DATA_DIR='$DATA_DIR' '$VENV/bin/python' -c 'from utils.js_runtime import install_node; print(install_node() or \"\")'" 2>/dev/null | tail -n 1)" || NODE_P=""
+    if [ -n "$NODE_P" ]; then JS_RUNTIME_SPEC="node:$NODE_P"; upsert_env YTDLP_JS_RUNTIMES "$JS_RUNTIME_SPEC"; ok "رانتایم JS: $NODE_P"
+    else warn "Node.js نصب نشد — یوتیوب با کلاینت‌های محدود کار می‌کنه."; fi
+fi
 
 # ---------------------------------------------------------------- ۱۰) migration
 step "۱۰) دیتابیس (migration)"
@@ -937,7 +1090,9 @@ if as_svc bash -c "cd '$INSTALL_DIR' && '$VENV/bin/python' -m db.migrate"; then 
 else die "migration ناموفق بود — خروجی بالا رو ببین."; fi
 
 # ---------------------------------------------------------------- ۱۱) logOut از سرور ابری
-if [ "$USE_LOCAL" = "1" ]; then
+if [ "$USE_LOCAL" = "1" ] && [ "$DRY_RUN" != "1" ] && ! has_systemd; then
+    info "logOut از ابر رو خود بات موقع استارت انجام می‌ده (بدون systemd)."
+elif [ "$USE_LOCAL" = "1" ]; then
     step "۱۱) انتقال بات به سرور محلی (logOut یک‌باره از ابر)"
     if as_svc bash -c "cd '$INSTALL_DIR' && '$VENV/bin/python' -m utils.local_bot_api ensure-logout"; then
         ok "بات روی Local Bot API Server فعاله."
@@ -953,12 +1108,34 @@ fi
 # هر جزء سرویس جدای خودش (ری‌استارت/لاگ مستقل):
 #   downloader-bot (بات)، downloader-worker@1..N (ورکر دانلود Celery)، downloader-beat،
 #   downloader-directlink (فقط با لینک مستقیم)، همه زیر downloader.target
-step "۱۲) سرویس‌های systemd"
-if ! has_systemd && [ "$DRY_RUN" != "1" ]; then
-    warn "systemd در دسترس نیست — اجرای دستی:"
-    echo "   cd $INSTALL_DIR && runuser -u $SERVICE_USER -- $VENV/bin/python run.py"
-    exit 0
+# دستور مدیریت «nightnote» (status/logs/update/restart/config/uninstall)
+RUN_MODE=systemd; has_systemd || RUN_MODE=supervise
+if [ "$DRY_RUN" = "1" ]; then info "[dry-run] /usr/local/bin/nightnote + /etc/nightnote.conf (RUN_MODE=$RUN_MODE)"
+else
+    install -m 755 "$INSTALL_DIR/deploy/nightnote" /usr/local/bin/nightnote
+    printf 'INSTALL_DIR=%q\nDATA_DIR=%q\nBOT_API_DIR=%q\nSERVICE_USER=%q\nBOT_API_UNIT=%q\nRUN_MODE=%q\n' \
+        "$INSTALL_DIR" "$DATA_DIR" "$BOT_API_DIR" "$SERVICE_USER" "$BOT_API_UNIT" "$RUN_MODE" > /etc/nightnote.conf
+    ok "دستور nightnote نصب شد (nightnote status | logs | update | restart | config | uninstall)."
 fi
+
+echo ""
+warn "اگه همین بات (همین توکن) روی Hostless یا سرور دیگه‌ای روشنه، همین الان خاموشش کن —"
+warn "تلگرام اجازه نمی‌ده دو جا همزمان با یه توکن پیام بگیرن (خطای Conflict)."
+
+step "۱۲) سرویس‌ها (systemd)"
+if ! has_systemd && [ "$DRY_RUN" != "1" ]; then
+    # کانتینر/proot/WSL بدون systemd: ناظر خود nightnote (حلقه‌ی ری‌استارت run.py) + @reboot با cron
+    warn "systemd در دسترس نیست — اجرا با ناظر nightnote (ری‌استارت خودکار بعد از کرش)."
+    if [ -d /etc/cron.d ]; then
+        printf '@reboot root /usr/local/bin/nightnote start >/dev/null 2>&1\n' > /etc/cron.d/nightnote
+        command -v cron >/dev/null 2>&1 || command -v crond >/dev/null 2>&1 || warn "cron نصب نیست — بعد از ری‌بوت دستی: nightnote start"
+    fi
+    BOT_LOG="$INSTALL_DIR/logs/run_bot.log"
+    LOG_BEFORE="$(wc -l < "$BOT_LOG" 2>/dev/null || echo 0)"
+    /usr/local/bin/nightnote stop >/dev/null 2>&1 || true
+    /usr/local/bin/nightnote start
+    WANTS=""
+else
 if [ "$WORKERS" = "auto" ]; then
     NCPU="$(nproc 2>/dev/null || echo 1)"; MEM_MB="$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 1024)"
     WORKERS=$(( NCPU / 2 )); [ $(( MEM_MB / 1500 )) -lt "$WORKERS" ] && WORKERS=$(( MEM_MB / 1500 ))
@@ -984,11 +1161,15 @@ WorkingDirectory=$INSTALL_DIR
 Environment=HOME=$DATA_DIR
 Environment=PYTHONUNBUFFERED=1
 Environment=PATH=$VENV/bin:/usr/local/bin:/usr/bin:/bin
+# همه‌ی .env تو محیط پروسه (کد خیلی جاها os.environ می‌خونه: VAULT_*، YTDLP_JS_RUNTIMES، CPU_GOV_ENABLED، ...)
+EnvironmentFile=-$INSTALL_DIR/.env
 ExecStart=$2
 StandardOutput=append:$INSTALL_DIR/logs/run_$3.log
 StandardError=inherit
 Restart=always
 RestartSec=5
+# کد 78 = تلگرام توکن رو رد کرد (پیام فارسی تو لاگ) — ری‌استارت بی‌فایده‌ست
+RestartPreventExitStatus=78
 TimeoutStopSec=30
 KillMode=control-group
 NoNewPrivileges=true
@@ -1085,6 +1266,7 @@ else
     systemctl start downloader.target || true
 fi
 ok "سرویس‌ها فعال و روی بوت خودکار (downloader.target)."
+fi
 
 if [ "$DIRECT_LINK_ON" = "1" ] && command -v ufw >/dev/null 2>&1 && grep -q "Status: active" <<<"$(ufw status 2>/dev/null || true)"; then
     run ufw allow "$DIRECT_LINK_PORT/tcp" >/dev/null && ok "پورت $DIRECT_LINK_PORT در ufw باز شد."
@@ -1093,21 +1275,53 @@ fi
 # ---------------------------------------------------------------- ۱۳) چک سلامت
 step "۱۳) چک سلامت"
 HEALTH_OK=1
+TOKEN_BAD=0
+bot_alive() {
+    if [ "$RUN_MODE" = "systemd" ]; then systemctl is-active --quiet downloader-bot
+    else pgrep -f "python -m bot.main" >/dev/null 2>&1; fi
+}
 if [ "$DRY_RUN" != "1" ]; then
+    # تنظیمات حیاتی حالت normal (باگ‌های واقعی VPS: Upstash به‌جای Redis محلی، گاورنر CPU روشن، بدون Node)
+    if [ "$(envget REDIS_URL)" = "$LOCAL_REDIS" ] && redis-cli -u "$LOCAL_REDIS" ping >/dev/null 2>&1; then ok "Redis محلی ($LOCAL_REDIS) برای Celery."
+    else HEALTH_OK=0; fail "REDIS_URL محلی نیست یا Redis جواب نمی‌ده: $(envget REDIS_URL | sed -E 's#//[^@]*@#//***@#')"; fi
+    if [ "$(envget CPU_GOV_ENABLED)" = "0" ]; then ok "گاورنر CPU خاموش (CPU_GOV_ENABLED=0)."
+    else HEALTH_OK=0; fail "CPU_GOV_ENABLED=0 نیست."; fi
+    JS_BIN="$(envget YTDLP_JS_RUNTIMES)"; JS_BIN="${JS_BIN#*:}"
+    if [ -n "$JS_BIN" ] && JS_V="$(as_svc "$JS_BIN" --version 2>/dev/null)"; then ok "رانتایم JS برای yt-dlp: $JS_BIN $JS_V"
+    else HEALTH_OK=0; warn "رانتایم JS (Node) برای کاربر سرویس اجرا نمی‌شه — یوتیوب محدوده."; fi
     info "منتظر بالا اومدن بات (تا ۹۰ ثانیه) ..."
     POLLING=0
-    for _ in $(seq 1 45); do
-        if grep -q "polling" <<<"$(tail -n "+$((LOG_BEFORE + 1))" "$BOT_LOG" 2>/dev/null || true)"; then POLLING=1; break; fi
-        systemctl is-active --quiet downloader-bot || break
+    for i in $(seq 1 45); do
+        NEW_LOG="$(tail -n "+$((LOG_BEFORE + 1))" "$BOT_LOG" 2>/dev/null || true)"
+        if grep -q "polling" <<<"$NEW_LOG"; then POLLING=1; break; fi
+        if [ -f "$DATA_DIR/.token_invalid" ] || grep -q "توکن بات رو قبول نکرد" <<<"$NEW_LOG"; then TOKEN_BAD=1; break; fi
+        [ "$i" -gt 3 ] && ! bot_alive && break
         sleep 2
     done
-    for u in $WANTS; do
-        if systemctl is-active --quiet "$u"; then ok "$u در حال اجراست."
-        else HEALTH_OK=0; fail "$u اجرا نمی‌شه."; tail -n 15 "$INSTALL_DIR/logs/run_$(echo "${u%.service}" | sed -e 's/^downloader-//' -e 's/@/-/').log" 2>/dev/null | sed 's/^/     /' || true; fi
-    done
-    if [ "$POLLING" = "1" ]; then ok "بات به تلگرام وصل شد (polling)."
-    else HEALTH_OK=0; warn "هنوز نشانه‌ی polling تو لاگ بات نیست:"; tail -n 15 "$BOT_LOG" 2>/dev/null | sed 's/^/     /' || true; fi
-    if [ "$USE_LOCAL" = "1" ]; then
+    if [ "$RUN_MODE" = "systemd" ]; then
+        for u in $WANTS; do
+            if systemctl is-active --quiet "$u"; then ok "$u در حال اجراست."
+            elif [ "$u" = "downloader-bot.service" ] && [ "$TOKEN_BAD" = "1" ]; then :
+            else HEALTH_OK=0; fail "$u اجرا نمی‌شه."; tail -n 15 "$INSTALL_DIR/logs/run_$(echo "${u%.service}" | sed -e 's/^downloader-//' -e 's/@/-/').log" 2>/dev/null | sed 's/^/     /' || true; fi
+        done
+    else
+        if /usr/local/bin/nightnote status >/dev/null 2>&1 && [ -s "$DATA_DIR/nightnote-supervisor.pid" ]; then ok "ناظر nightnote در حال اجراست (بدون systemd)."
+        else HEALTH_OK=0; fail "ناظر nightnote بالا نیست."; fi
+    fi
+    if [ "$TOKEN_BAD" = "1" ]; then
+        HEALTH_OK=0
+        fail "تلگرام توکن بات رو قبول نکرد (401) — بات خاموش موند (بدون حلقه‌ی ری‌استارت)."
+        echo "     توکن درست رو از @BotFather بگیر و بزن:  sudo nightnote config"
+    elif [ "$POLLING" = "1" ]; then ok "بات به تلگرام وصل شد (polling)."
+    else HEALTH_OK=0; warn "هنوز نشانه‌ی polling تو لاگ بات نیست (شاید هنوز داره بالا میاد — nightnote status):"; tail -n "+$((LOG_BEFORE + 1))" "$BOT_LOG" 2>/dev/null | tail -n 15 | sed 's/^/     /' || true; fi
+    if [ "$POLLING" = "1" ]; then
+        sleep 5
+        if grep -q "TelegramConflictError\|terminated by other getUpdates" <<<"$(tail -n "+$((LOG_BEFORE + 1))" "$BOT_LOG" 2>/dev/null || true)"; then
+            HEALTH_OK=0
+            warn "Conflict: یه نسخه‌ی دیگه از همین بات (مثلاً Hostless) هنوز روشنه — اونو خاموش کن، این یکی خودش ادامه می‌ده."
+        fi
+    fi
+    if [ "$USE_LOCAL" = "1" ] && [ "$TOKEN_BAD" != "1" ] && [ "$RUN_MODE" = "systemd" ]; then
         if as_svc bash -c "cd '$INSTALL_DIR' && '$VENV/bin/python' -m utils.local_bot_api check-local" >/dev/null 2>&1; then ok "Local Bot API بات رو می‌شناسه."
         else HEALTH_OK=0; warn "getMe روی سرور محلی ناموفق بود."; fi
     fi
@@ -1129,13 +1343,14 @@ echo "📦 آپلود:        $([ "$USE_LOCAL" = "1" ] && echo "تا ۲ گیگ (
 [ "$DIRECT_LINK_ON" = "1" ] && [ -n "$DIRECT_LINK_PUBLIC_URL" ] && echo "🔗 لینک مستقیم:  $DIRECT_LINK_PUBLIC_URL"
 echo ""
 echo "دستورهای مفید:"
-echo "  sudo systemctl status 'downloader-*' $BOT_API_UNIT   # وضعیت همه"
-echo "  tail -f $INSTALL_DIR/logs/run_bot.log      # لاگ بات"
-echo "  tail -f $INSTALL_DIR/logs/run_worker-1.log  # لاگ ورکر دانلود"
-echo "  sudo systemctl restart downloader.target   # بعد از تغییر .env"
-[ "$USE_LOCAL" = "1" ] && [ "$BOT_API_METHOD" = "docker" ] && echo "  sudo docker logs $BOT_API_CONTAINER --tail 30   # لاگ Local Bot API"
-[ "$USE_LOCAL" = "1" ] && [ "$BOT_API_METHOD" != "docker" ] && echo "  sudo journalctl -u $BOT_API_UNIT -n 30      # لاگ Local Bot API"
-echo "  آپدیت/تغییر تنظیمات: همون دستور نصب رو دوباره اجرا کن."
+echo "  nightnote status          # وضعیت همه‌ی سرویس‌ها + آخرین خطا"
+echo "  nightnote logs            # لاگ زنده‌ی بات (worker | beat | api | all)"
+echo "  sudo nightnote restart    # ری‌استارت (بعد از تغییر .env)"
+echo "  sudo nightnote update     # آپدیت به آخرین نسخه (یا همون دستور نصب رو دوباره بزن)"
+echo "  sudo nightnote config     # عوض‌کردن توکن/ادمین/انبار/کانال"
+echo "  sudo nightnote uninstall  # حذف (--purge = پاک‌کردن کامل)"
+echo "  کوکی یوتیوب/اینستاگرام: تو تلگرام /admin ← 🍪 و فایل cookies.txt رو بفرست."
 [ "$DRY_RUN" = "1" ] && echo "" && echo "(dry-run بود — .env نمونه: $ENV_FILE)"
+if [ "$TOKEN_BAD" = "1" ]; then exit 3; fi
 exit 0
 }

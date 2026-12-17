@@ -15,7 +15,7 @@ from aiogram import Bot, Dispatcher, F, types, BaseMiddleware
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums.parse_mode import ParseMode
 from aiogram.filters import CommandStart, Command
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramRetryAfter, TelegramUnauthorizedError
 # SkipHandler تو aiogram.exceptions نیست - مسیر درستش همینه. raise کردنش از
 # داخل یه هندلر یعنی «این آپدیت رو من مصرف نکردم، برو هندلر بعدی» - بدونش
 # هر هندلری که match بشه (حتی با return ساده) propagation رو متوقف می‌کنه.
@@ -4454,6 +4454,43 @@ async def _check_instagram_cookie_freshness():
                     logger.warning(f"ارسال هشدار کوکی اینستاگرام به ادمین {admin_id} ناموفق بود: {e}")
 
 
+# کد خروج «تنظیمات غلط» (EX_CONFIG): سرویس systemd با RestartPreventExitStatus=78
+# دیگه ری‌استارتش نمی‌کنه و nightnote status دلیلش رو از نشانگر زیر نشون می‌ده.
+INVALID_TOKEN_EXIT_CODE = 78
+
+
+def _token_marker():
+    from pathlib import Path as _P
+
+    return _P(settings.DATA_DIR or ".") / ".token_invalid"
+
+
+async def _exit_invalid_token():
+    """تلگرام توکن رو رد کرد (401): پیام روشن فارسی + خروج بدون حلقه‌ی ری‌استارت."""
+    via = "Local Bot API" if settings.USE_LOCAL_BOT_API_SERVER else "api.telegram.org"
+    msg = (
+        "❌ تلگرام توکن بات رو قبول نکرد (401 Unauthorized از "
+        f"{via}). توکن اشتباهه یا از @BotFather عوض/revoke شده. "
+        "BOT_TOKEN رو درست کن: «nightnote config» (یا دوباره همون دستور نصب با --reconfigure) "
+        "بعد «nightnote restart»."
+    )
+    if settings.USE_LOCAL_BOT_API_SERVER:
+        msg += (" اگه توکن مطمئناً درسته، ممکنه سرور محلی api_id/api_hash رو رد کرده باشه: "
+                "جفت شخصی از my.telegram.org بذار.")
+    logger.critical(msg)
+    try:
+        m = _token_marker()
+        m.parent.mkdir(parents=True, exist_ok=True)
+        m.write_text(msg + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        await bot.session.close()
+    except Exception:
+        pass
+    raise SystemExit(INVALID_TOKEN_EXIT_CODE)
+
+
 async def main():
     logger.info("🚀 بات شروع می‌شود...")
 
@@ -4497,8 +4534,12 @@ async def main():
                 logger.info(f"logOut از سرور ابری تلگرام انجام شد ({result})")
         except Exception as e:
             logger.warning(f"چک logOut از سرور ابری ناموفق بود: {type(e).__name__}")
-    me = await bot.get_me()
+    try:
+        me = await bot.get_me()
+    except TelegramUnauthorizedError:
+        await _exit_invalid_token()
     _bot_username = me.username
+    _token_marker().unlink(missing_ok=True)
     logger.info(f"یوزرنیم بات: @{_bot_username}")
 
     try:

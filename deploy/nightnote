@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# =============================================================
+# nightnote — دستور مدیریت NightNote Downloader روی سرور (نصب‌شده توسط install.sh)
+#
+#   nightnote status              وضعیت سرویس‌ها + آخرین خطا
+#   nightnote logs [bot|worker|beat|api|all] [N]   لاگ زنده (پیش‌فرض: bot، ۵۰ خط آخر)
+#   nightnote restart | start | stop
+#   nightnote update              git pull + نصب وابستگی‌ها + migration + ری‌استارت (‎.env و دیتابیس حفظ)
+#   nightnote config              تغییر توکن/ادمین/انبار/کانال (همون سؤال‌های نصب)
+#   nightnote edit                ویرایش مستقیم .env و ری‌استارت
+#   nightnote uninstall [--purge] حذف سرویس‌ها (--purge = پاک‌کردن کد، .env و دیتابیس هم)
+#   nightnote version
+# =============================================================
+set -uo pipefail
+
+CONF=/etc/nightnote.conf
+INSTALL_DIR=/opt/downloader_bot
+DATA_DIR=/var/lib/downloader_bot
+SERVICE_USER=downloader
+BOT_API_UNIT=telegram-bot-api
+RUN_MODE=systemd
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+LOGS="$INSTALL_DIR/logs"
+VENV="$INSTALL_DIR/venv"
+PIDFILE="$DATA_DIR/nightnote-supervisor.pid"
+STOPFILE="$DATA_DIR/nightnote-supervisor.stop"
+MARKER="$DATA_DIR/.token_invalid"
+
+if [ -t 1 ]; then G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[36m'; N=$'\e[0m'; else G=""; Y=""; R=""; B=""; N=""; fi
+ok()   { printf '%s✅ %s%s\n' "$G" "$1" "$N"; }
+warn() { printf '%s⚠️  %s%s\n' "$Y" "$1" "$N"; }
+bad()  { printf '%s❌ %s%s\n' "$R" "$1" "$N"; }
+need_root() { [ "$(id -u)" = "0" ] || { bad "این دستور روت می‌خواد: sudo nightnote ${cmd:-}"; exit 1; }; }
+
+has_systemd() { [ "$RUN_MODE" = "systemd" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; }
+
+units() {  # سرویس‌های اصلی (بدون Local Bot API)
+    local u
+    echo downloader-bot.service downloader-beat.service
+    for u in $(systemctl list-units --all --plain --no-legend 'downloader-worker@*' 2>/dev/null | awk '{print $1}'); do echo "$u"; done
+    systemctl cat downloader-directlink.service >/dev/null 2>&1 && echo downloader-directlink.service
+}
+
+sup_pid() { local p; p="$(cat "$PIDFILE" 2>/dev/null || true)"; [ -n "$p" ] && kill -0 "$p" 2>/dev/null && echo "$p"; }
+
+# ---------------------------------------------------------------- حالت بدون systemd (کانتینر/proot)
+load_env() {  # همه‌ی خط‌های KEY=VALUE فعالِ .env تو محیط (مثل EnvironmentFile سرویس systemd)
+    local line
+    [ -r "$INSTALL_DIR/.env" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+        export "${line?}"
+    done < "$INSTALL_DIR/.env"
+}
+
+supervise() {  # حلقه‌ی ری‌استارت run.py (بات + ورکر + beat)؛ کد 78 = توکن نامعتبر → بدون ری‌استارت
+    local rc
+    mkdir -p "$LOGS"
+    load_env
+    export CPU_GOV_ENABLED=0
+    while :; do
+        rm -f "$STOPFILE"
+        printf '\n===== nightnote supervisor: start %s =====\n' "$(date '+%F %T')" >> "$LOGS/run_supervisor.log"
+        if [ "$(id -u)" = "0" ] && id "$SERVICE_USER" >/dev/null 2>&1; then
+            (cd "$INSTALL_DIR" && exec runuser -u "$SERVICE_USER" -- env HOME="$DATA_DIR" PYTHONUNBUFFERED=1 CPU_GOV_ENABLED=0 \
+                PATH="$VENV/bin:/usr/local/bin:/usr/bin:/bin" "$VENV/bin/python" run.py) >> "$LOGS/run_supervisor.log" 2>&1
+        else
+            (cd "$INSTALL_DIR" && exec env PYTHONUNBUFFERED=1 CPU_GOV_ENABLED=0 PATH="$VENV/bin:/usr/local/bin:/usr/bin:/bin" "$VENV/bin/python" run.py) >> "$LOGS/run_supervisor.log" 2>&1
+        fi
+        rc=$?
+        [ -f "$STOPFILE" ] && break
+        if [ "$rc" = "78" ]; then
+            echo "nightnote: bot exited 78 (invalid BOT_TOKEN) — not restarting" >> "$LOGS/run_supervisor.log"
+            break
+        fi
+        echo "nightnote: run.py exited $rc — restart in 5s" >> "$LOGS/run_supervisor.log"
+        sleep 5
+    done
+    rm -f "$PIDFILE"
+}
+
+do_start() {
+    rm -f "$MARKER"
+    if has_systemd; then
+        systemctl start "$BOT_API_UNIT" >/dev/null 2>&1 || true
+        systemctl start downloader.target && ok "شروع شد."
+    else
+        if [ -n "$(sup_pid)" ]; then ok "از قبل در حال اجراست (pid $(sup_pid))."; return 0; fi
+        redis-cli ping >/dev/null 2>&1 || redis-server --daemonize yes >/dev/null 2>&1 || true
+        setsid nohup "$0" _supervise >/dev/null 2>&1 < /dev/null &
+        echo $! > "$PIDFILE"
+        sleep 1
+        ok "شروع شد (بدون systemd؛ ناظر pid $(cat "$PIDFILE"))."
+    fi
+}
+
+do_stop() {
+    if has_systemd; then
+        systemctl stop downloader.target && ok "متوقف شد."
+    else
+        local p; p="$(sup_pid || true)"
+        if [ -z "$p" ]; then pkill -f "$DATA_DIR/telegram-bot-api/" 2>/dev/null || true; ok "در حال اجرا نبود."; return 0; fi
+        touch "$STOPFILE"
+        kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
+        for _ in $(seq 1 20); do kill -0 "$p" 2>/dev/null || break; sleep 1; done
+        kill -KILL -- "-$p" 2>/dev/null || true
+        rm -f "$PIDFILE"
+        # Local Bot API که run.py خودش اجرا کرده (پروسه‌ی جدا، با run.py نمی‌میره)
+        pkill -f "$DATA_DIR/telegram-bot-api/" 2>/dev/null || true
+        ok "متوقف شد."
+    fi
+}
+
+do_restart() {
+    rm -f "$MARKER"
+    if has_systemd; then
+        # shellcheck disable=SC2046
+        systemctl restart $(units) && ok "ری‌استارت شد."
+    else
+        do_stop; do_start
+    fi
+}
+
+do_status() {
+    echo "${B}NightNote Downloader — $INSTALL_DIR ($(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null || echo '?'))${N}"
+    if has_systemd; then
+        local u
+        for u in $(units) "$BOT_API_UNIT.service" redis-server.service; do
+            systemctl cat "$u" >/dev/null 2>&1 || continue
+            if systemctl is-active --quiet "$u"; then ok "$u: فعال"; else bad "$u: $(systemctl is-active "$u" 2>/dev/null)"; fi
+        done
+    else
+        if [ -n "$(sup_pid)" ]; then ok "ناظر (بدون systemd): فعال، pid $(sup_pid)"; else bad "ناظر (بدون systemd): خاموش — nightnote start"; fi
+    fi
+    if redis-cli ping >/dev/null 2>&1; then ok "Redis: جواب می‌ده"; else warn "Redis: جواب نمی‌ده"; fi
+    if [ -f "$MARKER" ]; then printf '%s%s%s\n' "$R" "$(cat "$MARKER")" "$N"; fi
+    if tail -n 300 "$LOGS/run_bot.log" 2>/dev/null | grep -q "TelegramConflictError\|terminated by other getUpdates"; then
+        warn "تلگرام می‌گه یه نسخه‌ی دیگه با همین توکن روشنه (Conflict) — بات Hostless/قدیمی رو خاموش کن."
+    fi
+    echo "${B}— آخرین خطوط لاگ بات —${N}"
+    tail -n 8 "$LOGS/run_bot.log" 2>/dev/null || echo "(هنوز لاگی نیست)"
+}
+
+do_logs() {
+    local what="${1:-bot}" n="${2:-50}" f
+    case "$what" in
+        api)
+            if has_systemd; then exec journalctl -u "$BOT_API_UNIT" -n "$n" -f --no-pager; fi
+            f="$LOGS/run_supervisor.log" ;;
+        bot) f="$LOGS/run_bot.log" ;;
+        beat) f="$LOGS/run_beat.log" ;;
+        worker) f="$LOGS/run_worker-1.log"; [ -f "$f" ] || f="$LOGS/run_worker.log" ;;
+        all) exec tail -n "$n" -F "$LOGS"/run_*.log ;;
+        [0-9]*) n="$what"; f="$LOGS/run_bot.log" ;;
+        *) bad "logs bot|worker|beat|api|all [تعداد خط]"; exit 2 ;;
+    esac
+    exec tail -n "$n" -F "$f"
+}
+
+installer() { # آخرین نسخه‌ی نصب‌کننده از خود مخزن (بعد از git pull)
+    need_root
+    git config --global --add safe.directory "$INSTALL_DIR" 2>/dev/null || true
+    exec bash "$INSTALL_DIR/deploy/deploy.sh" "$@"
+}
+
+cmd="${1:-status}"; shift || true
+case "$cmd" in
+    status|st) do_status ;;
+    logs|log) do_logs "$@" ;;
+    start) need_root; do_start ;;
+    stop) need_root; do_stop ;;
+    restart) need_root; do_restart ;;
+    update|upgrade)
+        need_root
+        git config --global --add safe.directory "$INSTALL_DIR" 2>/dev/null || true
+        git -C "$INSTALL_DIR" pull -q --ff-only 2>/dev/null || warn "git pull ناموفق — نصب‌کننده خودش دوباره امتحان می‌کنه."
+        installer --non-interactive "$@" ;;
+    config|reconfigure) installer --reconfigure "$@" ;;
+    edit)
+        need_root
+        "${EDITOR:-$(command -v nano || command -v vi)}" "$INSTALL_DIR/.env" && do_restart ;;
+    uninstall|remove) need_root; exec bash "$INSTALL_DIR/deploy/uninstall.sh" "$@" ;;
+    version|-v|--version) git -C "$INSTALL_DIR" log -1 --format='%h %cd %s' --date=short 2>/dev/null || echo "?" ;;
+    _supervise) supervise ;;
+    help|-h|--help) awk 'NR>2 && /^# =====/{exit} NR>2{sub(/^# ?/, ""); print}' "$0" ;;
+    *) bad "دستور ناشناخته: $cmd (nightnote help)"; exit 2 ;;
+esac

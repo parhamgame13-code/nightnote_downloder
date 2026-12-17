@@ -2,6 +2,69 @@
 
 ربات تلگرامی پیشرفته برای دانلود محتوا از یوتیوب، اسپاتیفای، اینستاگرام، تیک‌تاک و بیش از 1800+ سایت دیگر!
 
+## 🚀 نصب روی VPS خودت با یک خط
+
+روی سرور تازه‌ی **Ubuntu 22.04 / 24.04** یا **Debian 12** (با روت، یا کاربری که sudo داره) فقط همین رو بزن:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downloder/main/install.sh)
+```
+
+> ⚠️ **قبل از روشن‌شدن این نسخه، بات قدیمی روی Hostless رو خاموش کن.** تلگرام اجازه نمی‌ده یه توکن
+> هم‌زمان دو جا پیام بگیره (خطای `Conflict`)؛ اگه هر دو روشن باشن هیچ‌کدوم درست کار نمی‌کنه.
+
+**فقط این‌ها رو می‌پرسه** (بقیه‌ش خودکاره):
+
+| سؤال | توضیح |
+|------|-------|
+| `BOT_TOKEN` | توکن بات از [@BotFather](https://t.me/BotFather) — موقع تایپ دیده نمی‌شه و آنلاین چک می‌شه |
+| `ADMIN_IDS` | آی‌دی عددی تلگرام ادمین — Enter = `8263223680` (چندتا با کاما) |
+| `VAULT_CHAT_ID` | آی‌دی کانال خصوصی انبار، شبیه `-1001234567890` (اختیاری؛ بات باید ادمین کانال باشه) |
+| `CHANNEL_USERNAME` | کانالی که بات معرفی می‌کنه — Enter = `NightNote_official`، `-` = هیچ |
+| `api_id` / `api_hash` | اختیاری، از [my.telegram.org](https://my.telegram.org) — Enter = جفت عمومی تلگرام |
+
+**خودش نصب می‌کنه:** Python + venv (اگه Python سیستم مثل Debian 12 باگ typing داشته باشه، Python 3.12 مستقل جدا)، ffmpeg، Node.js v22 (رانتایم JS برای yt-dlp/یوتیوب)، Redis،
+**Local Bot API Server** (آپلود تا ۲ گیگ)، سرویس‌های systemd (بات + ورکر دانلود + beat) که موقع بوت
+خودکار بالا میان و بعد از کرش خودشون ری‌استارت می‌شن، logrotate و آپدیت هفتگی yt-dlp.
+هیچ ترفند هاست رایگانی روشن نیست (نه سقف ۲۰۰ مگ، نه LITE_MODE)؛ محدودیت‌ها از دیسک واقعی سرور میان.
+اگه توکن اشتباه باشه، نصب‌کننده همون اول با پیام فارسی می‌گه و بات هم تو حلقه‌ی ری‌استارت نمی‌افته.
+
+**دستور `nightnote` (بعد از نصب):**
+
+```bash
+nightnote status            # وضعیت سرویس‌ها + آخرین خطا
+nightnote logs              # لاگ زنده‌ی بات   (nightnote logs worker | beat | api | all)
+sudo nightnote restart      # ری‌استارت
+sudo nightnote update       # آپدیت به آخرین نسخه (‎.env و دیتابیس حفظ می‌شن)
+sudo nightnote config       # عوض‌کردن توکن / ادمین / انبار / کانال
+sudo nightnote uninstall    # حذف سرویس‌ها (--purge = پاک‌کردن کامل با دیتابیس)
+```
+
+**آپدیت:** `sudo nightnote update` — یا همون دستور نصب رو دوباره بزن؛ بار دوم هیچی نمی‌پرسه، فقط
+`git pull` + وابستگی‌ها + migration + ری‌استارت. تنظیمات (`/opt/downloader_bot/.env`) و دیتابیس
+(`/var/lib/downloader_bot/bot.db`) دست نمی‌خورن. برای تغییر جواب‌ها: `--reconfigure`.
+
+**لاگ‌ها:** `nightnote logs` یا مستقیم `tail -f /opt/downloader_bot/logs/run_bot.log`
+(ورکر: `run_worker-1.log`، Local Bot API: `journalctl -u telegram-bot-api -f`).
+
+**کوکی یوتیوب / اینستاگرام:** تو تلگرام به بات `/admin` بده ← دکمه‌ی **🍪** ← فایل `cookies.txt`
+(فرمت Netscape، از افزونه‌ی «Get cookies.txt LOCALLY» روی مرورگری که لاگینه) رو بفرست. فایل تو
+`/opt/downloader_bot/cookies/cookies.txt` ذخیره می‌شه و برای همه‌ی سایت‌ها استفاده می‌شه؛ ری‌استارت لازم نیست.
+
+**بدون سؤال (اسکریپت/اتوماسیون):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downloder/main/install.sh | sudo env \
+  BOT_TOKEN="123456:ABC..." ADMIN_IDS="8263223680" VAULT_CHAT_ID="-100..." CHANNEL_USERNAME="NightNote_official" \
+  NONINTERACTIVE=1 bash
+```
+
+گزینه‌های دیگه (بعد از دستور): `--advanced` (PostgreSQL، لینک مستقیم، گروه‌های مجاز، فایل کوکی)،
+`--warp`، `--geo-proxy URL`، `--workers N`، `--bot-api binary|source|docker|off`، `--dry-run`،
+`--uninstall [--purge]`. همه‌ی متغیرهای `.env` با توضیح: [`.env.example`](.env.example).
+
+---
+
 ---
 
 ## 📁 نقشه‌ی پروژه
@@ -9,9 +72,11 @@
 ```
 nightnote_downloder/
 ├── bot/  db/  utils/  worker/  webserver/  migrations/   ← کد اصلی
+├── install.sh                                           ← 🚀 نصب یک‌خطی
 ├── tests/                                               ← تست‌ها
 ├── deploy/                                              ← 🚀 استقرار
-│   ├── deploy.sh                                        ←   نصب/آپدیت یک‌خطی
+│   ├── deploy.sh                                        ←   نصب/آپدیت (install.sh همین رو اجرا می‌کنه)
+│   ├── nightnote  uninstall.sh                          ←   دستور مدیریت + حذف
 │   ├── setup_downloader_bot.sh                          ←   نصب/تعمیر
 │   ├── free_host.sh                                     ←   فقط هاست رایگان (--mode free-hostless|serv00)
 │   └── systemd/                                         ←   unit های سرویس
@@ -28,7 +93,7 @@ nightnote_downloder/
 ### ⚡ نصب سریع روی سرور (یک دستور) — حالت عادی (normal)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downloder/main/deploy/deploy.sh | sudo bash
+bash <(curl -fsSL https://raw.githubusercontent.com/parhamgame13-code/nightnote_downloder/main/install.sh)
 ```
 
 **فارسی:** برای یه VPS معمولیِ خریده‌شده (Ubuntu 22.04+/Debian 12+ با روت). پیش‌فرض همین حالت
