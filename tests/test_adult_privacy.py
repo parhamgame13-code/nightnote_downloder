@@ -297,7 +297,7 @@ def test_vault_mirror_skipped_for_adult_audio(monkeypatch):
 # ------------------------------------------------------------------ لینک مستقیم
 def test_direct_link_ttl_short(monkeypatch):
     monkeypatch.delenv("ADULT_DIRECT_LINK_TTL_SECONDS", raising=False)
-    assert ap.direct_link_ttl(86400) == 900
+    assert ap.direct_link_ttl(86400) == 3600
     monkeypatch.setenv("ADULT_DIRECT_LINK_TTL_SECONDS", "300")
     assert ap.direct_link_ttl(86400) == 300
     assert ap.direct_link_ttl(120) == 120

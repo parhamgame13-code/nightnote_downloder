@@ -284,11 +284,11 @@ def remove_job_dir_path(path: str | Path) -> None:
 
 
 def direct_link_ttl(default_seconds: int) -> int:
-    """عمر لینک مستقیم بزرگسال: min(تنظیم عمومی، ADULT_DIRECT_LINK_TTL_SECONDS=900)."""
+    """عمر لینک مستقیم بزرگسال: min(تنظیم عمومی، ADULT_DIRECT_LINK_TTL_SECONDS=3600 = ۱ ساعت)."""
     try:
-        ttl = int(os.environ.get("ADULT_DIRECT_LINK_TTL_SECONDS", "900") or 900)
+        ttl = int(os.environ.get("ADULT_DIRECT_LINK_TTL_SECONDS", "3600") or 3600)
     except ValueError:
-        ttl = 900
+        ttl = 3600
     ttl = max(60, ttl)
     return min(int(default_seconds or ttl), ttl) if default_seconds else ttl
 
