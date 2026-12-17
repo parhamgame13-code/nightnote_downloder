@@ -125,5 +125,7 @@ deploy/
   سرویس ساخته نمی‌شه و Local Bot API خاموش می‌مونه (دستور اجرای دستی چاپ می‌شه).
 - بعد از logOut از سرور ابری، تا ۱۰ دقیقه نمی‌شه بات رو دوباره روی api.telegram.org برد.
 - برای https روی لینک مستقیم، پشت nginx/caddy با گواهی بذار و `DIRECT_LINK_PUBLIC_URL` رو https کن.
+- اگه پشت nginx می‌ذاری، برای دانلود تیکه‌تیکه/رزومه (پلیر و دانلودمنیجر اندروید) بلوک `/dl/` باید
+  `proxy_http_version 1.1`، هدر `Range` رو پاس بده و تایم‌اوتش طولانی باشه (مثلاً `proxy_read_timeout 3600s`).
 
 📖 روش‌های دیگه (Docker Compose، Render/Fly): [`../docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md)
