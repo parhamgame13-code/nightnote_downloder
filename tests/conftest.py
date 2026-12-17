@@ -9,3 +9,5 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import os  # noqa: E402
 
 os.environ.setdefault("NN_BOT_API_ENSURED", "1")
+# bot.config.Settings بدون BOT_TOKEN ساخته نمی‌شه؛ ترتیب جمع‌آوری تست‌ها نباید مهم باشه
+os.environ.setdefault("BOT_TOKEN", "123456:TEST-TOKEN-DO-NOT-USE")

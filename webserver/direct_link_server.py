@@ -69,37 +69,57 @@ async def _is_adult_token(token: str) -> bool:
         return False
 
 
+_PREVIEW_UA = ("telegrambot", "twitterbot", "facebookexternalhit", "whatsapp", "slackbot", "discordbot", "preview", "bot/")
+
+
 async def _serve_one_shot(request: web.Request, token: str, file_path: Path, filename: str):
-    from utils.adult_privacy import consume_one_shot
-
-    f, size = consume_one_shot(file_path)
+    """۱۸+: فایل فقط بعد از اینکه *کامل* فرستاده شد از دیسک پاک می‌شه.
+    پیش‌نمایش لینک (ربات‌های تلگرام و...)، HEAD و کانکشنی که وسط راه قطع بشه لینک رو مصرف نمی‌کنن؛
+    اگه هیچ‌وقت کامل دانلود نشه، پاک‌سازی زمان‌دار (TTL) پاکش می‌کنه."""
+    ua = (request.headers.get("User-Agent") or "").lower()
+    size = file_path.stat().st_size
+    headers = {
+        "Content-Disposition": content_disposition("attachment", filename),
+        "Content-Type": mimetypes.guess_type(filename)[0] or "application/octet-stream",
+        "Content-Length": str(size),
+        "Cache-Control": "no-store",
+    }
+    if request.method == "HEAD" or any(b in ua for b in _PREVIEW_UA):
+        return web.Response(status=200, headers={k: v for k, v in headers.items() if k != "Content-Length"})
+    sent = 0
+    f = open(file_path, "rb")
     try:
-        from db.session import async_session_maker
-        from db.crud import DownloadJobCRUD
-
-        async with async_session_maker() as session:
-            job = await DownloadJobCRUD.get_by_direct_link_token(session, token)
-            if job:
-                await DownloadJobCRUD.clear_direct_link(session, job.id)
-    except Exception as e:
-        logger.warning(f"پاک‌کردن رکورد لینک یک‌بار مصرف {mask_token(token)} ناموفق بود: {e}")
-    try:
-        resp = web.StreamResponse(headers={
-            "Content-Disposition": content_disposition("attachment", filename),
-            "Content-Type": mimetypes.guess_type(filename)[0] or "application/octet-stream",
-            "Content-Length": str(size),
-            "Cache-Control": "no-store",
-        })
+        resp = web.StreamResponse(headers=headers)
         await resp.prepare(request)
         while True:
             chunk = f.read(1024 * 1024)
             if not chunk:
                 break
             await resp.write(chunk)
+            sent += len(chunk)
         await resp.write_eof()
-        return resp
     finally:
         f.close()
+        if sent >= size:
+            from utils.adult_privacy import consume_one_shot
+            try:
+                g, _ = consume_one_shot(file_path)
+                g.close()
+            except Exception:
+                pass
+            try:
+                from db.session import async_session_maker
+                from db.crud import DownloadJobCRUD
+
+                async with async_session_maker() as session:
+                    job = await DownloadJobCRUD.get_by_direct_link_token(session, token)
+                    if job:
+                        await DownloadJobCRUD.clear_direct_link(session, job.id)
+            except Exception as e:
+                logger.warning(f"پاک‌کردن رکورد لینک یک‌بار مصرف {mask_token(token)} ناموفق بود: {e}")
+        else:
+            logger.info(f"لینک ۱۸+ {mask_token(token)}: دانلود نیمه‌کاره ({sent}/{size})؛ فایل تا انقضا می‌مونه")
+    return resp
 
 
 @routes.get("/dl/{token}/{filename}")
