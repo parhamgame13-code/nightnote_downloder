@@ -92,9 +92,6 @@ async def handle_job(req: web.Request) -> web.Response:
     size = await _head_size(url)
     if size and size > MAX_BYTES:
         return web.json_response({"ok": False, "error": "too_large", "size": size})
-    if size and size > TG_LIMIT:
-        # سقف خود تلگرام (Bot API لوکال ۲۰۰۰ مگ) - دانلودش فقط وقت تلف کردنه
-        return web.json_response({"ok": False, "error": "tg_limit", "size": size})
     jid = str(b.get("job") or uuid.uuid4().hex[:12])
     jobs[jid] = {"id": jid, "url": url, "size": size, "state": "queued", "t": time.time(), "b": b}
     order.append(jid)
