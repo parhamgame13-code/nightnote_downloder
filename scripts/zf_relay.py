@@ -322,21 +322,31 @@ async def _upload(path: Path, b: dict) -> dict:
         for k in ("duration", "width", "height"):
             if meta.get(k):
                 data[k] = str(meta[k])
-    async with httpx.AsyncClient(timeout=httpx.Timeout(1800, connect=30)) as c:
-        with path.open("rb") as fh:
-            files = {field: (name, fh)}
-            th = meta.get("thumb")
-            tfh = th.open("rb") if th else None
-            if tfh:
-                files["thumbnail"] = ("thumb.jpg", tfh, "image/jpeg")
-            try:
-                r = await c.post(f"{API}/bot{TOKEN}/{method}", data=data, files=files)
-            finally:
+    for attempt in range(6):
+        async with httpx.AsyncClient(timeout=httpx.Timeout(1800, connect=30)) as c:
+            with path.open("rb") as fh:
+                files = {field: (name, fh)}
+                th = meta.get("thumb")
+                tfh = th.open("rb") if th else None
                 if tfh:
-                    tfh.close()
-    j = r.json()
-    if not j.get("ok"):
-        raise RuntimeError(f"upload: {j.get('description')}")
+                    files["thumbnail"] = ("thumb.jpg", tfh, "image/jpeg")
+                try:
+                    r = await c.post(f"{API}/bot{TOKEN}/{method}", data=data, files=files)
+                finally:
+                    if tfh:
+                        tfh.close()
+        j = r.json()
+        if j.get("ok"):
+            break
+        # 429 تلگرام (مثلاً دو آپلود هم‌زمان): فایل هنوز رو دیسکه، صبر کن و همون رو دوباره بفرست
+        wait = (j.get("parameters") or {}).get("retry_after")
+        if wait is None:
+            mm = re.search(r"retry after (\d+)", str(j.get("description") or ""), re.I)
+            wait = int(mm.group(1)) if mm else None
+        if wait is None or attempt == 5:
+            raise RuntimeError(f"upload: {j.get('description')}")
+        log.warning("upload 429, retry in %ss (try %d)", wait, attempt + 1)
+        await asyncio.sleep(min(120, int(wait) + 2 + attempt * 3))
     m = j["result"]
     media = m.get("video") or m.get("document") or {}
     return {"message_id": m["message_id"], "file_id": media.get("file_id"), "file_unique_id": media.get("file_unique_id"),
