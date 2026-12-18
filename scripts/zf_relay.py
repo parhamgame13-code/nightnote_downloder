@@ -51,7 +51,7 @@ TG_LOGIN_KEY = os.environ.get("TG_LOGIN_KEY", "")
 # رله‌ی ایران (رانفلر): لینک‌های زرفیلم از IP ایران خیلی سریع‌ترن (تست: 0.7 → 12.6 MB/s)
 IR_RELAY = os.environ.get("ZF_IR_RELAY", "").rstrip("/")
 IR_KEY = os.environ.get("ZF_IR_KEY", "")
-ALLOWED_HOSTS = tuple(h.strip() for h in os.environ.get("ZF_HOSTS", "indllserver.info,dleserveri.info").split(",") if h.strip())
+ALLOWED_HOSTS = tuple(h.strip() for h in os.environ.get("ZF_HOSTS", "indllserver.info,dleserveri.info,abrtech.top,tizcloud.top").split(",") if h.strip())
 
 queue: asyncio.Queue = asyncio.Queue()
 jobs: dict[str, dict] = {}
@@ -83,9 +83,11 @@ def _name_from(url: str) -> str:
 
 
 async def _head_size(url: str) -> int:
+    # هاست‌های فیلم۲مدیا فقط از ایران جواب میدن؛ حجم رو هم از رله بپرس
+    src, extra = _via_ir(url)
     try:
         async with httpx.AsyncClient(timeout=15, follow_redirects=True) as c:
-            r = await c.get(url, headers={"Range": "bytes=0-0", "User-Agent": "Mozilla/5.0"})
+            r = await c.get(src, headers={"Range": "bytes=0-0", "User-Agent": "Mozilla/5.0", **extra})
             cr = r.headers.get("content-range", "")
             if "/" in cr:
                 return int(cr.rsplit("/", 1)[1])
