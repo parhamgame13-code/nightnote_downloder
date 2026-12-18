@@ -51,7 +51,7 @@ TG_LOGIN_KEY = os.environ.get("TG_LOGIN_KEY", "")
 # رله‌ی ایران (رانفلر): لینک‌های زرفیلم از IP ایران خیلی سریع‌ترن (تست: 0.7 → 12.6 MB/s)
 IR_RELAY = os.environ.get("ZF_IR_RELAY", "").rstrip("/")
 IR_KEY = os.environ.get("ZF_IR_KEY", "")
-ALLOWED_HOSTS = tuple(h.strip() for h in os.environ.get("ZF_HOSTS", "indllserver.info").split(",") if h.strip())
+ALLOWED_HOSTS = tuple(h.strip() for h in os.environ.get("ZF_HOSTS", "indllserver.info,dleserveri.info").split(",") if h.strip())
 
 queue: asyncio.Queue = asyncio.Queue()
 jobs: dict[str, dict] = {}
