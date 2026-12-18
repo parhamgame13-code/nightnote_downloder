@@ -128,6 +128,32 @@ async def _callback(b: dict, payload: dict) -> None:
         await asyncio.sleep(5)
 
 
+async def _probe(path: Path) -> dict:
+    """مدت/ابعاد ویدیو با ffprobe + یه تامبنیل؛ بدون اینا تلگرام 0:00 و صفحه‌ی سیاه نشون می‌ده."""
+    info: dict = {}
+    try:
+        p = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration",
+            "-of", "json", str(path), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(p.communicate(), 60)
+        j = json.loads(out or b"{}")
+        st = (j.get("streams") or [{}])[0]
+        info = {"duration": int(float((j.get("format") or {}).get("duration") or 0)),
+                "width": int(st.get("width") or 0), "height": int(st.get("height") or 0)}
+        thumb = path.with_suffix(".thumb.jpg")
+        at = max(1, int(info["duration"] * 0.15)) if info["duration"] else 30
+        q = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-v", "error", "-ss", str(at), "-i", str(path), "-frames:v", "1",
+            "-vf", "scale='min(320,iw)':-2", "-q:v", "4", str(thumb),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        await asyncio.wait_for(q.wait(), 90)
+        if thumb.exists() and thumb.stat().st_size > 0:
+            info["thumb"] = thumb
+    except Exception as e:  # noqa: BLE001
+        log.warning("probe failed: %s", e)
+    return info
+
+
 async def _upload(path: Path, b: dict) -> dict:
     chat = b["chat_id"]
     caption = str(b.get("caption") or "")[:1024]
@@ -136,18 +162,31 @@ async def _upload(path: Path, b: dict) -> dict:
     method = "sendVideo" if is_mp4 else "sendDocument"
     field = "video" if is_mp4 else "document"
     data = {"chat_id": str(chat), "caption": caption, "parse_mode": "HTML"}
+    meta = await _probe(path) if path.suffix.lower() in (".mp4", ".m4v", ".mov", ".mkv", ".avi", ".webm") else {}
     if is_mp4:
         data["supports_streaming"] = "true"
+        for k in ("duration", "width", "height"):
+            if meta.get(k):
+                data[k] = str(meta[k])
     async with httpx.AsyncClient(timeout=httpx.Timeout(1800, connect=30)) as c:
         with path.open("rb") as fh:
-            r = await c.post(f"{API}/bot{TOKEN}/{method}", data=data, files={field: (name, fh)})
+            files = {field: (name, fh)}
+            th = meta.get("thumb")
+            tfh = th.open("rb") if th else None
+            if tfh:
+                files["thumbnail"] = ("thumb.jpg", tfh, "image/jpeg")
+            try:
+                r = await c.post(f"{API}/bot{TOKEN}/{method}", data=data, files=files)
+            finally:
+                if tfh:
+                    tfh.close()
     j = r.json()
     if not j.get("ok"):
         raise RuntimeError(f"upload: {j.get('description')}")
     m = j["result"]
     media = m.get("video") or m.get("document") or {}
     return {"message_id": m["message_id"], "file_id": media.get("file_id"), "file_unique_id": media.get("file_unique_id"),
-            "duration": media.get("duration") or 0, "size": media.get("file_size") or path.stat().st_size}
+            "duration": media.get("duration") or meta.get("duration") or 0, "size": media.get("file_size") or path.stat().st_size}
 
 
 async def worker() -> None:
