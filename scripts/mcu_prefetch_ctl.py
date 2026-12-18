@@ -63,10 +63,13 @@ def status() -> None:
             lines.append(f"  {name}: not on ZarFilm/Film2Media")
         elif r.get("missing"):
             lines.append(f"  {name}: no {', '.join(r['missing'])}")
+        fb = [n for n in r.get("notes", []) if "→" in n]
+        if fb:
+            lines.append(f"  {name}: {', '.join(fb)}")
         sk = [k for k, v in r.get("versions", {}).items() if v.get("st") == "skip"]
         if sk:
             lines.append(f"  {name}: skipped {', '.join(sk)}")
-    print("skipped/missing:" + ("\n" + "\n".join(lines) if lines else " none"))
+    print("skipped/missing/fallback:" + ("\n" + "\n".join(lines) if lines else " none"))
 
 
 def main() -> None:

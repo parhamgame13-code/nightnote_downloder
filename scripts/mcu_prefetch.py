@@ -2,7 +2,8 @@
 mcu_prefetch: پیش‌دانلود لیست MCU پرهام تو کانال Vault (بدون هیچ پیامی به کاربر).
 
 برای هر عنوان (اول فیلم‌ها، بعد سریال‌ها، بعد سریال‌های جانبی؛ به ترتیب scripts/mcu_list.json)
-از Dash AI (/zf/prefetch op=plan) نسخه‌های 1080p/720p × زیرنویس/دوبله رو می‌گیره (زرفیلم، وگرنه فیلم۲مدیا)
+از Dash AI (/zf/prefetch op=plan) نسخه‌های 1080p/720p × زیرنویس/دوبله رو می‌گیره (زرفیلم، وگرنه فیلم۲مدیا؛
+اگه 720p یه زبان تو هیچ‌کدوم نبود، 480p همون زبان: x264، وگرنه x265)
 و یکی‌یکی صف می‌کنه (op=queue). zf_relay فقط از رله‌ی ایران دانلود می‌کنه و تو Vault می‌ذاره؛
 /zf/done کلید کش رو ذخیره می‌کنه تا درخواست بعدی کاربر فوری کپی بشه.
 
@@ -119,6 +120,12 @@ class Driver:
         self.plans: dict[str, tuple[dict, float]] = {}
         self.backoff: dict[str, float] = {}  # key یا key|vkey -> زمان تلاش بعدی
         self.active: dict[str, tuple[str, str]] = {}  # job -> (key, vkey)
+        for key, rec in st["items"].items():
+            # قانون 480p (۲۰۲۶-۱۲-۱۹): عنوانی که قبلاً با «720p sub/dub» ناقص بسته شده یه بار دیگه پلن بشه
+            # تا 480p همون زبان (اگه هست) صف بشه؛ پلن جدید اینو «720p/480p ...» می‌نویسه، پس تکرار نمی‌شه
+            if rec.get("status") in ("done", "missing") and any(m.startswith("720p ") for m in rec.get("missing", [])):
+                rec["status"] = "pending"
+                event(f"#{key} reopen for 480p fallback (missing: {', '.join(rec['missing'])})")
         for key, rec in st["items"].items():  # بعد از ری‌استارت: کارهای در جریان رو دوباره صف نکن، فقط دنبالشون کن
             for vk, vr in rec.get("versions", {}).items():
                 if vr.get("st") == "active" and vr.get("job"):
