@@ -17,6 +17,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import time
@@ -42,6 +43,9 @@ TG_LIMIT = 2000 * 1024 * 1024
 # اکانت کاربری (پریمیوم) برای فایل‌های بالای ۲ گیگ - Bot API بیشتر از ۲۰۰۰ مگ آپلود نمی‌کنه
 TG_API_ID = int(os.environ.get("TG_API_ID", "0") or 0)
 TG_API_HASH = os.environ.get("TG_API_HASH", "")
+_HASH_FILE = Path(os.environ.get("TG_SESSION", "/var/lib/zf_relay_user/uploader")).parent / "api_hash"
+if not TG_API_HASH and _HASH_FILE.exists():
+    TG_API_HASH = _HASH_FILE.read_text().strip()
 TG_SESSION = os.environ.get("TG_SESSION", "/var/lib/zf_relay_user/uploader")
 TG_LOGIN_KEY = os.environ.get("TG_LOGIN_KEY", "")
 ALLOWED_HOSTS = tuple(h.strip() for h in os.environ.get("ZF_HOSTS", "indllserver.info").split(",") if h.strip())
@@ -233,6 +237,21 @@ def _login_page(step: str, msg: str) -> web.Response:
                         content_type="text/html")
 
 
+async def handle_sethash(req: web.Request) -> web.Response:
+    """api_hash رو یه بار از Dash AI (با رمز مشترک) می‌گیره و فقط-root ذخیره می‌کنه؛ هیچ‌جا لاگ نمی‌شه."""
+    global TG_API_HASH
+    if not _ok(req):
+        return web.Response(status=403)
+    v = (req.headers.get("X-TG-Hash") or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{32}", v):
+        return web.json_response({"ok": False, "error": "bad"}, status=400)
+    _HASH_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _HASH_FILE.write_text(v)
+    os.chmod(_HASH_FILE, 0o600)
+    TG_API_HASH = v
+    return web.json_response({"ok": True})
+
+
 async def handle_tglogin(req: web.Request) -> web.Response:
     if not TG_LOGIN_KEY or not hmac.compare_digest(req.query.get("k", ""), TG_LOGIN_KEY):
         return web.Response(status=404)
@@ -343,6 +362,7 @@ async def main() -> None:
         raise SystemExit("ZF_SECRET and BOT_TOKEN required")
     app = web.Application(client_max_size=1 << 20)
     app.router.add_post("/zf/job", handle_job)
+    app.router.add_post("/zf/sethash", handle_sethash)
     app.router.add_get("/zf/tglogin", handle_tglogin)
     app.router.add_post("/zf/tglogin", handle_tglogin)
     app.router.add_get("/zf/status", handle_status)
