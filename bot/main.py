@@ -2764,6 +2764,16 @@ async def handle_message(message: types.Message):
         return
     text = extracted_url
 
+    # گروه: فقط لینک قابل دانلود واقعی. اطلاعیه‌ها و لینک‌های بی‌ربط
+    # (کانال بله، دعوت تلگرام، سایت دانشگاه، پروفایل اینستا و...) بدون
+    # هیچ پیامی نادیده گرفته می‌شن. تو پیام چندلینکه اولین لینک دانلودی
+    # واقعی برداشته می‌شه. پیوی بدون تغییر (download-all).
+    if message.chat.type in ("group", "supergroup"):
+        group_url = LinkDetector.find_group_download_url(message.text)
+        if not group_url:
+            return
+        text = group_url
+
     # امنیت (SSRF): این URL قراره یا با HEAD/HTTP توسط خودِ بات (probe حجم)
     # یا با yt-dlp/aiohttp توسط worker دانلود بشه. بدون این چک، یه کاربر
     # می‌تونست لینکی مثل http://127.0.0.1:8081/... یا http://169.254.169.254/...

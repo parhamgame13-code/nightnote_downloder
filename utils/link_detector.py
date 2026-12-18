@@ -420,6 +420,71 @@ class LinkDetector:
         return None
 
     @staticmethod
+    def extract_urls(text: str) -> list[str]:
+        """همه‌ی لینک‌های متن (برای پیام‌های گروهی چندلینکه مثل اطلاعیه‌ها)."""
+        url_pattern = r'http[s]?://(?:[a-zA-Z]|[0-9]|[#$-_@.&+]|[!*\\(\\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+'
+        urls = [u.strip().rstrip('.,)\u200c') for u in re.findall(url_pattern, text)]
+        if urls:
+            return urls
+        single = LinkDetector.extract_url(text)
+        return [single] if single else []
+
+    @staticmethod
+    def is_downloadable_link(url: str) -> bool:
+        """آیا این لینک واقعاً یه محتوای قابل دانلوده (نه صفحه‌ی پروفایل/کانال/
+        اطلاعیه)؟ برای گروه‌ها: بات فقط به این‌ها جواب می‌ده و بقیه‌ی لینک‌ها
+        (کانال بله، دعوت تلگرام، سایت دانشگاه، پروفایل اینستا و...) رو کاملاً
+        نادیده می‌گیره. تو پیوی این فیلتر اعمال نمی‌شه (download-all با yt-dlp)."""
+        site = LinkDetector.detect_site(url)
+        if site == SiteType.UNKNOWN:
+            return False
+        try:
+            parsed = urlparse(url if "://" in url else "https://" + url)
+            path = (parsed.path or "").lower()
+            query = parsed.query or ""
+        except ValueError:
+            return False
+        segments = [s for s in path.split("/") if s]
+
+        if site in (SiteType.INSTAGRAM, SiteType.INSTAGRAM_REEL):
+            return bool(re.search(r"/(?:p|reel|reels|tv|stories)/[^/]+", path))
+        if site in (SiteType.YOUTUBE, SiteType.YOUTUBE_SHORTS, SiteType.YOUTUBE_MUSIC):
+            return bool(
+                "v=" in query or "list=" in query
+                or re.search(r"/(?:shorts|live|embed|playlist)/?", path)
+                or (segments and host_matches_domain(parse_host(url), "youtu.be"))
+            )
+        if site == SiteType.SPOTIFY:
+            return bool(re.search(r"/(?:track|album|playlist|episode|show)/", path)) or not segments
+        if site == SiteType.SOUNDCLOUD:
+            return len(segments) >= 2  # /artist/track یا /artist/sets/name؛ پروفایل تک‌بخشی نه
+        if site == SiteType.APPLE_MUSIC:
+            return bool(re.search(r"/(?:album|song|playlist|music-video)/", path))
+        if site == SiteType.TIKTOK:
+            return "/video/" in path or "/photo/" in path or len(segments) == 1
+        if site == SiteType.TWITTER:
+            return "/status/" in path
+        if site == SiteType.FACEBOOK:
+            return bool(re.search(r"/(?:watch|reel|reels|videos|share|photo|story)/?", path)) or "v=" in query
+        if site == SiteType.APARAT:
+            return path.startswith("/v/")
+        if site == SiteType.VIMEO:
+            return bool(segments and segments[-1].isdigit())
+        if site == SiteType.PINTEREST:
+            return "/pin/" in path or host_matches_domain(parse_host(url), "pin.it")
+        # فایل مستقیم و هاست‌های اشتراک فایل و بقیه‌ی سایت‌های شناخته‌شده
+        return True
+
+    @staticmethod
+    def find_group_download_url(text: str) -> Optional[str]:
+        """اولین لینک قابل دانلود تو متن پیام گروه؛ اگه هیچ‌کدوم نبود None
+        یعنی بات باید ساکت بمونه."""
+        for url in LinkDetector.extract_urls(text):
+            if LinkDetector.is_downloadable_link(url):
+                return url
+        return None
+
+    @staticmethod
     def is_valid_url(text: str) -> bool:
         """آیا متن یک لینک معتبر است"""
         # # هم جزو لینکه: کلید رمزگشایی MEGA بعد از # میاد و بدون اون لینک بی‌مصرفه
