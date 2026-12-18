@@ -54,6 +54,8 @@ IR_KEY = os.environ.get("ZF_IR_KEY", "")
 ALLOWED_HOSTS = tuple(h.strip() for h in os.environ.get("ZF_HOSTS", "indllserver.info,dleserveri.info,abrtech.top,tizcloud.top").split(",") if h.strip())
 
 queue: asyncio.Queue = asyncio.Queue()
+# صف جدای پیش‌دانلود (prefetch): کارهای کاربرها همیشه اول؛ پیش‌دانلود فقط از رله‌ی ایران
+pqueue: asyncio.Queue = asyncio.Queue()
 jobs: dict[str, dict] = {}
 order: list[str] = []
 speed = {"bps": 2.5e6}  # میانگین متحرک سرعت دانلود
@@ -119,10 +121,11 @@ async def _enqueue(b: dict) -> dict:
     jid = str(b.get("job") or uuid.uuid4().hex[:12])
     if jid in jobs:
         return {"ok": True, "job": jid, "dup": True}
-    jobs[jid] = {"id": jid, "url": url, "size": size, "state": "queued", "t": time.time(), "b": b}
+    jobs[jid] = {"id": jid, "url": url, "size": size, "state": "queued", "t": time.time(), "b": b,
+                 "pf": bool(b.get("prefetch"))}
     order.append(jid)
     del order[:-200]
-    await queue.put(jid)
+    await (pqueue if b.get("prefetch") else queue).put(jid)
     return {"ok": True, "job": jid, "size": size, "eta": _eta(jid),
             "pos": sum(1 for j in order if jobs.get(j, {}).get("state") in ("queued", "dl", "up"))}
 
@@ -199,8 +202,12 @@ async def handle_status(req: web.Request) -> web.Response:
         j = jobs.get(jid)
         return web.json_response({"ok": bool(j), **({k: j[k] for k in ("state", "size") if k in j} if j else {}),
                                   "got": j.get("got", 0) if j else 0, "eta": _eta(jid) if j else 0})
-    return web.json_response({"ok": True, "queue": queue.qsize(), "bps": int(speed["bps"]),
-                              "active": [j for j in order if jobs.get(j, {}).get("state") in ("dl", "up")]})
+    return web.json_response({"ok": True, "queue": queue.qsize(), "pqueue": pqueue.qsize(), "bps": int(speed["bps"]),
+                              "user_busy": _user_busy(),
+                              "active": [j for j in order if jobs.get(j, {}).get("state") in ("dl", "up")],
+                              "pf_active": [{"job": j, "got": jobs[j].get("got", 0), "size": jobs[j].get("size", 0),
+                                             "state": jobs[j]["state"]} for j in order
+                                            if jobs.get(j, {}).get("pf") and jobs[j]["state"] in ("queued", "dl", "up")]})
 
 
 async def _callback(b: dict, payload: dict) -> None:
@@ -394,13 +401,25 @@ async def _upload_user(path: Path, b: dict) -> dict:
             "duration": meta.get("duration") or 0, "size": path.stat().st_size, "via": "user"}
 
 
-async def worker() -> None:
+def _human(n: int) -> str:
+    return f"{n / 1073741824:.2f} GB" if n >= 1073741824 else f"{max(1, round(n / 1048576))} MB"
+
+
+def _user_busy() -> bool:
+    return any(not jb.get("pf") and jb["state"] in ("queued", "dl") for jb in jobs.values())
+
+
+async def worker(q: asyncio.Queue | None = None, prefetch: bool = False) -> None:
     DIR.mkdir(parents=True, exist_ok=True)
+    q = q or queue
     while True:
-        jid = await queue.get()
+        jid = await q.get()
         j = jobs.get(jid)
         if not j:
             continue
+        if prefetch:
+            while _user_busy():  # کاربر منتظره: پیش‌دانلود صبر می‌کنه
+                await asyncio.sleep(5)
         b = j["b"]
         tmp = DIR / jid
         tmp.mkdir(parents=True, exist_ok=True)
@@ -416,8 +435,15 @@ async def worker() -> None:
             t0 = time.monotonic()
             res = None
             name = b.get("file_name") or _name_from(j["url"])
-            routes = [_via_ir(j["url"]), (j["url"], {})] if IR_RELAY and IR_KEY else [(j["url"], {})]
-            attempts = [(u, h, CONNS) for u, h in routes] + [(j["url"], {}, max(2, CONNS // 4))]
+            if prefetch:
+                # پیش‌دانلود هیچ‌وقت سراغ مسیر مستقیمِ کند نمی‌ره
+                if not (IR_RELAY and IR_KEY):
+                    raise RuntimeError("relay: not configured")
+                ru, rh = _via_ir(j["url"])
+                attempts = [(ru, rh, CONNS), (ru, rh, max(2, CONNS // 4))]
+            else:
+                routes = [_via_ir(j["url"]), (j["url"], {})] if IR_RELAY and IR_KEY else [(j["url"], {})]
+                attempts = [(u, h, CONNS) for u, h in routes] + [(j["url"], {}, max(2, CONNS // 4))]
             for i, (src, extra, conns) in enumerate(attempts):
                 try:
                     async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=45), follow_redirects=False,
@@ -429,6 +455,8 @@ async def worker() -> None:
                     break
                 except Exception as e:  # noqa: BLE001
                     last = i == len(attempts) - 1
+                    if prefetch and last:
+                        raise RuntimeError(f"relay: {type(e).__name__}: {str(e)[:200]}") from e
                     if last or (not extra and "IncompleteDownload" not in type(e).__name__):
                         raise
                     log.warning("job %s: %s (%s, %d conns), trying next route", jid, type(e).__name__,
@@ -438,6 +466,8 @@ async def worker() -> None:
             dt = max(1.0, time.monotonic() - t0)
             speed["bps"] = 0.6 * speed["bps"] + 0.4 * (res.size / dt)
             j["state"] = "up"
+            if "{size}" in str(b.get("caption") or ""):
+                b = {**b, "caption": str(b["caption"]).replace("{size}", _human(res.size))}
             up = await (_upload_user(res.path, b) if res.size > TG_LIMIT else _upload(res.path, b))
             payload.update(ok=True, **up, title=b.get("title") or title_from_url(j["url"]), dl_seconds=int(dt))
             j["state"] = "done"
@@ -445,6 +475,8 @@ async def worker() -> None:
             log.exception("job %s failed", jid)
             j["state"] = "failed"
             payload["error"] = str(e)[:300]
+            if "{size}" in str(b.get("caption") or ""):
+                b = {**b, "caption": str(b["caption"]).replace("{size}", str(b.get("size_hint") or "?"))}
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         await _callback(b, payload)
@@ -468,7 +500,7 @@ async def main() -> None:
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", PORT).start()
     workers = int(os.environ.get("ZF_WORKERS", "1"))
-    await asyncio.gather(pull_loop(), *(worker() for _ in range(workers)))
+    await asyncio.gather(pull_loop(), *(worker() for _ in range(workers)), worker(pqueue, prefetch=True))
 
 
 if __name__ == "__main__":

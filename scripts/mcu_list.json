@@ -1,0 +1,776 @@
+[
+ {
+  "n": 1,
+  "title": "Captain America: The First Avenger",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 16804,
+  "year": "2011",
+  "side": false
+ },
+ {
+  "n": 4,
+  "title": "Captain Marvel",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 16836,
+  "year": "2019",
+  "side": false
+ },
+ {
+  "n": 5,
+  "title": "Iron Man",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 2789,
+  "year": "2008",
+  "side": false
+ },
+ {
+  "n": 6,
+  "title": "Iron Man 2",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 16868,
+  "year": "2010",
+  "side": false
+ },
+ {
+  "n": 7,
+  "title": "The Incredible Hulk",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 12201,
+  "year": "2008",
+  "side": false
+ },
+ {
+  "n": 8,
+  "title": "Thor",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 3335,
+  "year": "2011",
+  "side": false
+ },
+ {
+  "n": 9,
+  "title": "The Avengers",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 2563,
+  "year": "2012",
+  "side": false
+ },
+ {
+  "n": 10,
+  "title": "Iron Man 3",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 2822,
+  "year": "2013",
+  "side": false
+ },
+ {
+  "n": 12,
+  "title": "Thor: The Dark World",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 13209,
+  "year": "2013",
+  "side": false
+ },
+ {
+  "n": 13,
+  "title": "Captain America: The Winter Soldier",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 1452,
+  "year": "2014",
+  "side": false
+ },
+ {
+  "n": 15,
+  "title": "Guardians of the Galaxy",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 1383,
+  "year": "2014",
+  "side": false
+ },
+ {
+  "n": 16,
+  "title": "Guardians of the Galaxy Vol. 2",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 47466,
+  "year": "2017",
+  "side": false
+ },
+ {
+  "n": 19,
+  "title": "Avengers: Age of Ultron",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 1793,
+  "year": "2015",
+  "side": false
+ },
+ {
+  "n": 20,
+  "title": "Ant-Man",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 1785,
+  "year": "2015",
+  "side": false
+ },
+ {
+  "n": 25,
+  "title": "Captain America: Civil War",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 1442,
+  "year": "2016",
+  "side": false
+ },
+ {
+  "n": 26,
+  "title": "Black Widow",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 69170,
+  "year": "2021",
+  "side": false
+ },
+ {
+  "n": 27,
+  "title": "Black Panther",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 1344,
+  "year": "2018",
+  "side": false
+ },
+ {
+  "n": 28,
+  "title": "Spider-Man: Homecoming",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 1624,
+  "year": "2017",
+  "side": false
+ },
+ {
+  "n": 29,
+  "title": "Doctor Strange",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 13003,
+  "year": "2016",
+  "side": false
+ },
+ {
+  "n": 37,
+  "title": "Thor: Ragnarok",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 1166,
+  "year": "2017",
+  "side": false
+ },
+ {
+  "n": 38,
+  "title": "Ant-Man and the Wasp",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 16927,
+  "year": "2018",
+  "side": false
+ },
+ {
+  "n": 39,
+  "title": "Avengers: Infinity War",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 1084,
+  "year": "2018",
+  "side": false
+ },
+ {
+  "n": 40,
+  "title": "Avengers: Endgame",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 5927,
+  "year": "2019",
+  "side": false
+ },
+ {
+  "n": 45,
+  "title": "Shang-Chi and the Legend of the Ten Rings",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 94419,
+  "year": "2021",
+  "side": false
+ },
+ {
+  "n": 46,
+  "title": "Spider-Man: Far From Home",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 6493,
+  "year": "2019",
+  "side": false
+ },
+ {
+  "n": 47,
+  "title": "Eternals",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 112775,
+  "year": "2021",
+  "side": false
+ },
+ {
+  "n": 48,
+  "title": "Spider-Man: No Way Home",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 116724,
+  "year": "2021",
+  "side": false
+ },
+ {
+  "n": 50,
+  "title": "Doctor Strange in the Multiverse of Madness",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 199102,
+  "year": "2022",
+  "side": false
+ },
+ {
+  "n": 52,
+  "title": "Black Panther: Wakanda Forever",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 277470,
+  "year": "2022",
+  "side": false
+ },
+ {
+  "n": 56,
+  "title": "Thor: Love and Thunder",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 253527,
+  "year": "2022",
+  "side": false
+ },
+ {
+  "n": 57,
+  "title": "Werewolf by Night",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 270902,
+  "year": "2022",
+  "side": false
+ },
+ {
+  "n": 58,
+  "title": "The Guardians of the Galaxy Holiday Special",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 279558,
+  "year": "2022",
+  "side": false
+ },
+ {
+  "n": 59,
+  "title": "Ant-Man and the Wasp: Quantumania",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 321916,
+  "year": "2023",
+  "side": false
+ },
+ {
+  "n": 60,
+  "title": "Guardians of the Galaxy Vol. 3",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 332822,
+  "year": "2023",
+  "side": false
+ },
+ {
+  "n": 62,
+  "title": "The Marvels",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 382534,
+  "year": "2023",
+  "side": false
+ },
+ {
+  "n": 64,
+  "title": "Deadpool & Wolverine",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 405368,
+  "year": "2024",
+  "side": false
+ },
+ {
+  "n": 65,
+  "title": "Captain America: Brave New World",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 424501,
+  "year": "2025",
+  "side": false
+ },
+ {
+  "n": 68,
+  "title": "Thunderbolts*",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 430857,
+  "year": "2025",
+  "side": false
+ },
+ {
+  "n": 71,
+  "title": "The Punisher: One Last Kill",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 466906,
+  "year": "2026",
+  "side": false
+ },
+ {
+  "n": 73,
+  "title": "Avengers: Doomsday",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 488385,
+  "year": "2026",
+  "side": false
+ },
+ {
+  "n": 86,
+  "title": "The Fantastic Four: First Steps",
+  "kind": "movie",
+  "season": 0,
+  "zpid": 437400,
+  "year": "2025",
+  "side": false
+ },
+ {
+  "n": 2,
+  "title": "Agent Carter",
+  "kind": "series",
+  "season": 1,
+  "zpid": 48949,
+  "year": "2015",
+  "side": false
+ },
+ {
+  "n": 3,
+  "title": "Agent Carter",
+  "kind": "series",
+  "season": 2,
+  "zpid": 48949,
+  "year": "2015",
+  "side": false
+ },
+ {
+  "n": 11,
+  "title": "Agents of S.H.I.E.L.D.",
+  "kind": "series",
+  "season": 1,
+  "zpid": 9706,
+  "year": "2013",
+  "side": false
+ },
+ {
+  "n": 14,
+  "title": "Agents of S.H.I.E.L.D.",
+  "kind": "series",
+  "season": 2,
+  "zpid": 9706,
+  "year": "2013",
+  "side": false
+ },
+ {
+  "n": 17,
+  "title": "Daredevil",
+  "kind": "series",
+  "season": 1,
+  "zpid": 6250,
+  "year": "2015",
+  "side": false
+ },
+ {
+  "n": 18,
+  "title": "Jessica Jones",
+  "kind": "series",
+  "season": 1,
+  "zpid": 44677,
+  "year": "2015",
+  "side": false
+ },
+ {
+  "n": 21,
+  "title": "Daredevil",
+  "kind": "series",
+  "season": 2,
+  "zpid": 6250,
+  "year": "2015",
+  "side": false
+ },
+ {
+  "n": 22,
+  "title": "Luke Cage",
+  "kind": "series",
+  "season": 1,
+  "zpid": 36850,
+  "year": "2016",
+  "side": false
+ },
+ {
+  "n": 23,
+  "title": "Iron Fist",
+  "kind": "series",
+  "season": 1,
+  "zpid": 37000,
+  "year": "2017",
+  "side": false
+ },
+ {
+  "n": 24,
+  "title": "The Defenders",
+  "kind": "series",
+  "season": 1,
+  "zpid": 48866,
+  "year": "2017",
+  "side": false
+ },
+ {
+  "n": 30,
+  "title": "The Punisher",
+  "kind": "series",
+  "season": 1,
+  "zpid": 6180,
+  "year": "2017",
+  "side": false
+ },
+ {
+  "n": 31,
+  "title": "Jessica Jones",
+  "kind": "series",
+  "season": 2,
+  "zpid": 44677,
+  "year": "2015",
+  "side": false
+ },
+ {
+  "n": 32,
+  "title": "Luke Cage",
+  "kind": "series",
+  "season": 2,
+  "zpid": 36850,
+  "year": "2016",
+  "side": false
+ },
+ {
+  "n": 33,
+  "title": "Iron Fist",
+  "kind": "series",
+  "season": 2,
+  "zpid": 37000,
+  "year": "2017",
+  "side": false
+ },
+ {
+  "n": 34,
+  "title": "Daredevil",
+  "kind": "series",
+  "season": 3,
+  "zpid": 6250,
+  "year": "2015",
+  "side": false
+ },
+ {
+  "n": 35,
+  "title": "The Punisher",
+  "kind": "series",
+  "season": 2,
+  "zpid": 6180,
+  "year": "2017",
+  "side": false
+ },
+ {
+  "n": 36,
+  "title": "Jessica Jones",
+  "kind": "series",
+  "season": 3,
+  "zpid": 44677,
+  "year": "2015",
+  "side": false
+ },
+ {
+  "n": 41,
+  "title": "Loki",
+  "kind": "series",
+  "season": 1,
+  "zpid": 58693,
+  "year": "2021",
+  "side": false
+ },
+ {
+  "n": 42,
+  "title": "Loki",
+  "kind": "series",
+  "season": 2,
+  "zpid": 58693,
+  "year": "2021",
+  "side": false
+ },
+ {
+  "n": 43,
+  "title": "WandaVision",
+  "kind": "series",
+  "season": 1,
+  "zpid": 55423,
+  "year": "2021",
+  "side": false
+ },
+ {
+  "n": 44,
+  "title": "The Falcon and the Winter Soldier",
+  "kind": "series",
+  "season": 1,
+  "zpid": 55544,
+  "year": "2021",
+  "side": false
+ },
+ {
+  "n": 49,
+  "title": "Hawkeye",
+  "kind": "series",
+  "season": 1,
+  "zpid": 98388,
+  "year": "2021",
+  "side": false
+ },
+ {
+  "n": 51,
+  "title": "Moon Knight",
+  "kind": "series",
+  "season": 1,
+  "zpid": 119419,
+  "year": "2022",
+  "side": false
+ },
+ {
+  "n": 53,
+  "title": "Echo",
+  "kind": "series",
+  "season": 1,
+  "zpid": 385105,
+  "year": "2023",
+  "side": false
+ },
+ {
+  "n": 54,
+  "title": "She-Hulk: Attorney at Law",
+  "kind": "series",
+  "season": 1,
+  "zpid": 234205,
+  "year": "2022",
+  "side": false
+ },
+ {
+  "n": 55,
+  "title": "Ms. Marvel",
+  "kind": "series",
+  "season": 1,
+  "zpid": 201763,
+  "year": "2022",
+  "side": false
+ },
+ {
+  "n": 61,
+  "title": "Secret Invasion",
+  "kind": "series",
+  "season": 1,
+  "zpid": 366656,
+  "year": "2023",
+  "side": false
+ },
+ {
+  "n": 63,
+  "title": "Agatha All Along",
+  "kind": "series",
+  "season": 1,
+  "zpid": 410049,
+  "year": "2024",
+  "side": false
+ },
+ {
+  "n": 66,
+  "title": "Daredevil: Born Again",
+  "kind": "series",
+  "season": 1,
+  "zpid": 425703,
+  "year": "2025",
+  "side": false
+ },
+ {
+  "n": 67,
+  "title": "Ironheart",
+  "kind": "series",
+  "season": 1,
+  "zpid": 434984,
+  "year": "2025",
+  "side": false
+ },
+ {
+  "n": 69,
+  "title": "Wonder Man",
+  "kind": "series",
+  "season": 1,
+  "zpid": 456464,
+  "year": "2026",
+  "side": false
+ },
+ {
+  "n": 70,
+  "title": "Daredevil: Born Again",
+  "kind": "series",
+  "season": 2,
+  "zpid": 425703,
+  "year": "2025",
+  "side": false
+ },
+ {
+  "n": 72,
+  "title": "VisionQuest",
+  "kind": "series",
+  "season": 1,
+  "zpid": 483638,
+  "year": "2026",
+  "side": false
+ },
+ {
+  "n": 74,
+  "title": "Agents of S.H.I.E.L.D.",
+  "kind": "series",
+  "season": 3,
+  "zpid": 9706,
+  "year": "2013",
+  "side": true
+ },
+ {
+  "n": 75,
+  "title": "Agents of S.H.I.E.L.D.",
+  "kind": "series",
+  "season": 4,
+  "zpid": 9706,
+  "year": "2013",
+  "side": true
+ },
+ {
+  "n": 76,
+  "title": "Agents of S.H.I.E.L.D.",
+  "kind": "series",
+  "season": 5,
+  "zpid": 9706,
+  "year": "2013",
+  "side": true
+ },
+ {
+  "n": 77,
+  "title": "Agents of S.H.I.E.L.D.",
+  "kind": "series",
+  "season": 6,
+  "zpid": 9706,
+  "year": "2013",
+  "side": true
+ },
+ {
+  "n": 78,
+  "title": "Agents of S.H.I.E.L.D.",
+  "kind": "series",
+  "season": 7,
+  "zpid": 9706,
+  "year": "2013",
+  "side": true
+ },
+ {
+  "n": 79,
+  "title": "Inhumans",
+  "kind": "series",
+  "season": 1,
+  "zpid": 48789,
+  "year": "2017",
+  "side": true
+ },
+ {
+  "n": 80,
+  "title": "Cloak & Dagger",
+  "kind": "series",
+  "season": 1,
+  "zpid": 8489,
+  "year": "2018",
+  "side": true
+ },
+ {
+  "n": 81,
+  "title": "Cloak & Dagger",
+  "kind": "series",
+  "season": 2,
+  "zpid": 8489,
+  "year": "2018",
+  "side": true
+ },
+ {
+  "n": 82,
+  "title": "Runaways",
+  "kind": "series",
+  "season": 1,
+  "zpid": 34923,
+  "year": "2017",
+  "side": true
+ },
+ {
+  "n": 83,
+  "title": "Runaways",
+  "kind": "series",
+  "season": 2,
+  "zpid": 34923,
+  "year": "2017",
+  "side": true
+ },
+ {
+  "n": 84,
+  "title": "Runaways",
+  "kind": "series",
+  "season": 3,
+  "zpid": 34923,
+  "year": "2017",
+  "side": true
+ },
+ {
+  "n": 85,
+  "title": "Helstrom",
+  "kind": "series",
+  "season": 1,
+  "zpid": 52262,
+  "year": "2020",
+  "side": true
+ }
+]
