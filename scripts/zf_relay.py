@@ -39,6 +39,11 @@ PORT = int(os.environ.get("ZF_PORT", "8095"))
 CONNS = int(os.environ.get("ZF_CONNS", "32"))
 MAX_BYTES = int(os.environ.get("ZF_MAX_MB", "1990")) * 1024 * 1024
 TG_LIMIT = 2000 * 1024 * 1024
+# اکانت کاربری (پریمیوم) برای فایل‌های بالای ۲ گیگ - Bot API بیشتر از ۲۰۰۰ مگ آپلود نمی‌کنه
+TG_API_ID = int(os.environ.get("TG_API_ID", "0") or 0)
+TG_API_HASH = os.environ.get("TG_API_HASH", "")
+TG_SESSION = os.environ.get("TG_SESSION", "/var/lib/zf_relay_user/uploader")
+TG_LOGIN_KEY = os.environ.get("TG_LOGIN_KEY", "")
 ALLOWED_HOSTS = tuple(h.strip() for h in os.environ.get("ZF_HOSTS", "indllserver.info").split(",") if h.strip())
 
 queue: asyncio.Queue = asyncio.Queue()
@@ -189,6 +194,106 @@ async def _upload(path: Path, b: dict) -> dict:
             "duration": media.get("duration") or meta.get("duration") or 0, "size": media.get("file_size") or path.stat().st_size}
 
 
+# ---------- اکانت کاربری (Telethon) برای فایل‌های بزرگ ----------
+_uc = {"client": None, "phone": None, "hash": None}
+
+
+async def _user_client(connect_only: bool = False):
+    if not (TG_API_ID and TG_API_HASH):
+        return None
+    from telethon import TelegramClient
+    c = _uc["client"]
+    if c is None:
+        Path(TG_SESSION).parent.mkdir(parents=True, exist_ok=True)
+        c = TelegramClient(TG_SESSION, TG_API_ID, TG_API_HASH, device_model="NightNote uploader", system_version="Linux")
+        _uc["client"] = c
+    if not c.is_connected():
+        await c.connect()
+    if connect_only:
+        return c
+    return c if await c.is_user_authorized() else None
+
+
+_LOGIN_HTML = """<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ورود آپلودر</title><style>body{font-family:system-ui,Tahoma;background:#111;color:#eee;max-width:420px;margin:40px auto;padding:0 16px}
+input,button{width:100%;padding:12px;margin:6px 0;border-radius:10px;border:1px solid #444;background:#1c1c1c;color:#fff;font-size:16px;box-sizing:border-box}
+button{background:#2b7cff;border:0;font-weight:bold}.m{padding:10px;border-radius:10px;background:#1e2a1e;margin:10px 0}</style>
+<h3>ورود اکانت تلگرام برای آپلود فایل‌های بالای ۲ گیگ</h3><div class="m">{msg}</div>
+<form method="post"><input type="hidden" name="step" value="{step}">{fields}<button>ادامه</button></form></html>"""
+
+
+def _login_page(step: str, msg: str) -> web.Response:
+    fields = {
+        "phone": '<input name="v" placeholder="شماره با کد کشور، مثل +98912..." inputmode="tel" autocomplete="tel">',
+        "code": '<input name="v" placeholder="کدی که تلگرام فرستاد" inputmode="numeric" autocomplete="one-time-code">',
+        "pass": '<input name="v" type="password" placeholder="رمز دومرحله‌ای تلگرام">',
+        "done": "",
+    }[step]
+    return web.Response(text=_LOGIN_HTML.replace("{msg}", msg).replace("{step}", step).replace("{fields}", fields),
+                        content_type="text/html")
+
+
+async def handle_tglogin(req: web.Request) -> web.Response:
+    if not TG_LOGIN_KEY or not hmac.compare_digest(req.query.get("k", ""), TG_LOGIN_KEY):
+        return web.Response(status=404)
+    c = await _user_client(connect_only=True)
+    if c is None:
+        return _login_page("done", "TG_API_ID / TG_API_HASH تنظیم نشده.")
+    if req.method == "GET":
+        if await c.is_user_authorized():
+            me = await c.get_me()
+            return _login_page("done", f"✅ وارد شده: {me.first_name or ''} (پریمیوم: {'بله' if getattr(me, 'premium', False) else 'نه'})")
+        return _login_page("phone", "شماره‌ی تلگرامت رو بزن؛ کد ورود تو خود اپ تلگرام میاد.")
+    f = await req.post()
+    step, v = f.get("step", ""), str(f.get("v", "")).strip()
+    from telethon.errors import SessionPasswordNeededError
+    try:
+        if step == "phone":
+            sent = await c.send_code_request(v)
+            _uc.update(phone=v, hash=sent.phone_code_hash)
+            return _login_page("code", "کد رو از پیام «Telegram» تو اپ بردار و این‌جا بزن (به هیچ‌کس نفرستش).")
+        if step == "code":
+            try:
+                await c.sign_in(_uc["phone"], v.replace(" ", ""), phone_code_hash=_uc["hash"])
+            except SessionPasswordNeededError:
+                return _login_page("pass", "اکانت رمز دومرحله‌ای داره؛ رمزش رو بزن.")
+        if step == "pass":
+            await c.sign_in(password=v)
+        me = await c.get_me()
+        await c.get_dialogs(limit=200)
+        log.info("uploader account signed in (premium=%s)", getattr(me, "premium", False))
+        return _login_page("done", f"✅ وارد شد: {me.first_name or ''} (پریمیوم: {'بله' if getattr(me, 'premium', False) else 'نه'}). می‌تونی این صفحه رو ببندی.")
+    except Exception as e:  # noqa: BLE001
+        log.warning("tglogin %s failed: %s", step, type(e).__name__)
+        return _login_page("phone" if step == "phone" else ("pass" if step == "pass" else "code"), f"⚠️ نشد: {type(e).__name__}. دوباره بزن.")
+
+
+async def _upload_user(path: Path, b: dict) -> dict:
+    """آپلود با اکانت کاربری (تا ۴ گیگ با پریمیوم) به همون کانال Vault."""
+    c = await _user_client()
+    if c is None:
+        raise RuntimeError("file over 2000 MB and no uploader account signed in")
+    from telethon.tl.types import DocumentAttributeVideo, DocumentAttributeFilename
+    chat = int(b["chat_id"])
+    try:
+        ent = await c.get_entity(chat)
+    except Exception:  # noqa: BLE001
+        await c.get_dialogs(limit=300)
+        ent = await c.get_entity(chat)
+    meta = await _probe(path) if path.suffix.lower() in (".mp4", ".m4v", ".mov", ".mkv", ".avi", ".webm") else {}
+    is_mp4 = path.suffix.lower() in (".mp4", ".m4v", ".mov")
+    name = b.get("file_name") or path.name
+    attrs = [DocumentAttributeFilename(name)]
+    if is_mp4:
+        attrs.append(DocumentAttributeVideo(duration=meta.get("duration") or 0, w=meta.get("width") or 0,
+                                            h=meta.get("height") or 0, supports_streaming=True))
+    m = await c.send_file(ent, str(path), caption=str(b.get("caption") or "")[:1024], parse_mode="html",
+                          attributes=attrs, thumb=str(meta["thumb"]) if meta.get("thumb") else None,
+                          force_document=not is_mp4, part_size_kb=512)
+    return {"message_id": m.id, "file_id": None, "file_unique_id": None,
+            "duration": meta.get("duration") or 0, "size": path.stat().st_size, "via": "user"}
+
+
 async def worker() -> None:
     DIR.mkdir(parents=True, exist_ok=True)
     while True:
@@ -216,7 +321,7 @@ async def worker() -> None:
             dt = max(1.0, time.monotonic() - t0)
             speed["bps"] = 0.6 * speed["bps"] + 0.4 * (res.size / dt)
             j["state"] = "up"
-            up = await _upload(res.path, b)
+            up = await (_upload_user(res.path, b) if res.size > TG_LIMIT else _upload(res.path, b))
             payload.update(ok=True, **up, title=b.get("title") or title_from_url(j["url"]), dl_seconds=int(dt))
             j["state"] = "done"
         except Exception as e:  # noqa: BLE001
@@ -238,6 +343,8 @@ async def main() -> None:
         raise SystemExit("ZF_SECRET and BOT_TOKEN required")
     app = web.Application(client_max_size=1 << 20)
     app.router.add_post("/zf/job", handle_job)
+    app.router.add_get("/zf/tglogin", handle_tglogin)
+    app.router.add_post("/zf/tglogin", handle_tglogin)
     app.router.add_get("/zf/status", handle_status)
     runner = web.AppRunner(app)
     await runner.setup()
