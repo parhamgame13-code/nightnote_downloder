@@ -1893,6 +1893,12 @@ def download_file(self, job_id: int, quality: str = "best"):
                 max_size_mb = await BotConfigCRUD.get_int(
                     session, "max_file_size_mb", settings.MAX_FILE_SIZE_MB
                 )
+                # سقف تلگرام (۲ گیگ) فقط برای آپلود تو تلگرامه. وقتی کاربر لینک
+                # مستقیم خواسته، دانلود تا جای خالی دیسک ادامه پیدا می‌کنه و اگه
+                # فایل از سقف تلگرام بزرگ‌تر شد فقط لینک مستقیم می‌گیره.
+                tg_cap_mb = max_size_mb
+                if getattr(job, "want_direct_link", False) and settings.DIRECT_LINK_ENABLED and not is_adult_url(job.url):
+                    max_size_mb = max(max_size_mb, int(getattr(settings, "DIRECT_LINK_MAX_MB", 0) or 50000))
                 if is_adult_url(job.url):
                     # ۱۸+: پوشه‌ی کار اگه جا بشه روی RAM (tmpfs)، وگرنه دیسک؛
                     # در هر دو حالت بلافاصله بعد از ارسال/شکست پاک می‌شه
@@ -3756,6 +3762,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                 # همین‌جا (قبل از شروع آپلود تلگرام که ممکنه طولانی بشه) لینکش رو
                 # می‌سازیم و جدا می‌فرستیم - این‌جوری برای فایل‌های حجیم، کاربر مجبور
                 # نیست منتظر تموم‌شدن آپلود تلگرام بمونه تا لینک مستقیمش رو بگیره.
+                link_result = None
                 if getattr(job, "want_direct_link", False) and not await _job_is_cancelled(job_id):
                     from utils.direct_links import create_direct_link
 
@@ -3788,6 +3795,34 @@ def download_file(self, job_id: int, quality: str = "best"):
                             )
                         except Exception as e:
                             logger.warning(f"ارسال پیام خطای لینک مستقیم برای job {job_id} ناموفق بود: {e}")
+
+                # فایل بزرگ‌تر از سقف تلگرام: فقط لینک مستقیم (که بالا ساخته شد)
+                if file_size_mb > tg_cap_mb:
+                    _link_ok = bool(getattr(job, "want_direct_link", False)) and bool(link_result)
+                    await DownloadJobCRUD.update_status(
+                        session, job_id, DownloadStatus.DONE if _link_ok else DownloadStatus.FAILED,
+                        **({} if _link_ok else {"error_msg": f"فایل بیش از حد بزرگ است ({file_size_mb:.2f} MB)"}),
+                    )
+                    await DownloadStatsCRUD.increment_today(session, successful=_link_ok, size_mb=file_size_mb, site=job.detected_site)
+                    if _link_ok:
+                        try:
+                            await bot.send_message(
+                                job.chat_id,
+                                f"📦 حجم فایل <b>{file_size_mb / 1024:.2f} گیگ</b>ـه و تلگرام بیشتر از "
+                                f"<b>{tg_cap_mb / 1024:.0f} گیگ</b> قبول نمی‌کنه؛ برای همین فقط لینک مستقیمش رو فرستادم ☝️",
+                                parse_mode="HTML", reply_to_message_id=job.message_id or None,
+                            )
+                        except Exception as e:
+                            logger.warning(f"پیام فایل بزرگ برای job {job_id} ناموفق: {e}")
+                    else:
+                        await _notify_failure(
+                            job.chat_id, job_id,
+                            f"📦 حجم فایل <b>{file_size_mb:.1f} مگابایت</b> از سقف تلگرام بیشتره و لینک مستقیم ساخته نشد.",
+                            message_id=job.message_id,
+                        )
+                    await _delete_status_message(job)
+                    _remove_job_dir(job_id)
+                    return None
 
                 # ارسال به صف آپلود — آخرین چک لغو قبل از dispatch (تسک
                 # ارسال خودش هم قبل از فرستادن دوباره چک می‌کنه)

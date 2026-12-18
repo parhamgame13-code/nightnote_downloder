@@ -3563,12 +3563,57 @@ async def _size_gate(job_id: int, code: str):
         f"📦 کیفیت <b>{_label}</b> حدود <b>{_se.human_mb(_est)}</b> می‌شه که از {_limit_txt} "
         f"بیشتره، برای همین دانلودش شروع نشد.\n\n"
     )
-    _txt += (
-        "🎚 این کیفیت‌ها زیر سقف‌ان، یکی رو انتخاب کن:" if _fit
-        else "هیچ کیفیت ویدیویی‌ای از این لینک زیر سقف نیست."
-    )
+    _big_ok = bool(settings.DIRECT_LINK_ENABLED) and _eff_mb >= _cap_mb
+    if _big_ok:
+        _txt = (
+            f"📦 کیفیت <b>{_label}</b> حدود <b>{_se.human_mb(_est)}</b> می‌شه و تلگرام بیشتر از "
+            f"<b>{_cap_mb} مگ</b> قبول نمی‌کنه.\n\n🔗 می‌تونم دانلودش کنم و <b>لینک مستقیم</b> بدم (بدون سقف حجم)، "
+            f"یا یه کیفیت کوچیک‌تر رو تو تلگرام بفرستم:"
+        )
+    else:
+        _txt += (
+            "🎚 این کیفیت‌ها زیر سقف‌ان، یکی رو انتخاب کن:" if _fit
+            else "هیچ کیفیت ویدیویی‌ای از این لینک زیر سقف نیست."
+        )
     logger.info(f"job {job_id}: کیفیت {code} (~{(_est or 0) >> 20}MB) > سقف مؤثر {_eff_mb}MB (تنظیم {_cap_mb}MB)، شروع نشد")
-    return _txt, _too_big_keyboard(job_id, _fit, _eff_mb * 1024 * 1024)
+    _kb = _too_big_keyboard(job_id, _fit, _eff_mb * 1024 * 1024)
+    if _big_ok:
+        _kb.inline_keyboard.insert(0, [InlineKeyboardButton(
+            text=f"🔗 لینک مستقیم {_label} (بدون سقف)", callback_data=f"bigdl:{job_id}:{code}", style="success",
+        )])
+    return _txt, _kb
+
+
+@dp.callback_query(F.data.startswith("bigdl:"))
+async def big_direct_link_callback(callback: CallbackQuery):
+    """کیفیتی که از سقف تلگرام بزرگ‌تره: بدون گیت حجم دانلود کن و فقط لینک مستقیم بده."""
+    from db.session import async_session_maker
+    from db.crud import DownloadJobCRUD
+
+    _, job_id_str, code = callback.data.split(":", 2)
+    job_id = int(job_id_str)
+    async with async_session_maker() as session:
+        job = await DownloadJobCRUD.get_by_id(session, job_id)
+        if not job:
+            await callback.answer("این درخواست پیدا نشد.", show_alert=True)
+            return
+        if not await _assert_job_owner(session, job, callback):
+            return
+    if not await _assert_callback_can_download(callback, job):
+        return
+    async with async_session_maker() as session:
+        new_file_type = FileType.AUDIO if code in ("audio", "mp3v") else FileType.VIDEO
+        claimed = await DownloadJobCRUD.claim_for_processing(
+            session, job_id,
+            from_statuses=(DownloadStatus.PENDING,),
+            to_status=DownloadStatus.DETECTING,
+            file_type=new_file_type, selected_quality=code,
+        )
+    if not claimed:
+        await callback.answer("این درخواست قبلاً پردازش شده.", show_alert=True)
+        return
+    await callback.answer("🔗 لینک مستقیم")
+    await _start_download_job(callback.message.chat.id, callback.message.message_id, job_id, code, want_direct_link=True)
 
 
 @dp.callback_query(F.data.startswith("quality:"))
