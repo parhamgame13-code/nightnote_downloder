@@ -38,6 +38,7 @@ DIR = Path(os.environ.get("ZF_DIR", "/var/lib/zf_relay"))
 PORT = int(os.environ.get("ZF_PORT", "8095"))
 CONNS = int(os.environ.get("ZF_CONNS", "32"))
 MAX_BYTES = int(os.environ.get("ZF_MAX_MB", "1990")) * 1024 * 1024
+TG_LIMIT = 2000 * 1024 * 1024
 ALLOWED_HOSTS = tuple(h.strip() for h in os.environ.get("ZF_HOSTS", "indllserver.info").split(",") if h.strip())
 
 queue: asyncio.Queue = asyncio.Queue()
@@ -91,6 +92,9 @@ async def handle_job(req: web.Request) -> web.Response:
     size = await _head_size(url)
     if size and size > MAX_BYTES:
         return web.json_response({"ok": False, "error": "too_large", "size": size})
+    if size and size > TG_LIMIT:
+        # سقف خود تلگرام (Bot API لوکال ۲۰۰۰ مگ) - دانلودش فقط وقت تلف کردنه
+        return web.json_response({"ok": False, "error": "tg_limit", "size": size})
     jid = str(b.get("job") or uuid.uuid4().hex[:12])
     jobs[jid] = {"id": jid, "url": url, "size": size, "state": "queued", "t": time.time(), "b": b}
     order.append(jid)
