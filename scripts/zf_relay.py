@@ -396,10 +396,20 @@ async def worker() -> None:
                     j["size"] = total
 
             t0 = time.monotonic()
-            async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=20), follow_redirects=False,
-                                         headers={"User-Agent": "Mozilla/5.0"}) as c:
-                res = await fetch_to_file(c, j["url"], tmp, name_hint=b.get("file_name"), connections=CONNS,
-                                          progress=prog, max_bytes=MAX_BYTES)
+            res = None
+            for conns in (CONNS, max(2, CONNS // 4)):
+                try:
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=20), follow_redirects=False,
+                                                 headers={"User-Agent": "Mozilla/5.0"}) as c:
+                        res = await fetch_to_file(c, j["url"], tmp, name_hint=b.get("file_name"), connections=conns,
+                                                  progress=prog, max_bytes=MAX_BYTES)
+                    break
+                except Exception as e:  # noqa: BLE001
+                    if conns != CONNS or "IncompleteDownload" not in type(e).__name__:
+                        raise
+                    log.warning("job %s: %s with %d connections, retrying with fewer", jid, type(e).__name__, conns)
+                    shutil.rmtree(tmp, ignore_errors=True)
+                    tmp.mkdir(parents=True, exist_ok=True)
             dt = max(1.0, time.monotonic() - t0)
             speed["bps"] = 0.6 * speed["bps"] + 0.4 * (res.size / dt)
             j["state"] = "up"
