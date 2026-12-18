@@ -399,7 +399,7 @@ async def worker() -> None:
             res = None
             for conns in (CONNS, max(2, CONNS // 4)):
                 try:
-                    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=20), follow_redirects=False,
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=45), follow_redirects=False,
                                                  headers={"User-Agent": "Mozilla/5.0"}) as c:
                         res = await fetch_to_file(c, j["url"], tmp, name_hint=b.get("file_name"), connections=conns,
                                                   progress=prog, max_bytes=MAX_BYTES)
