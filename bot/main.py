@@ -808,7 +808,8 @@ def _cached_caption_header_and_body(cached) -> tuple[str, str]:
     عیناً تو هدر بولد <b>...</b> می‌رفت. حالا هدر رو کوتاه می‌کنیم و مطمئن
     می‌شیم متن کامل جایی تو بدنه گم نشه (همون منطقی که worker/tasks.py برای
     ارسال معمولی/غیرکش‌شده داره)."""
-    raw_title = (cached.title or "بدون عنوان").strip()
+    from utils.filename import title_from_url
+    raw_title = (cached.title or title_from_url(getattr(cached, "url", "")) or "بدون عنوان").strip()
     if len(raw_title) > _CAPTION_TITLE_MAX_CHARS:
         short_title = raw_title[:_CAPTION_TITLE_MAX_CHARS].rstrip() + "…"
     else:

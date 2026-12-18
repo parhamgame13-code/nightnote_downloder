@@ -82,3 +82,17 @@ def test_upload_name_length_capped_and_empty():
     assert len(safe_upload_filename("x" * 500)) == 150
     assert safe_upload_filename("") == ""
     assert safe_upload_filename(None) == ""
+
+
+def test_title_from_url_series_episode():
+    from utils.filename import title_from_url
+    u = "https://dl4.indllserver.info/Series/Lucifer/S02/Lucifer.S02E01.1080p.10bit.BluRay.AAC5.1.HEVC.Vyndros.mkv?md5=x&u=1&expires=2"
+    assert title_from_url(u) == "Lucifer S02E01 • 1080p"
+
+
+def test_title_from_url_movie_and_junk():
+    from utils.filename import title_from_url
+    assert title_from_url("https://h/Movies/2010/1/Inception.2010/Inception.2010.720p.ZarFilm.HardSub.mp4") == "Inception 2010 • 720p"
+    assert title_from_url("https://h/What.a.Boss.Wants.S01E01.1080p.WEB-DL.Farsi.Sub.Film2Media.mkv?v=1") == "What a Boss Wants S01E01 • 1080p"
+    assert title_from_url("https://example.com/watch?v=abc") == ""
+    assert title_from_url("") == ""

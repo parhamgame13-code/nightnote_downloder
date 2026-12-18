@@ -220,3 +220,41 @@ def apply_custom_name(custom: str, real_ext: str) -> str:
     if not real_ext or custom.lower().endswith(real_ext.lower()):
         return custom
     return f"{custom}{real_ext}"
+
+_MEDIA_EXT_RE = re.compile(r"\.(mkv|mp4|avi|mov|webm|m4v|ts|mka|mp3|m4a|flac|wav|zip|rar|7z|pdf|apk)$", re.I)
+_SE_RE = re.compile(r"\bS(\d{1,2})[ ._-]?E(\d{1,3})\b", re.I)
+_QUAL_RE = re.compile(r"\b(2160p|1440p|1080p|720p|576p|480p|360p|4K)\b", re.I)
+_JUNK_RE = re.compile(r"\b(10bit|8bit|x264|x265|h264|h265|hevc|avc|aac\d?(\.\d)?|ac3|dts|ddp?\d?(\.\d)?|bluray|blu-ray|web-?dl|webrip|hdrip|brrip|dvdrip|hdtv|hardsub|softsub|dubbed|farsi|sub|persian|zarfilm|film2media|yify|rarbg|psa|pahe|6ch|2ch|remux|proper|repack|extended|uncut)\b", re.I)
+
+
+def title_from_url(url: Optional[str]) -> str:
+    """
+    برای لینک مستقیمی که عنوان نداره (مثل
+    .../Lucifer.S02E01.1080p.10bit.BluRay.AAC5.1.HEVC.Vyndros.mkv?md5=...)
+    یه عنوان خوانا می‌سازه: «Lucifer S02E01 • 1080p». اگه چیز درستی درنیاد "" برمی‌گردونه.
+    """
+    from urllib.parse import urlsplit, unquote
+
+    try:
+        path = urlsplit(url or "").path
+    except ValueError:
+        return ""
+    base = unquote(path.rsplit("/", 1)[-1]).strip()
+    if not base or not _MEDIA_EXT_RE.search(base):
+        return ""
+    stem = _MEDIA_EXT_RE.sub("", base)
+    qual = _QUAL_RE.search(stem)
+    se = _SE_RE.search(stem)
+    cut = min([m.start() for m in (qual, se) if m] or [len(stem)])
+    name = re.sub(r"[._]+", " ", stem[:cut])
+    name = re.sub(r"\b(19|20)\d{2}\b\s*$", lambda m: m.group(0), name)
+    name = _JUNK_RE.sub(" ", name)
+    name = re.sub(r"\s+", " ", name).strip(" -–")
+    if not name:
+        return ""
+    parts = [name]
+    if se:
+        parts[0] += f" S{int(se.group(1)):02d}E{int(se.group(2)):02d}"
+    if qual:
+        parts.append(qual.group(1).lower().replace("4k", "4K"))
+    return " • ".join(parts)

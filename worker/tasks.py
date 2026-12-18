@@ -189,9 +189,10 @@ def _build_caption_header_and_body(job) -> tuple[str, str]:
     «مشکل کپشن» که تو تیک‌تاک و پینترست دیده می‌شد. حالا هدر رو کوتاه
     می‌کنیم و مطمئن می‌شیم متنِ کامل (چه از description بیاد چه خودِ title
     طولانی باشه) جایی تو بدنه از دست نره."""
-    from utils.filename import decode_name
+    from utils.filename import decode_name, title_from_url
     # عنوان/اسمِ URL-encode شده (%D8%B3...) هیچ‌وقت خام تو کپشن نمی‌ره
-    raw_title = (decode_name(job.title) or "بدون عنوان").strip()
+    # لینک مستقیمِ بی‌عنوان (مثلاً قسمت سریال) → عنوان از اسم فایلِ لینک
+    raw_title = (decode_name(job.title) or title_from_url(getattr(job, "url", "")) or "بدون عنوان").strip()
     if len(raw_title) > _CAPTION_TITLE_MAX_CHARS:
         short_title = raw_title[:_CAPTION_TITLE_MAX_CHARS].rstrip() + "…"
     else:
