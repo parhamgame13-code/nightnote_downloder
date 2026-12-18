@@ -48,6 +48,9 @@ if not TG_API_HASH and _HASH_FILE.exists():
     TG_API_HASH = _HASH_FILE.read_text().strip()
 TG_SESSION = os.environ.get("TG_SESSION", "/var/lib/zf_relay_user/uploader")
 TG_LOGIN_KEY = os.environ.get("TG_LOGIN_KEY", "")
+# رله‌ی ایران (رانفلر): لینک‌های زرفیلم از IP ایران خیلی سریع‌ترن (تست: 0.7 → 12.6 MB/s)
+IR_RELAY = os.environ.get("ZF_IR_RELAY", "").rstrip("/")
+IR_KEY = os.environ.get("ZF_IR_KEY", "")
 ALLOWED_HOSTS = tuple(h.strip() for h in os.environ.get("ZF_HOSTS", "indllserver.info").split(",") if h.strip())
 
 queue: asyncio.Queue = asyncio.Queue()
@@ -64,6 +67,19 @@ def _host_ok(url: str) -> bool:
     from urllib.parse import urlsplit
     h = (urlsplit(url).hostname or "").lower()
     return any(h == a or h.endswith("." + a) for a in ALLOWED_HOSTS)
+
+
+def _via_ir(url: str) -> tuple[str, dict]:
+    """اگه رله‌ی ایران تنظیم شده، آدرس رله + هدر کلید؛ وگرنه همون لینک."""
+    from urllib.parse import quote
+    if IR_RELAY and IR_KEY:
+        return f"{IR_RELAY}/f?u={quote(url, safe='')}", {"X-Relay-Key": IR_KEY}
+    return url, {}
+
+
+def _name_from(url: str) -> str:
+    from urllib.parse import unquote, urlsplit
+    return unquote(urlsplit(url).path.rsplit("/", 1)[-1]) or "video.mp4"
 
 
 async def _head_size(url: str) -> int:
@@ -397,17 +413,24 @@ async def worker() -> None:
 
             t0 = time.monotonic()
             res = None
-            for conns in (CONNS, max(2, CONNS // 4)):
+            name = b.get("file_name") or _name_from(j["url"])
+            routes = [_via_ir(j["url"]), (j["url"], {})] if IR_RELAY and IR_KEY else [(j["url"], {})]
+            attempts = [(u, h, CONNS) for u, h in routes] + [(j["url"], {}, max(2, CONNS // 4))]
+            for i, (src, extra, conns) in enumerate(attempts):
                 try:
                     async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=45), follow_redirects=False,
-                                                 headers={"User-Agent": "Mozilla/5.0"}) as c:
-                        res = await fetch_to_file(c, j["url"], tmp, name_hint=b.get("file_name"), connections=conns,
+                                                 headers={"User-Agent": "Mozilla/5.0", **extra}) as c:
+                        res = await fetch_to_file(c, src, tmp, name_hint=name, connections=conns,
                                                   progress=prog, max_bytes=MAX_BYTES)
+                    if extra:
+                        log.info("job %s: fetched via Iran relay", jid)
                     break
                 except Exception as e:  # noqa: BLE001
-                    if conns != CONNS or "IncompleteDownload" not in type(e).__name__:
+                    last = i == len(attempts) - 1
+                    if last or (not extra and "IncompleteDownload" not in type(e).__name__):
                         raise
-                    log.warning("job %s: %s with %d connections, retrying with fewer", jid, type(e).__name__, conns)
+                    log.warning("job %s: %s (%s, %d conns), trying next route", jid, type(e).__name__,
+                                "relay" if extra else "direct", conns)
                     shutil.rmtree(tmp, ignore_errors=True)
                     tmp.mkdir(parents=True, exist_ok=True)
             dt = max(1.0, time.monotonic() - t0)
