@@ -8,7 +8,10 @@ done_url برمی‌گرده و Dash AI از Vault برای کاربر کپی م
 فقط روی 127.0.0.1 گوش می‌ده (nginx با /zf/ جلوشه) و هر درخواست باید هدر
 X-ZF-Secret درست داشته باشه. فایل بعد از آپلود فوراً پاک می‌شه.
 env: ZF_SECRET, BOT_TOKEN, LOCAL_BOT_API_URL (پیش‌فرض http://127.0.0.1:8081),
-ZF_DIR (پیش‌فرض /var/lib/zf_relay), ZF_PORT (8095), ZF_CONNS (32), ZF_MAX_MB (1990)
+ZF_DIR (پیش‌فرض /var/lib/zf_relay), ZF_PORT (8095), ZF_CONNS (32), ZF_MAX_MB (1990),
+MCU_PARALLEL (2: چند کار پیش‌دانلود هم‌زمان)
+کارها تو ZF_DIR/jobs ذخیره می‌شن: بعد از ری‌استارت، کار نیمه‌تموم از اول و تمیز دوباره اجرا می‌شه
+و اگه آپلود تموم شده بود فقط نتیجه دوباره فرستاده می‌شه (فایل تکراری تو Vault نمی‌ره).
 """
 from __future__ import annotations
 
@@ -51,6 +54,9 @@ TG_LOGIN_KEY = os.environ.get("TG_LOGIN_KEY", "")
 # رله‌ی ایران (رانفلر): لینک‌های زرفیلم از IP ایران خیلی سریع‌ترن (تست: 0.7 → 12.6 MB/s)
 IR_RELAY = os.environ.get("ZF_IR_RELAY", "").rstrip("/")
 IR_KEY = os.environ.get("ZF_IR_KEY", "")
+PF_PARALLEL = max(1, int(os.environ.get("MCU_PARALLEL", "2") or 2))
+DISK_RESERVE = 5 * 1024 ** 3  # پیش‌دانلود جدید فقط اگه جای خالی >= ۲× حجم + ۵ گیگ
+JOBS_DIR = DIR / "jobs"
 ALLOWED_HOSTS = tuple(h.strip() for h in os.environ.get("ZF_HOSTS", "indllserver.info,dleserveri.info,abrtech.top,tizcloud.top").split(",") if h.strip())
 
 queue: asyncio.Queue = asyncio.Queue()
@@ -123,11 +129,60 @@ async def _enqueue(b: dict) -> dict:
         return {"ok": True, "job": jid, "dup": True}
     jobs[jid] = {"id": jid, "url": url, "size": size, "state": "queued", "t": time.time(), "b": b,
                  "pf": bool(b.get("prefetch"))}
+    _persist(jid, {"b": b, "size": size, "t": jobs[jid]["t"]})
     order.append(jid)
     del order[:-200]
     await (pqueue if b.get("prefetch") else queue).put(jid)
     return {"ok": True, "job": jid, "size": size, "eta": _eta(jid),
             "pos": sum(1 for j in order if jobs.get(j, {}).get("state") in ("queued", "dl", "up"))}
+
+
+def _persist(jid: str, rec: dict) -> None:
+    try:
+        JOBS_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = JOBS_DIR / (jid + ".tmp")
+        tmp.write_text(json.dumps(rec, ensure_ascii=False))
+        tmp.replace(JOBS_DIR / (jid + ".json"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("persist %s: %s", jid, e)
+
+
+def _unpersist(jid: str) -> None:
+    (JOBS_DIR / (jid + ".json")).unlink(missing_ok=True)
+
+
+async def _restore() -> None:
+    """بعد از ری‌استارت: پوشه‌های دانلود نیمه‌کاره پاک، کارهای ثبت‌شده دوباره تو صف."""
+    DIR.mkdir(parents=True, exist_ok=True)
+    for d in DIR.iterdir():
+        if d.is_dir() and d.name != "jobs":
+            shutil.rmtree(d, ignore_errors=True)
+    if not JOBS_DIR.exists():
+        return
+    for f in sorted(JOBS_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime):
+        try:
+            rec = json.loads(f.read_text())
+        except Exception:  # noqa: BLE001
+            f.unlink(missing_ok=True)
+            continue
+        jid, b = f.stem, rec.get("b") or {}
+        if rec.get("payload"):  # آپلود شده بود، فقط خبرش نرسیده بود
+            log.info("restore %s: resend result", jid)
+            asyncio.create_task(_finish_cb(jid, b, rec["payload"]))
+            continue
+        if time.time() - rec.get("t", 0) > 6 * 3600:
+            f.unlink(missing_ok=True)
+            continue
+        log.info("restore %s: re-run (%s)", jid, "prefetch" if b.get("prefetch") else "user")
+        jobs[jid] = {"id": jid, "url": str(b.get("url") or ""), "size": rec.get("size", 0), "state": "queued",
+                     "t": rec.get("t", time.time()), "b": b, "pf": bool(b.get("prefetch"))}
+        order.append(jid)
+        await (pqueue if b.get("prefetch") else queue).put(jid)
+
+
+async def _finish_cb(jid: str, b: dict, payload: dict) -> None:
+    await _callback(b, payload)
+    _unpersist(jid)
 
 
 async def handle_job(req: web.Request) -> web.Response:
@@ -205,8 +260,10 @@ async def handle_status(req: web.Request) -> web.Response:
     return web.json_response({"ok": True, "queue": queue.qsize(), "pqueue": pqueue.qsize(), "bps": int(speed["bps"]),
                               "user_busy": _user_busy(),
                               "active": [j for j in order if jobs.get(j, {}).get("state") in ("dl", "up")],
+                              "pf_parallel": PF_PARALLEL,
                               "pf_active": [{"job": j, "got": jobs[j].get("got", 0), "size": jobs[j].get("size", 0),
-                                             "state": jobs[j]["state"]} for j in order
+                                             "state": jobs[j]["state"], "bps": _bps(jobs[j]),
+                                             "title": jobs[j]["b"].get("title", "")} for j in order
                                             if jobs.get(j, {}).get("pf") and jobs[j]["state"] in ("queued", "dl", "up")]})
 
 
@@ -405,6 +462,22 @@ def _human(n: int) -> str:
     return f"{n / 1073741824:.2f} GB" if n >= 1073741824 else f"{max(1, round(n / 1048576))} MB"
 
 
+def _bps(j: dict) -> int:
+    if j.get("state") != "dl" or not j.get("t_dl"):
+        return 0
+    return int(j.get("got", 0) / max(1.0, time.monotonic() - j["t_dl"]))
+
+
+def _disk_ok(size: int) -> bool:
+    """جای خالی منهای حجم باقی‌مونده‌ی دانلودهای در جریان، باید >= ۲× حجم + ۵ گیگ باشه."""
+    free = shutil.disk_usage(DIR).free
+    for jb in jobs.values():
+        if jb["state"] in ("dl", "up") and jb.get("size"):
+            # باقی‌مونده‌ی دانلود + یه کپی موقع آپلود (Bot API لوکال)
+            free -= (max(0, jb["size"] - jb.get("got", 0)) if jb["state"] == "dl" else 0) + jb["size"]
+    return free >= 2 * (size or 3 * 1024 ** 3) + DISK_RESERVE
+
+
 def _user_busy() -> bool:
     return any(not jb.get("pf") and jb["state"] in ("queued", "dl") for jb in jobs.values())
 
@@ -418,14 +491,21 @@ async def worker(q: asyncio.Queue | None = None, prefetch: bool = False) -> None
         if not j:
             continue
         if prefetch:
-            while _user_busy():  # کاربر منتظره: پیش‌دانلود صبر می‌کنه
+            warned = False
+            # کاربر منتظره یا جا کمه: پیش‌دانلود جدید شروع نمی‌شه
+            while _user_busy() or not _disk_ok(j.get("size", 0)):
+                if not warned and not _user_busy():
+                    log.warning("job %s: low disk, prefetch waits", jid)
+                    warned = True
                 await asyncio.sleep(5)
         b = j["b"]
         tmp = DIR / jid
+        shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True, exist_ok=True)
         payload = {"job": jid, "ok": False}
         try:
             j["state"] = "dl"
+            j["t_dl"] = time.monotonic()
 
             async def prog(got: int, total, *_a) -> None:  # fast_download progress callback
                 j["got"] = got
@@ -470,6 +550,7 @@ async def worker(q: asyncio.Queue | None = None, prefetch: bool = False) -> None
                 b = {**b, "caption": str(b["caption"]).replace("{size}", _human(res.size))}
             up = await (_upload_user(res.path, b) if res.size > TG_LIMIT else _upload(res.path, b))
             payload.update(ok=True, **up, title=b.get("title") or title_from_url(j["url"]), dl_seconds=int(dt))
+            _persist(jid, {"b": b, "size": j.get("size", 0), "t": j["t"], "payload": payload})
             j["state"] = "done"
         except Exception as e:  # noqa: BLE001
             log.exception("job %s failed", jid)
@@ -479,7 +560,7 @@ async def worker(q: asyncio.Queue | None = None, prefetch: bool = False) -> None
                 b = {**b, "caption": str(b["caption"]).replace("{size}", str(b.get("size_hint") or "?"))}
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-        await _callback(b, payload)
+        await _finish_cb(jid, b, payload)
 
 
 async def main() -> None:
@@ -500,7 +581,10 @@ async def main() -> None:
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", PORT).start()
     workers = int(os.environ.get("ZF_WORKERS", "1"))
-    await asyncio.gather(pull_loop(), *(worker() for _ in range(workers)), worker(pqueue, prefetch=True))
+    await _restore()
+    log.info("workers: user=%d prefetch=%d", workers, PF_PARALLEL)
+    await asyncio.gather(pull_loop(), *(worker() for _ in range(workers)),
+                         *(worker(pqueue, prefetch=True) for _ in range(PF_PARALLEL)))
 
 
 if __name__ == "__main__":

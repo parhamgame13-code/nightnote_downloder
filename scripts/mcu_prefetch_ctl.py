@@ -32,23 +32,29 @@ def status() -> None:
         print("state: FINISHED")
     else:
         print("state: running")
-    cur = st.get("cur")
-    if cur:
+    curs = st.get("curs") or ([st["cur"]] if st.get("cur") else [])
+    for cur in curs:
         it = next((i for i in items if str(i["n"]) == cur), {})
         r = S.get(cur, {})
         vs = r.get("versions", {})
         ok = sum(1 for v in vs.values() if v.get("st") in ("done", "cached"))
         print(f"current: #{cur} {it.get('title')}{' S' + str(it.get('season')) if it.get('kind') == 'series' else ''}"
               f" — {ok}/{r.get('total', '?')} files")
-        try:
-            sec = Path("/etc/zf-relay.env").read_text().split("ZF_SECRET=")[1].split("\n")[0].strip()
-            s = httpx.get("http://127.0.0.1:8095/zf/status", headers={"X-ZF-Secret": sec}, timeout=5).json()
-            for a in s.get("pf_active", []):
-                print(f"  downloading: {gb(a.get('got', 0))} / {gb(a.get('size', 0))} ({a.get('state')})")
-            if s.get("user_busy"):
-                print("  (user job running — prefetch yields)")
-        except Exception:  # noqa: BLE001
-            pass
+    try:
+        sec = Path("/etc/zf-relay.env").read_text().split("ZF_SECRET=")[1].split("\n")[0].strip()
+        s = httpx.get("http://127.0.0.1:8095/zf/status", headers={"X-ZF-Secret": sec}, timeout=5).json()
+        tot = 0
+        for a in s.get("pf_active", []):
+            bps = a.get("bps", 0)
+            tot += bps
+            print(f"  {a.get('state'):>6}: {a.get('title', '')[:40]}  {gb(a.get('got', 0))} / {gb(a.get('size', 0))}"
+                  + (f"  {bps / 1048576:.1f} MB/s" if bps else ""))
+        print(f"  slots: {len(s.get('pf_active', []))}/{s.get('pf_parallel', 1)}"
+              + (f"   combined download: {tot / 1048576:.1f} MB/s" if tot else ""))
+        if s.get("user_busy"):
+            print("  (user job running — prefetch yields)")
+    except Exception:  # noqa: BLE001
+        pass
     miss = [(i, S.get(str(i["n"]), {})) for i in items]
     lines = []
     for i, r in miss:
