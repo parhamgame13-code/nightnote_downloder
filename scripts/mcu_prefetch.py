@@ -2,8 +2,8 @@
 mcu_prefetch: پیش‌دانلود لیست MCU پرهام تو کانال Vault (بدون هیچ پیامی به کاربر).
 
 برای هر عنوان (اول فیلم‌ها، بعد سریال‌ها، بعد سریال‌های جانبی؛ به ترتیب scripts/mcu_list.json)
-از Dash AI (/zf/prefetch op=plan) نسخه‌های 1080p/720p × زیرنویس/دوبله رو می‌گیره (زرفیلم، وگرنه فیلم۲مدیا؛
-هر 720p/1080p ≤4GB، x265 هم قبول، غیر 3D/REMUX جلوتر؛ اگه هیچ 720p یه زبان نبود، 480p همون زبان)
+از Dash AI (/zf/prefetch op=plan) نسخه‌های 1080p/720p/480p × زیرنویس/دوبله رو می‌گیره (تا ۶ فایل؛ زرفیلم، وگرنه
+فیلم۲مدیا؛ هر کدک ≤4GB، x265 هم قبول، غیر 3D/REMUX و x264 با حجم معقول کمی جلوتر؛ کیفیتی که نیست میره تو missing)
 و یکی‌یکی صف می‌کنه (op=queue). zf_relay فقط از رله‌ی ایران دانلود می‌کنه و تو Vault می‌ذاره؛
 /zf/done کلید کش رو ذخیره می‌کنه تا درخواست بعدی کاربر فوری کپی بشه.
 
@@ -120,12 +120,16 @@ class Driver:
         self.plans: dict[str, tuple[dict, float]] = {}
         self.backoff: dict[str, float] = {}  # key یا key|vkey -> زمان تلاش بعدی
         self.active: dict[str, tuple[str, str]] = {}  # job -> (key, vkey)
-        for key, rec in st["items"].items():
-            # قانون 480p (۲۰۲۶-۱۲-۱۹): عنوانی که قبلاً با «720p sub/dub» ناقص بسته شده یه بار دیگه پلن بشه
-            # تا 480p همون زبان (اگه هست) صف بشه؛ پلن جدید اینو «720p/480p ...» می‌نویسه، پس تکرار نمی‌شه
-            if rec.get("status") in ("done", "missing") and any(m.startswith("720p ") for m in rec.get("missing", [])):
-                rec["status"] = "pending"
-                event(f"#{key} reopen for 480p fallback (missing: {', '.join(rec['missing'])})")
+        # قانون 480p استاندارد (۲۰۲۶-۱۲-۱۹): هر عنوان 1080p + 720p + 480p × زیرنویس/دوبله (تا ۶ فایل).
+        # یه بار: همه‌ی عنوان‌های تموم‌شده دوباره باز می‌شن تا 480p (و هر کیفیت جاافتاده) پر بشه؛ چون ترتیب لیست
+        # حفظ می‌شه، این بک‌فیل (فایل‌های کوچیک) قبل از ادامه‌ی لیست انجام می‌شه. bf480 = این عنوان بک‌فیله
+        if not st.get("rule_480std"):
+            for key, rec in st["items"].items():
+                if rec.get("status") in ("done", "missing"):
+                    rec["status"], rec["bf480"] = "pending", 1
+                    event(f"#{key} reopen for 480p standard (backfill)")
+            st["rule_480std"] = 1
+            save_state(st)
         # قانون x265 (۲۰۲۶-۱۲-۱۹): هر 720p/1080p (x265 هم) تا 4GB قبوله، غیر 3D/REMUX جلوتر. یه بار: عنوان‌هایی که
         # نسخه‌ی skip یا کمبود دارن دوباره پلن بشن (فایل skip شده با پلن جدید یه فایل دیگه می‌گیره)
         if not st.get("rule_x265"):

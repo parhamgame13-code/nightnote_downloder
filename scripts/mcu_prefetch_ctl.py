@@ -21,7 +21,15 @@ def status() -> None:
     S = st.get("items", {})
     done = sum(1 for i in items if S.get(str(i["n"]), {}).get("status") in ("done", "missing"))
     files = sum(1 for r in S.values() for v in r.get("versions", {}).values() if v.get("st") in ("done", "cached"))
-    print(f"titles: {done}/{len(items)} done   files in Vault (this run): {files}")
+    print(f"titles: {done}/{len(items)} done   files in Vault (this run): {files}  (up to 6 per title: 1080/720/480 × sub/dub)")
+    byq = {q: sum(1 for r in S.values() for k, v in r.get("versions", {}).items()
+                  if k.startswith(q) and v.get("st") in ("done", "cached")) for q in ("1080", "720", "480")}
+    print("by quality: " + " · ".join(f"{q}p {n}" for q, n in byq.items()))
+    bf = [r for r in S.values() if r.get("bf480")]
+    if bf:
+        bdone = sum(1 for r in bf if r.get("status") in ("done", "missing"))
+        bfiles = sum(1 for r in bf for k, v in r.get("versions", {}).items() if k.startswith("480") and v.get("st") in ("done", "cached"))
+        print(f"480p backfill: {bdone}/{len(bf)} titles, {bfiles} 480p files in Vault")
     print(f"moved via relay: {gb(st.get('bytes', 0))}   avg speed: "
           f"{(st.get('bytes', 0) / max(1, st.get('dl_seconds', 0))) / 1048576:.1f} MB/s")
     if (DIR / "PAUSE").exists():
@@ -63,13 +71,10 @@ def status() -> None:
             lines.append(f"  {name}: not on ZarFilm/Film2Media")
         elif r.get("missing"):
             lines.append(f"  {name}: no {', '.join(r['missing'])}")
-        fb = [n for n in r.get("notes", []) if "→" in n]
-        if fb:
-            lines.append(f"  {name}: {', '.join(fb)}")
         sk = [k for k, v in r.get("versions", {}).items() if v.get("st") == "skip"]
         if sk:
             lines.append(f"  {name}: skipped {', '.join(sk)}")
-    print("skipped/missing/fallback:" + ("\n" + "\n".join(lines) if lines else " none"))
+    print("skipped/missing:" + ("\n" + "\n".join(lines) if lines else " none"))
 
 
 def main() -> None:
