@@ -190,6 +190,10 @@ async def worker() -> None:
 
 async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    # httpx آدرس کامل (توکن بات / لینک امضاشده) رو لاگ می‌کنه؛ خاموشش کن
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
     if not (SECRET and TOKEN):
         raise SystemExit("ZF_SECRET and BOT_TOKEN required")
     app = web.Application(client_max_size=1 << 20)
