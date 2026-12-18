@@ -1,0 +1,206 @@
+"""
+zf_relay: تحویل فایل‌های لینک مستقیم (مثلاً قسمت‌های سریال زرفیلم) به تلگرام برای Dash AI.
+
+Dash AI (کلودفلر) یه job می‌فرسته → اینجا با چند اتصال هم‌زمان دانلود می‌شه →
+با Bot API لوکال (تا ۲ گیگ) توی کانال Vault آپلود می‌شه → نتیجه (message_id) به
+done_url برمی‌گرده و Dash AI از Vault برای کاربر کپی می‌کنه.
+
+فقط روی 127.0.0.1 گوش می‌ده (nginx با /zf/ جلوشه) و هر درخواست باید هدر
+X-ZF-Secret درست داشته باشه. فایل بعد از آپلود فوراً پاک می‌شه.
+env: ZF_SECRET, BOT_TOKEN, LOCAL_BOT_API_URL (پیش‌فرض http://127.0.0.1:8081),
+ZF_DIR (پیش‌فرض /var/lib/zf_relay), ZF_PORT (8095), ZF_CONNS (32), ZF_MAX_MB (1990)
+"""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import os
+import shutil
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import httpx
+from aiohttp import web
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from utils.fast_download import fetch_to_file  # noqa: E402
+from utils.filename import title_from_url  # noqa: E402
+
+log = logging.getLogger("zf_relay")
+SECRET = os.environ.get("ZF_SECRET", "")
+TOKEN = os.environ.get("BOT_TOKEN", "")
+API = os.environ.get("LOCAL_BOT_API_URL", "http://127.0.0.1:8081").rstrip("/")
+DIR = Path(os.environ.get("ZF_DIR", "/var/lib/zf_relay"))
+PORT = int(os.environ.get("ZF_PORT", "8095"))
+CONNS = int(os.environ.get("ZF_CONNS", "32"))
+MAX_BYTES = int(os.environ.get("ZF_MAX_MB", "1990")) * 1024 * 1024
+ALLOWED_HOSTS = tuple(h.strip() for h in os.environ.get("ZF_HOSTS", "indllserver.info").split(",") if h.strip())
+
+queue: asyncio.Queue = asyncio.Queue()
+jobs: dict[str, dict] = {}
+order: list[str] = []
+speed = {"bps": 2.5e6}  # میانگین متحرک سرعت دانلود
+
+
+def _ok(req: web.Request) -> bool:
+    return bool(SECRET) and hmac.compare_digest(req.headers.get("X-ZF-Secret", ""), SECRET)
+
+
+def _host_ok(url: str) -> bool:
+    from urllib.parse import urlsplit
+    h = (urlsplit(url).hostname or "").lower()
+    return any(h == a or h.endswith("." + a) for a in ALLOWED_HOSTS)
+
+
+async def _head_size(url: str) -> int:
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as c:
+            r = await c.get(url, headers={"Range": "bytes=0-0", "User-Agent": "Mozilla/5.0"})
+            cr = r.headers.get("content-range", "")
+            if "/" in cr:
+                return int(cr.rsplit("/", 1)[1])
+            return int(r.headers.get("content-length") or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _eta(job_id: str) -> int:
+    ahead = 0
+    for j in order:
+        jb = jobs.get(j)
+        if not jb or jb["state"] in ("done", "failed"):
+            continue
+        left = jb["size"] - jb.get("got", 0) if jb["size"] else 600e6
+        ahead += max(0, left) / speed["bps"] + 20
+        if j == job_id:
+            break
+    return int(ahead)
+
+
+async def handle_job(req: web.Request) -> web.Response:
+    if not _ok(req):
+        return web.json_response({"ok": False, "error": "forbidden"}, status=403)
+    b = await req.json()
+    url = str(b.get("url") or "")
+    if not url.startswith("https://") or not _host_ok(url):
+        return web.json_response({"ok": False, "error": "host not allowed"}, status=400)
+    size = await _head_size(url)
+    if size and size > MAX_BYTES:
+        return web.json_response({"ok": False, "error": "too_large", "size": size})
+    jid = str(b.get("job") or uuid.uuid4().hex[:12])
+    jobs[jid] = {"id": jid, "url": url, "size": size, "state": "queued", "t": time.time(), "b": b}
+    order.append(jid)
+    del order[:-200]
+    await queue.put(jid)
+    return web.json_response({"ok": True, "job": jid, "size": size, "eta": _eta(jid),
+                              "pos": sum(1 for j in order if jobs.get(j, {}).get("state") in ("queued", "dl", "up"))})
+
+
+async def handle_status(req: web.Request) -> web.Response:
+    if not _ok(req):
+        return web.json_response({"ok": False}, status=403)
+    jid = req.query.get("job", "")
+    if jid:
+        j = jobs.get(jid)
+        return web.json_response({"ok": bool(j), **({k: j[k] for k in ("state", "size") if k in j} if j else {}),
+                                  "got": j.get("got", 0) if j else 0, "eta": _eta(jid) if j else 0})
+    return web.json_response({"ok": True, "queue": queue.qsize(), "bps": int(speed["bps"]),
+                              "active": [j for j in order if jobs.get(j, {}).get("state") in ("dl", "up")]})
+
+
+async def _callback(b: dict, payload: dict) -> None:
+    url = b.get("done_url")
+    if not url:
+        return
+    for _ in range(4):
+        try:
+            async with httpx.AsyncClient(timeout=30) as c:
+                r = await c.post(url, json=payload, headers={"X-ZF-Secret": SECRET, "User-Agent": "zf-relay/1"})
+                if r.status_code < 500:
+                    return
+        except Exception as e:  # noqa: BLE001
+            log.warning("callback failed: %s", e)
+        await asyncio.sleep(5)
+
+
+async def _upload(path: Path, b: dict) -> dict:
+    chat = b["chat_id"]
+    caption = str(b.get("caption") or "")[:1024]
+    name = b.get("file_name") or path.name
+    is_mp4 = path.suffix.lower() in (".mp4", ".m4v", ".mov")
+    method = "sendVideo" if is_mp4 else "sendDocument"
+    field = "video" if is_mp4 else "document"
+    data = {"chat_id": str(chat), "caption": caption, "parse_mode": "HTML"}
+    if is_mp4:
+        data["supports_streaming"] = "true"
+    async with httpx.AsyncClient(timeout=httpx.Timeout(1800, connect=30)) as c:
+        with path.open("rb") as fh:
+            r = await c.post(f"{API}/bot{TOKEN}/{method}", data=data, files={field: (name, fh)})
+    j = r.json()
+    if not j.get("ok"):
+        raise RuntimeError(f"upload: {j.get('description')}")
+    m = j["result"]
+    media = m.get("video") or m.get("document") or {}
+    return {"message_id": m["message_id"], "file_id": media.get("file_id"), "file_unique_id": media.get("file_unique_id"),
+            "duration": media.get("duration") or 0, "size": media.get("file_size") or path.stat().st_size}
+
+
+async def worker() -> None:
+    DIR.mkdir(parents=True, exist_ok=True)
+    while True:
+        jid = await queue.get()
+        j = jobs.get(jid)
+        if not j:
+            continue
+        b = j["b"]
+        tmp = DIR / jid
+        tmp.mkdir(parents=True, exist_ok=True)
+        payload = {"job": jid, "ok": False}
+        try:
+            j["state"] = "dl"
+
+            async def prog(got: int, total, *_a) -> None:  # fast_download progress callback
+                j["got"] = got
+                if total:
+                    j["size"] = total
+
+            t0 = time.monotonic()
+            async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=20), follow_redirects=False,
+                                         headers={"User-Agent": "Mozilla/5.0"}) as c:
+                res = await fetch_to_file(c, j["url"], tmp, name_hint=b.get("file_name"), connections=CONNS,
+                                          progress=prog, max_bytes=MAX_BYTES)
+            dt = max(1.0, time.monotonic() - t0)
+            speed["bps"] = 0.6 * speed["bps"] + 0.4 * (res.size / dt)
+            j["state"] = "up"
+            up = await _upload(res.path, b)
+            payload.update(ok=True, **up, title=b.get("title") or title_from_url(j["url"]), dl_seconds=int(dt))
+            j["state"] = "done"
+        except Exception as e:  # noqa: BLE001
+            log.exception("job %s failed", jid)
+            j["state"] = "failed"
+            payload["error"] = str(e)[:300]
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        await _callback(b, payload)
+
+
+async def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if not (SECRET and TOKEN):
+        raise SystemExit("ZF_SECRET and BOT_TOKEN required")
+    app = web.Application(client_max_size=1 << 20)
+    app.router.add_post("/zf/job", handle_job)
+    app.router.add_get("/zf/status", handle_status)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", PORT).start()
+    workers = int(os.environ.get("ZF_WORKERS", "1"))
+    await asyncio.gather(*(worker() for _ in range(workers)))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
