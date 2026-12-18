@@ -3,7 +3,7 @@ mcu_prefetch: پیش‌دانلود لیست MCU پرهام تو کانال Vaul
 
 برای هر عنوان (اول فیلم‌ها، بعد سریال‌ها، بعد سریال‌های جانبی؛ به ترتیب scripts/mcu_list.json)
 از Dash AI (/zf/prefetch op=plan) نسخه‌های 1080p/720p × زیرنویس/دوبله رو می‌گیره (زرفیلم، وگرنه فیلم۲مدیا؛
-اگه 720p یه زبان تو هیچ‌کدوم نبود، 480p همون زبان: x264، وگرنه x265)
+هر 720p/1080p ≤4GB، x265 هم قبول، غیر 3D/REMUX جلوتر؛ اگه هیچ 720p یه زبان نبود، 480p همون زبان)
 و یکی‌یکی صف می‌کنه (op=queue). zf_relay فقط از رله‌ی ایران دانلود می‌کنه و تو Vault می‌ذاره؛
 /zf/done کلید کش رو ذخیره می‌کنه تا درخواست بعدی کاربر فوری کپی بشه.
 
@@ -126,6 +126,19 @@ class Driver:
             if rec.get("status") in ("done", "missing") and any(m.startswith("720p ") for m in rec.get("missing", [])):
                 rec["status"] = "pending"
                 event(f"#{key} reopen for 480p fallback (missing: {', '.join(rec['missing'])})")
+        # قانون x265 (۲۰۲۶-۱۲-۱۹): هر 720p/1080p (x265 هم) تا 4GB قبوله، غیر 3D/REMUX جلوتر. یه بار: عنوان‌هایی که
+        # نسخه‌ی skip یا کمبود دارن دوباره پلن بشن (فایل skip شده با پلن جدید یه فایل دیگه می‌گیره)
+        if not st.get("rule_x265"):
+            for key, rec in st["items"].items():
+                skips = [vk for vk, vr in rec.get("versions", {}).items() if vr.get("st") == "skip"]
+                if skips or rec.get("missing"):
+                    for vk in skips:
+                        rec["versions"][vk].update(st="pending", tries=0)
+                        rec["versions"][vk].pop("err", None)
+                    rec["status"] = "pending"
+                    event(f"#{key} reopen for x265 rule (skip: {', '.join(skips) or '-'}; missing: {', '.join(rec.get('missing', [])) or '-'})")
+            st["rule_x265"] = 1
+            save_state(st)
         for key, rec in st["items"].items():  # بعد از ری‌استارت: کارهای در جریان رو دوباره صف نکن، فقط دنبالشون کن
             for vk, vr in rec.get("versions", {}).items():
                 if vr.get("st") == "active" and vr.get("job"):
