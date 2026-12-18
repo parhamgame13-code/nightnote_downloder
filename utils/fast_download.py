@@ -445,8 +445,11 @@ async def _parallel(
 
         async def fetch_chunk(a: int, b: int):
             pos = a
-            for attempt in range(7):
+            # تلاش‌ها فقط وقتی شمرده می‌شن که هیچ بایتی نیومده باشه؛ منبع کند/قطع‌ووصل هم تموم میشه
+            fails, retries = 0, int(os.environ.get("FAST_DL_CHUNK_RETRIES", "7"))
+            while fails < retries:
                 cur = state["url"]
+                before = pos
                 try:
                     req = client.build_request("GET", cur, headers={"Range": f"bytes={pos}-{b}"})
                     r = await client.send(req, stream=True)
@@ -481,7 +484,8 @@ async def _parallel(
                     await refresh(cur)
                 except (httpx.TransportError, httpx.StreamError, httpx.HTTPStatusError):
                     pass
-                await asyncio.sleep(min(0.5 * 2 ** attempt, 8))
+                fails = 0 if pos > before else fails + 1
+                await asyncio.sleep(min(0.5 * 2 ** fails, 8))
             raise IncompleteDownload(f"تکه‌ی {a}-{b} بعد از چند تلاش کامل نشد ({pos - a} بایت).")
 
         async def worker():
