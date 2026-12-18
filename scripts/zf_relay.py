@@ -91,23 +91,86 @@ def _eta(job_id: str) -> int:
     return int(ahead)
 
 
-async def handle_job(req: web.Request) -> web.Response:
-    if not _ok(req):
-        return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-    b = await req.json()
+async def _enqueue(b: dict) -> dict:
     url = str(b.get("url") or "")
     if not url.startswith("https://") or not _host_ok(url):
-        return web.json_response({"ok": False, "error": "host not allowed"}, status=400)
+        return {"ok": False, "error": "host not allowed"}
     size = await _head_size(url)
     if size and size > MAX_BYTES:
-        return web.json_response({"ok": False, "error": "too_large", "size": size})
+        return {"ok": False, "error": "too_large", "size": size}
     jid = str(b.get("job") or uuid.uuid4().hex[:12])
+    if jid in jobs:
+        return {"ok": True, "job": jid, "dup": True}
     jobs[jid] = {"id": jid, "url": url, "size": size, "state": "queued", "t": time.time(), "b": b}
     order.append(jid)
     del order[:-200]
     await queue.put(jid)
-    return web.json_response({"ok": True, "job": jid, "size": size, "eta": _eta(jid),
-                              "pos": sum(1 for j in order if jobs.get(j, {}).get("state") in ("queued", "dl", "up"))})
+    return {"ok": True, "job": jid, "size": size, "eta": _eta(jid),
+            "pos": sum(1 for j in order if jobs.get(j, {}).get("state") in ("queued", "dl", "up"))}
+
+
+async def handle_job(req: web.Request) -> web.Response:
+    if not _ok(req):
+        return web.json_response({"ok": False, "error": "forbidden"}, status=403)
+    return web.json_response(await _enqueue(await req.json()))
+
+
+# ---------- حالت pull: سرور خودش از Dash AI کار می‌گیره (هیچ دامین/پورت عمومی لازم نیست) ----------
+PULL_URL = os.environ.get("ZF_PULL_URL", "")  # مثلاً https://<worker>/zf/pull
+
+
+async def _login_step(cmd: dict) -> dict:
+    c = await _user_client(connect_only=True)
+    if c is None:
+        return {"state": "error", "msg": "api_id/api_hash تنظیم نشده"}
+    from telethon.errors import SessionPasswordNeededError
+    step, v = cmd.get("step"), str(cmd.get("v") or "").strip()
+    try:
+        if step == "phone":
+            sent = await c.send_code_request(v)
+            _uc.update(phone=v, hash=sent.phone_code_hash)
+            return {"state": "code"}
+        if step == "code":
+            try:
+                await c.sign_in(_uc["phone"], v.replace(" ", ""), phone_code_hash=_uc["hash"])
+            except SessionPasswordNeededError:
+                return {"state": "pass"}
+        elif step == "pass":
+            await c.sign_in(password=v)
+        if await c.is_user_authorized():
+            me = await c.get_me()
+            await c.get_dialogs(limit=300)
+            return {"state": "done", "name": me.first_name or "", "premium": bool(getattr(me, "premium", False))}
+        return {"state": "phone"}
+    except Exception as e:  # noqa: BLE001
+        log.warning("login %s failed: %s", step, type(e).__name__)
+        return {"state": {"phone": "phone", "pass": "pass"}.get(step, "code"), "error": type(e).__name__}
+
+
+async def pull_loop() -> None:
+    if not PULL_URL:
+        return
+    beat = PULL_URL.replace("/zf/pull", "/zf/beat")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=15)) as c:
+        while True:
+            try:
+                st = {"bps": int(speed["bps"]), "queue": queue.qsize(),
+                      "active": [{"job": j, "got": jobs[j].get("got", 0), "size": jobs[j].get("size", 0),
+                                  "state": jobs[j]["state"]}
+                                 for j in order if jobs.get(j, {}).get("state") in ("queued", "dl", "up")]}
+                r = await c.post(PULL_URL, json=st, headers={"X-ZF-Secret": SECRET})
+                d = r.json() if r.status_code == 200 else {}
+                for b in d.get("jobs") or []:
+                    res = await _enqueue(b)
+                    await c.post(beat, json={"ack": b.get("job"), **res}, headers={"X-ZF-Secret": SECRET})
+                if d.get("login"):
+                    res = await _login_step(d["login"])
+                    await c.post(beat, json={"login": d["login"].get("id"), **res}, headers={"X-ZF-Secret": SECRET})
+            except Exception as e:  # noqa: BLE001
+                log.warning("pull: %s", type(e).__name__)
+                await asyncio.sleep(5)
+            await asyncio.sleep(2)
+
 
 
 async def handle_status(req: web.Request) -> web.Response:
@@ -370,7 +433,7 @@ async def main() -> None:
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", PORT).start()
     workers = int(os.environ.get("ZF_WORKERS", "1"))
-    await asyncio.gather(*(worker() for _ in range(workers)))
+    await asyncio.gather(pull_loop(), *(worker() for _ in range(workers)))
 
 
 if __name__ == "__main__":
