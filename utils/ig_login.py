@@ -38,14 +38,33 @@ def _netscape(jar: httpx.Cookies) -> str:
     return "\n".join(lines) + "\n"
 
 
-async def login_and_save(username: str, password: str, target: str) -> tuple[bool, str]:
-    from utils.cookies_file import save_cookies_atomic, validate_netscape_cookies
+def _login_proxies() -> list:
+    """مسیرهای خروجی برای لاگین: اول مستقیم، بعد پراکسی‌های جایگزین و WARP محلی.
 
+    IP دیتاسنتر سرور از اینستاگرام 429 می‌گیره و csrftoken نمی‌ده؛ خروجی WARP
+    (wireproxy روی 127.0.0.1:40000) همون صفحه رو 200 می‌ده.
+    """
+    out: list = [None]
+    for raw in (os.environ.get("IG_FALLBACK_PROXY", ""), os.environ.get("YT_FALLBACK_PROXY", ""),
+                os.environ.get("GEO_PROXY", "")):
+        for p in (raw or "").split(","):
+            p = p.strip()
+            if p and p not in out:
+                out.append(p)
+    warp = f"socks5://127.0.0.1:{os.environ.get('WARP_PROXY_PORT', '40000') or '40000'}"
+    if warp not in out:
+        out.append(warp)
+    return out
+
+
+async def _login_attempt(username: str, password: str, proxy) -> tuple:
+    """یه تلاش لاگین از یه مسیر خروجی؛ (متن کوکی یا None، پیام)."""
     headers = {"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.9", "X-IG-App-ID": _APP_ID}
     # allowed_domains: بدنه‌ی POST لاگین پسورد داره و ریدایرکت 307/308 اون رو
     # به هاست جدید می‌بره؛ مقصد بیرون از instagram.com کلاً رد می‌شه.
     hooks = safe_request_hooks(allowed_domains=("instagram.com",))
-    async with httpx.AsyncClient(headers=headers, follow_redirects=True, event_hooks=hooks, timeout=30) as client:
+    async with httpx.AsyncClient(headers=headers, follow_redirects=True, event_hooks=hooks,
+                                 timeout=30, proxy=proxy) as client:
         r = await client.get("https://www.instagram.com/accounts/login/")
         csrf = client.cookies.get("csrftoken")
         if not csrf:
@@ -55,7 +74,7 @@ async def login_and_save(username: str, password: str, target: str) -> tuple[boo
             await client.get("https://www.instagram.com/api/v1/web/data/shared_data/")
             csrf = client.cookies.get("csrftoken")
         if not csrf:
-            return False, "csrftoken نگرفتم"
+            return None, "csrftoken نگرفتم (احتمالاً ریت‌لیمیت IP)"
         enc = f"#PWD_INSTAGRAM_BROWSER:0:{int(time.time())}:{password}"
         resp = await client.post(
             "https://www.instagram.com/api/v1/web/accounts/login/ajax/",
@@ -70,19 +89,37 @@ async def login_and_save(username: str, password: str, target: str) -> tuple[boo
         try:
             data = resp.json()
         except Exception:
-            return False, f"پاسخ غیر JSON (HTTP {resp.status_code})"
+            return None, f"پاسخ غیر JSON (HTTP {resp.status_code})"
         if not data.get("authenticated") or not client.cookies.get("sessionid"):
             reason = data.get("message") or ("checkpoint" if data.get("checkpoint_url") else "") or str(
                 {k: data.get(k) for k in ("user", "authenticated", "status", "error_type")}
             )
-            return False, f"لاگین ناموفق: {reason}"
-        text = _netscape(client.cookies)
-    check = validate_netscape_cookies(text.encode())
-    if not check.ok:
-        return False, check.error
-    Path(target).parent.mkdir(parents=True, exist_ok=True)
-    save_cookies_atomic(text.encode(), target)
-    return True, f"{check.count} کوکی ذخیره شد"
+            return None, f"لاگین ناموفق: {reason}"
+        return _netscape(client.cookies), "ok"
+
+
+async def login_and_save(username: str, password: str, target: str) -> tuple[bool, str]:
+    from utils.cookies_file import save_cookies_atomic, validate_netscape_cookies
+
+    last_msg = "لاگین ناموفق"
+    for proxy in _login_proxies():
+        try:
+            text, msg = await _login_attempt(username, password, proxy)
+        except Exception as e:
+            text, msg = None, f"{type(e).__name__}"
+        if text:
+            check = validate_netscape_cookies(text.encode())
+            if not check.ok:
+                return False, check.error
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
+            save_cookies_atomic(text.encode(), target)
+            via = "مستقیم" if proxy is None else "از خروجی جایگزین"
+            return True, f"{check.count} کوکی ذخیره شد ({via})"
+        last_msg = msg
+        # پسورد اشتباه/چک‌پوینت با عوض کردن خروجی درست نمی‌شه؛ فقط ریت‌لیمیت رو دور بزن
+        if "csrftoken" not in msg and "429" not in msg and "غیر JSON" not in msg:
+            break
+    return False, last_msg
 
 
 async def ensure_instagram_cookies(target: Optional[str]) -> None:
