@@ -1423,6 +1423,7 @@ async def cancel_pending_handler(message: types.Message):
         or uid in _pending_text_edit
         or uid in _pending_support
         or uid in _pending_cookies
+        or uid in _pending_ig_login
         or uid in _pending_limit
     )
     _pending_broadcast.pop(uid, None)
@@ -1436,6 +1437,7 @@ async def cancel_pending_handler(message: types.Message):
     _pending_text_edit.pop(uid, None)
     _pending_support.discard(uid)
     _pending_cookies.pop(uid, None)
+    _pending_ig_login.pop(uid, None)
     _pending_limit.discard(uid)
     await message.answer("لغو شد." if had_pending else "چیزی برای لغو کردن نبود.")
 
@@ -1616,6 +1618,8 @@ async def unban_handler(message: types.Message):
 
 # ادمین‌هایی که منتظریم فایل cookies.txt بفرستن: telegram_id -> مسیر مقصد
 _pending_cookies = _PendingMap()
+# ادمین‌هایی که منتظریم یوزر/پسورد اینستاگرام بفرستن تا کوکی تازه ساخته بشه
+_pending_ig_login = _PendingMap()
 # ادمین‌هایی که منتظریم عدد سقف روزانه رو بفرستن
 _pending_limit = _PendingMap()
 
@@ -1660,6 +1664,7 @@ async def _admin_panel_content() -> tuple[str, InlineKeyboardMarkup]:
         ],
         [
             InlineKeyboardButton(text="🍪 آپلود کوکی", callback_data="adm:cookies", style="primary"),
+            InlineKeyboardButton(text="🔐 تازه کردن کوکی اینستاگرام", callback_data="adm:iglogin", style="primary"),
             InlineKeyboardButton(
                 text=f"📮 پشتیبانی ({unseen} جدید)", callback_data="adm:support",
                 style="success" if unseen else "primary",
@@ -1942,6 +1947,23 @@ async def admin_panel_callback(callback: CallbackQuery):
             "(✅ یعنی الان فایل داره، ⛔️ یعنی خالیه)",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
         )
+    elif action == "iglogin":
+        await callback.answer()
+        targets = [t for t in _cookie_targets() if t[0] in ("instagram", "instagram2")]
+        if not targets:
+            await callback.message.answer("⛔️ مسیر کوکی اینستاگرام تنظیم نشده.")
+            return
+        rows = [
+            [InlineKeyboardButton(
+                text=f"{label} {'✅' if os.path.isfile(path) else '⛔️'}",
+                callback_data=f"igl:{code}", style="primary",
+            )]
+            for code, label, path in targets
+        ]
+        await callback.message.answer(
+            "🔐 <b>تازه کردن کوکی اینستاگرام</b>\n\nکوکی کدوم اکانت رو با لاگین روی سرور تازه کنم؟",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
     else:
         await callback.answer()
 
@@ -2005,6 +2027,70 @@ async def cookie_upload_handler(message: types.Message):
         f"✅ کوکی ذخیره شد: {check.count} کوکی برای {domains}{more}\n"
         "از دانلود بعدی خودکار استفاده می‌شه (نیازی به ری‌استارت نیست)."
     )
+
+
+@dp.callback_query(F.data.startswith("igl:"))
+async def ig_login_target_callback(callback: CallbackQuery):
+    if not await _admin_callback_private_only(callback):
+        return
+    code = callback.data.split(":", 1)[1]
+    target = next((t for t in _cookie_targets() if t[0] == code), None)
+    if not target:
+        await callback.answer("این مقصد تنظیم نشده.", show_alert=True)
+        return
+    await callback.answer()
+    _pending_ig_login.set(callback.from_user.id, callback.message.chat.id, target[2])
+    await callback.message.answer(
+        f"🔐 برای {target[1]}، یوزرنیم و پسورد اینستاگرام رو تو <b>یه پیام</b> بفرست:\n"
+        "<code>username password</code>\n\n"
+        "پیامت بلافاصله پاک می‌شه، پسورد هیچ‌جا ذخیره یا لاگ نمی‌شه و فقط همون لحظه "
+        "برای لاگین روی سرور و ساخت کوکی تازه استفاده می‌شه.\n\nبرای لغو: /cancel"
+    )
+
+
+@dp.message(F.text)
+async def ig_login_credentials_handler(message: types.Message):
+    """فقط وقتی ادمین منتظرِ تازه کردن کوکی اینستاگرامه؛ وگرنه SkipHandler."""
+    uid = message.from_user.id if message.from_user else None
+    if uid is None or not _pending_ig_login.has(uid, message.chat.id) or not _is_admin(uid):
+        raise SkipHandler()
+    if message.chat.type != "private":
+        raise SkipHandler()
+    target_path = _pending_ig_login.pop(uid, message.chat.id)
+    text = (message.text or "").strip()
+    # پیام حاوی پسورد رو قبل از هر کاری پاک کن
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    parts = text.split(None, 1)
+    if len(parts) != 2 or not parts[1].strip():
+        await message.answer(
+            "😕 فرمت درست نیست. دوباره از پنل ادمین شروع کن و این‌جوری بفرست:\n"
+            "<code>username password</code>"
+        )
+        return
+    username = parts[0].lstrip("@").strip()
+    password = parts[1].strip()
+    status = await message.answer(f"🔐 در حال لاگین اینستاگرام با <code>{html.escape(username)}</code> روی سرور…")
+    from utils.ig_login import login_and_save
+    try:
+        ok, msg = await login_and_save(username, password, target_path)
+    except Exception as e:
+        ok, msg = False, f"{type(e).__name__}"
+    finally:
+        password = ""
+    if ok:
+        await status.edit_text(
+            f"✅ کوکی تازه اینستاگرام برای <code>{html.escape(username)}</code> ثبت شد ({html.escape(msg)}).\n"
+            "از دانلود بعدی خودکار استفاده می‌شه (نیازی به ری‌استارت نیست)."
+        )
+    else:
+        await status.edit_text(
+            f"❌ لاگین اینستاگرام برای <code>{html.escape(username)}</code> ناموفق بود: {html.escape(msg)}\n"
+            "کوکی قبلی دست نخورده مونده. اگه چالش/تأیید دو مرحله‌ای اومده، اول تو مرورگر "
+            "خودت وارد اکانت شو و تأییدش کن، بعد دوباره تلاش کن."
+        )
 
 
 # ============================================================
