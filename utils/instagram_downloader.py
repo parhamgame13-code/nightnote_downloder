@@ -387,6 +387,65 @@ async def _fetch_story_via_api(url: str, cookie_file: Optional[str]) -> Optional
     return None
 
 
+async def _fetch_story_via_gallery_dl(url: str, cookie_file: Optional[str]) -> Optional[InstagramPost]:
+    """استوری با gallery-dl + کوکی.
+
+    2026-12-25 روی Yotta ثابت شد: yt-dlp و API مستقیم (web_profile_info /
+    current_user) از IP دیتاسنتر حتی با کوکی تازه هم سشن رو قبول نمی‌کنن
+    (302 به خانه / not-logged-in)، ولی gallery-dl با همون کوکی استوری‌های
+    فعال رو می‌گیره. فقط تطابق دقیق media_id با pk لینک؛ نزدیک‌ترین آیتم
+    رو نمی‌گیریم.
+    """
+    parsed = parse_story_url(url)
+    if not parsed or not cookie_file:
+        return None
+    username, pk = parsed
+    import asyncio as _asyncio
+    import json as _json
+    import shutil as _shutil
+    import sys as _sys
+
+    exe = _shutil.which("gallery-dl")
+    base = [exe] if exe else [_sys.executable, "-m", "gallery_dl"]
+    target = f"https://www.instagram.com/stories/{username}/"
+
+    async def _run(args):
+        proc = await _asyncio.create_subprocess_exec(
+            *base, "--cookies", cookie_file, *args, target,
+            stdout=_asyncio.subprocess.PIPE, stderr=_asyncio.subprocess.DEVNULL,
+        )
+        try:
+            out, _ = await _asyncio.wait_for(proc.communicate(), timeout=60)
+        except Exception:
+            proc.kill()
+            return None
+        return out.decode("utf-8", "replace") if proc.returncode == 0 else None
+
+    meta_raw = await _run(["-j"])
+    if not meta_raw:
+        return None
+    try:
+        entries = _json.loads(meta_raw)
+    except Exception:
+        return None
+    media = [e for e in entries if isinstance(e, list) and len(e) > 2 and e[0] == 3]
+    idx = next((i for i, e in enumerate(media)
+                if str(_as_dict(e[2]).get("media_id")) == pk), None)
+    if idx is None:
+        logger.warning(f"استوری اینستاگرام (gallery-dl): آیتم {pk} تو استوری‌های فعال {username} نبود")
+        return None
+    urls_raw = await _run(["-g"])
+    if not urls_raw:
+        return None
+    urls = [line.strip().lstrip("| ").strip() for line in urls_raw.splitlines()
+            if line.strip().lstrip("| ").strip().startswith("http")]
+    if idx >= len(urls):
+        return None
+    ext = str(_as_dict(media[idx][2]).get("extension") or "").lower()
+    kind = "video" if ext in ("mp4", "mov", "webm") else "photo"
+    return InstagramPost(items=[InstagramMediaItem(type=kind, url=urls[idx])])
+
+
 async def _fetch_via_html_fallback(url: str, cookie_file: Optional[str] = None) -> Optional[InstagramPost]:
     """وقتی API داخلی جواب نده (مثلاً پست محدودشده)، از og:image/og:video خودِ
     صفحه استفاده می‌کنیم. این فقط تک‌آیتم رو می‌گیره (نه کاروسل، نه موزیک).
@@ -943,6 +1002,15 @@ async def _fetch_instagram_post_uncached(url: str, cookie_file: Optional[str] = 
 
     # ۵.۵) استوری: API مستقیم با کوکی (yt-dlp برای استوری از IP سرور لاگین می‌خواد)
     if parse_story_url(url) and cookie_file:
+        for cf in ig_pool.ordered(cookie_file):
+            try:
+                got = _accept(await _fetch_story_via_gallery_dl(url, cf), "story-gallery-dl+cookie")
+            except Exception as e:
+                logger.warning(f"استوری اینستاگرام با gallery-dl ناموفق: {e}")
+                got = None
+            if got:
+                ig_pool.mark_good(cf)
+                return got
         for cf in ig_pool.ordered(cookie_file):
             try:
                 got = _accept(await _fetch_story_via_api(url, cf), "story-api+cookie")

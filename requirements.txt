@@ -51,3 +51,4 @@ python-multipart==0.0.34  # برای UploadFile در /api/upload
 
 # دیگر
 cryptography==49.0.0
+gallery-dl  # استوری اینستاگرام با کوکی (yt-dlp از IP دیتاسنتر سشن رو قبول نمی‌کنه)
