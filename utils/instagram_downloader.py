@@ -112,7 +112,10 @@ async def check_cookie_health(cookie_file: Optional[str]) -> tuple[bool, str]:
         async with httpx.AsyncClient(
             headers=headers, cookies=cookies, timeout=15.0, follow_redirects=True, event_hooks=_safe_hooks()
         ) as client:
-            resp = await client.get("https://i.instagram.com/api/v1/accounts/current_user/?edit=true")
+            # i.instagram.com (API موبایل) از IP دیتاسنتر ۴۰۳ می‌ده حتی با سشن
+            # سالم - 2026-12-25 روی Yotta ثابت شد: i=403 ولی www=200 با همون
+            # کوکی. چک سلامت باید روی همون هاستی باشه که دانلود واقعی ازش می‌ره.
+            resp = await client.get("https://www.instagram.com/api/v1/accounts/current_user/?edit=true")
             if resp.status_code == 200:
                 try:
                     data = resp.json()
@@ -313,6 +316,71 @@ def _extract_og_description_caption(html_text: str) -> Optional[str]:
         caption = quoted_match.group(1).strip()
         return caption or None
     return raw
+
+
+def parse_story_url(url: str) -> Optional[tuple[str, str]]:
+    """(username, media_pk) از لینک استوری؛ وگرنه None."""
+    if not url_host_matches(url or "", "instagram.com"):
+        return None
+    m = re.search(r"instagram\.com/stories/([^/?#]+)/(\d+)", url or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+async def _fetch_story_via_api(url: str, cookie_file: Optional[str]) -> Optional[InstagramPost]:
+    """استوری فقط با لاگین میاد و yt-dlp از IP دیتاسنتر حتی با کوکی سالم هم
+    «You need to log in» می‌ده (2026-12-25 روی Yotta). مسیر مستقیم:
+    username → uid (web_profile_info) → feed/reels_media با کوکی، آیتم با
+    همون pk. اگه pk پیدا نشد ولی استوری فعالی هست، نزدیک‌ترین آیتم رو نمی‌گیریم
+    (ممکنه استوری دیگه‌ای باشه) - فقط تطابق دقیق."""
+    parsed = parse_story_url(url)
+    if not parsed or not cookie_file:
+        return None
+    username, pk = parsed
+    cookies = _load_cookies(cookie_file)
+    if not cookies:
+        return None
+    headers = {
+        "User-Agent": USER_AGENT,
+        "X-IG-App-ID": APP_ID,
+        "Accept": "*/*",
+        "X-Requested-With": "XMLHttpRequest",
+        "X-ASBD-ID": "129477",
+        "Referer": "https://www.instagram.com/",
+        **_auth_headers(cookies),
+    }
+    async with httpx.AsyncClient(
+        headers=headers, cookies=cookies, timeout=20.0, follow_redirects=True, event_hooks=_safe_hooks()
+    ) as client:
+        resp = await client.get(
+            "https://www.instagram.com/api/v1/users/web_profile_info/",
+            params={"username": username},
+        )
+        if resp.status_code != 200:
+            logger.warning(f"استوری اینستاگرام: web_profile_info برای {username} کد {resp.status_code}")
+            return None
+        try:
+            uid = _as_dict(_as_dict(resp.json()).get("data")).get("user", {}).get("id")
+        except Exception:
+            uid = None
+        if not uid:
+            return None
+        resp = await client.get(
+            "https://www.instagram.com/api/v1/feed/reels_media/",
+            params={"reel_ids": str(uid)},
+        )
+        if resp.status_code != 200:
+            logger.warning(f"استوری اینستاگرام: reels_media کد {resp.status_code}")
+            return None
+        try:
+            data = resp.json()
+        except Exception:
+            return None
+    for reel in _as_list(_as_dict(data).get("reels_media")):
+        for item in _as_list(_as_dict(reel).get("items")):
+            if str(_as_dict(item).get("pk")) == pk:
+                return _parse_api_data({"items": [item]})
+    logger.warning(f"استوری اینستاگرام: آیتم {pk} تو استوری‌های فعال {username} نبود (منقضی/حذف؟)")
+    return None
 
 
 async def _fetch_via_html_fallback(url: str, cookie_file: Optional[str] = None) -> Optional[InstagramPost]:
@@ -868,6 +936,18 @@ async def _fetch_instagram_post_uncached(url: str, cookie_file: Optional[str] = 
             return got
     except Exception as e:
         logger.warning(f"آینه‌های اینستاگرام ناموفق: {e}")
+
+    # ۵.۵) استوری: API مستقیم با کوکی (yt-dlp برای استوری از IP سرور لاگین می‌خواد)
+    if parse_story_url(url) and cookie_file:
+        for cf in ig_pool.ordered(cookie_file):
+            try:
+                got = _accept(await _fetch_story_via_api(url, cf), "story-api+cookie")
+            except Exception as e:
+                logger.warning(f"استوری اینستاگرام با کوکی ناموفق: {e}")
+                got = None
+            if got:
+                ig_pool.mark_good(cf)
+                return got
 
     # ۶) yt-dlp
     for cf in ([None] + (ig_pool.ordered(cookie_file) if cookie_file else [])):
