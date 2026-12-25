@@ -106,6 +106,10 @@ async def check_cookie_health(cookie_file: Optional[str]) -> tuple[bool, str]:
         "User-Agent": USER_AGENT,
         "X-IG-App-ID": APP_ID,
         "Accept": "*/*",
+        # بدون این‌ها www به‌جای JSON شل HTML برمی‌گردونه (چک سلامت الکی fail می‌شد)
+        "X-Requested-With": "XMLHttpRequest",
+        "X-ASBD-ID": "129477",
+        "Referer": "https://www.instagram.com/",
         **_auth_headers(cookies),
     }
     try:
