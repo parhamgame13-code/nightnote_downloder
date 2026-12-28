@@ -26,6 +26,7 @@ from typing import Optional
 import httpx
 
 from utils import ig_pool
+from utils.cookies_file import ytdlp_cookie_args
 from utils.url_safety import safe_request_hooks, url_host_matches
 from loguru import logger
 
@@ -411,7 +412,7 @@ async def _fetch_story_via_gallery_dl(url: str, cookie_file: Optional[str]) -> O
 
     async def _run(args):
         proc = await _asyncio.create_subprocess_exec(
-            *base, "--cookies", cookie_file, *args, target,
+            *base, *ytdlp_cookie_args(cookie_file), *args, target,
             stdout=_asyncio.subprocess.PIPE, stderr=_asyncio.subprocess.DEVNULL,
         )
         try:
@@ -784,7 +785,8 @@ async def _fetch_via_ytdlp(url: str, cookie_file: Optional[str] = None,
 
     cmd = [sys.executable, "-m", "yt_dlp", "-J", "--no-warnings", "--socket-timeout", "20"]
     if cookie_file:
-        cmd += ["--cookies", cookie_file]
+        # کپی موقت: yt-dlp فایل کوکی رو بازنویسی می‌کنه و sessionid رو می‌خوره
+        cmd += ytdlp_cookie_args(cookie_file)
     if proxy:
         cmd += ["--proxy", proxy]
     cmd.append(url)
